@@ -2,7 +2,7 @@
  * Low-fd reserve for child processes of a long-running watch (macOS).
  *
  * chokidar 4 (no fsevents) holds one kqueue fd per watched FILE: on a real
- * project (PartnerFlow, ~22K files) the watch has every fd number below
+ * project (a large monorepo, ~22K files) the watch has every fd number below
  * 10,240 in use. libuv starts children with posix_spawn on macOS, and
  * posix_spawn_file_actions_adddup2 refuses a source fd >= OPEN_MAX (10,240)
  * with EBADF — so once the file watcher was READY, EVERY child of the watch

@@ -703,7 +703,19 @@ function readPort(args: string[]): number {
   return port;
 }
 
+/**
+ * Opening a browser is for a person at a terminal. A run with no terminal on
+ * stdout (a test's child process, an agent's shell, a launchd or remote
+ * session) or one that opts out (CI, DEV_GUARD_NO_BROWSER=1) only prints the
+ * URL. `open` ignores BROWSER, so BROWSER=echo never stopped it.
+ */
+export function browserOpenAllowed(env: NodeJS.ProcessEnv = process.env, interactive = Boolean(process.stdout.isTTY)): boolean {
+  const set = (value: string | undefined) => value !== undefined && !["", "0", "false"].includes(value.trim().toLowerCase());
+  return interactive && !set(env.DEV_GUARD_NO_BROWSER) && !set(env.CI);
+}
+
 export async function openDashboardBrowser(url: string): Promise<boolean> {
+  if (!browserOpenAllowed()) return false;
   return new Promise<boolean>((resolve) => {
     const child = spawn("open", [url], { stdio: "ignore" });
     let settled = false;

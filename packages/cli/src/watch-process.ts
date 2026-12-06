@@ -17,7 +17,7 @@
  * hundred bytes, rewritten every WATCH_RECORD_REFRESH_MS). A watch of this
  * build no longer rewrites the whole runtime.json just to move
  * `watchHeartbeatAt` — on a long-lived project that file carries every
- * recorded validation (PartnerFlow: 1.8 MB) and was rewritten every ~5 s.
+ * recorded validation (a large project: 1.8 MB) and was rewritten every ~5 s.
  * runtime.json's heartbeat is still read, for watches older than the record.
  */
 import { execFileSync } from "node:child_process";

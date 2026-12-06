@@ -2219,7 +2219,7 @@ export function validationLifecycleIndex(view: ProjectStateView | undefined): Ma
 /** A bare "continue the current work" request (no other content) — continues the previous task. */
 export function isContinueRequest(text: string): boolean {
   const value = text.trim().toLowerCase().replace(/[.!。]+$/, "");
-  // One optional leading token names the project ("PartnerFlow 다음 작업 이어서 진행해줘").
+  // One optional leading token names the project ("MyApp 다음 작업 이어서 진행해줘").
   return value.length <= 60 && /^(?:please\s+)?(?:continue|resume|keep going|carry on|proceed)(?:\s+(?:the|with the|with)?\s*(?:current|previous|last|next)?\s*(?:work|task|step)?)?$|^(?:[a-z][\w.-]*\s+)?(?:현재\s*|다음\s*)?(?:작업\s*)?(?:계속|이어서|재개)/.test(value);
 }
 

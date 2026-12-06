@@ -7,8 +7,11 @@
 // of the fixture passed as `cwd`. Dropping it makes `cwd` the only root the
 // child sees — exactly what a bare `node --test` run already does. A test that
 // exercises INIT_CWD itself can still pass it explicitly in `overrides`.
+//
+// DEV_GUARD_NO_BROWSER: a test never opens the developer's browser, even for
+// a dashboard-enabled watch run from a terminal.
 export function fixtureEnv(overrides = {}) {
-  const env = { ...process.env, ...overrides };
+  const env = { ...process.env, DEV_GUARD_NO_BROWSER: "1", ...overrides };
   if (!Object.hasOwn(overrides, "INIT_CWD")) delete env.INIT_CWD;
   return env;
 }

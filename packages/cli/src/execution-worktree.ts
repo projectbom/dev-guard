@@ -2,7 +2,7 @@
  * Canonical project vs. execution worktree.
  *
  * A DevGuard project has ONE ledger (`<project>/.devguard`), but an agent may
- * work in a linked Git worktree of that project (e.g. PartnerFlow's
+ * work in a linked Git worktree of that project (for example
  * `.local/<task>/source`). The ledger is the project's; the code an agent
  * edits and validates is the worktree's. Both are decided by Git itself:
  *

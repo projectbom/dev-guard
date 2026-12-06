@@ -678,6 +678,9 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     const fileWatcher = fileWatcherRecord();
     const body = JSON.stringify([health, fileWatcher]);
     const now = Date.now();
+    // Once shutdown began, only its own "stopped" write lands: a heartbeat
+    // still in flight from startup or the tick must not overwrite it.
+    if (!stoppedAt && shuttingDown) return;
     if (!stoppedAt && body === lastRecordBody && now - lastRecordWriteAt < WATCH_RECORD_REFRESH_MS) return;
     if (!stoppedAt && isWriteBackingOff(recordPath, HEARTBEAT_FAILURE_BACKOFF_MS, now)) return;
     lastRecordBody = body;
@@ -694,61 +697,16 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       ...(fileWatcher ? { fileWatcher } : {})
     }).catch(() => undefined);
   };
-  await writeProcessRecord();
-  void watcherReady(currentWatcher).then(() => {
-    reportWatcherReadiness();
-    return writeProcessRecord();
-  });
-  if (!options.dashboard) {
-    await printState(status);
-  }
-  let debugTickCount = 0;
-  const debugTimer: NodeJS.Timeout | undefined = memDebugEnabled()
-    ? setInterval(() => {
-        debugTickCount += 1;
-        logMemSnapshot(`runWatch:tick#${debugTickCount}`, { watcherEventCount, isAutoFinalizing, status });
-        if (debugTickCount % 5 === 0) {
-          const top = [...eventCountByPath.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
-          console.error(`[mem-debug] top event paths: ${JSON.stringify(top)}`);
-          logTopReads();
-        }
-      }, 2000)
-    : undefined;
-  // The 1 s tick reads runtime.json / state.json only when one of them
-  // changed (inode/size/mtime): an idle watch no longer parses a multi-MB
-  // runtime.json every second, and no longer rewrites it every ~5 s for a
-  // heartbeat — the process record above carries that.
-  const runtimeAbs = join(root, devguardPaths.runtime);
-  const stateAbs = join(root, devguardPaths.state);
-  let lastExternalKey = "";
-  let runtimeStatusCache: { sig: string; status: string } = { sig: "", status: "idle" };
-  refreshTimer = setInterval(() => {
-    void (async () => {
-      const [runtimeSig, stateSig] = await Promise.all([fileSignature(runtimeAbs), fileSignature(stateAbs)]);
-      if (!isAutoFinalizing) {
-        const key = `${runtimeSig}|${stateSig}|${lastSeenProcessedAt ?? ""}`;
-        if (key !== lastExternalKey) {
-          await refreshExternalDoneState();
-          lastExternalKey = `${await fileSignature(runtimeAbs)}|${await fileSignature(stateAbs)}|${lastSeenProcessedAt ?? ""}`;
-        }
-      }
-      await writeProcessRecord();
-      if (runtimeStatusCache.sig !== runtimeSig) {
-        runtimeStatusCache = { sig: runtimeSig, status: (await readRuntimeState(root)).lastStatus ?? "idle" };
-      }
-      if (runtimeStatusCache.status === "active") {
-        await printState("active");
-      }
-      if ((separateTrees.size > 0 || excludedDirs.size > 0) && Date.now() - lastSeparateTreeCheckAt >= SEPARATE_TREE_RECHECK_MS) {
-        await recheckSeparateTrees();
-        await dropVanishedExclusions();
-      }
-      reportWatcherReadiness();
-    })().catch((error) => {
-      console.error(`watch warning: ${errorMessage(error)}`);
-    });
-  }, 1000);
-
+  // Hand Ctrl+C over to the real shutdown BEFORE this process can say it is
+  // running: the record (and its fileWatcher.readyAt) is first written below,
+  // and printState awaits file reads after it. Handing over only at the end
+  // of startup left a window in which the record already said READY while a
+  // Ctrl+C still took the startup-cancel path (exit 130): the Git observer
+  // was not stopped and the record never got its stoppedAt. Up to here no
+  // await has run since the file watcher and the Git observer started, so
+  // no signal can have been dispatched in between. From here on a stop is
+  // always shutdown() (exit 0); 130 means "cancelled before it was running".
+  let debugTimer: NodeJS.Timeout | undefined;
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -792,6 +750,64 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
   };
 
   onStopSignal = () => void shutdown();
+
+  await writeProcessRecord();
+  void watcherReady(currentWatcher).then(() => {
+    reportWatcherReadiness();
+    return writeProcessRecord();
+  });
+  if (!options.dashboard) {
+    await printState(status);
+  }
+  let debugTickCount = 0;
+  debugTimer = memDebugEnabled()
+    ? setInterval(() => {
+        debugTickCount += 1;
+        logMemSnapshot(`runWatch:tick#${debugTickCount}`, { watcherEventCount, isAutoFinalizing, status });
+        if (debugTickCount % 5 === 0) {
+          const top = [...eventCountByPath.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
+          console.error(`[mem-debug] top event paths: ${JSON.stringify(top)}`);
+          logTopReads();
+        }
+      }, 2000)
+    : undefined;
+  // The 1 s tick reads runtime.json / state.json only when one of them
+  // changed (inode/size/mtime): an idle watch no longer parses a multi-MB
+  // runtime.json every second, and no longer rewrites it every ~5 s for a
+  // heartbeat — the process record above carries that.
+  const runtimeAbs = join(root, devguardPaths.runtime);
+  const stateAbs = join(root, devguardPaths.state);
+  let lastExternalKey = "";
+  let runtimeStatusCache: { sig: string; status: string } = { sig: "", status: "idle" };
+  refreshTimer = setInterval(() => {
+    // A stop that arrived while startup was still printing ran shutdown()
+    // before this timer existed; it does nothing until process.exit.
+    if (shuttingDown) return;
+    void (async () => {
+      const [runtimeSig, stateSig] = await Promise.all([fileSignature(runtimeAbs), fileSignature(stateAbs)]);
+      if (!isAutoFinalizing) {
+        const key = `${runtimeSig}|${stateSig}|${lastSeenProcessedAt ?? ""}`;
+        if (key !== lastExternalKey) {
+          await refreshExternalDoneState();
+          lastExternalKey = `${await fileSignature(runtimeAbs)}|${await fileSignature(stateAbs)}|${lastSeenProcessedAt ?? ""}`;
+        }
+      }
+      await writeProcessRecord();
+      if (runtimeStatusCache.sig !== runtimeSig) {
+        runtimeStatusCache = { sig: runtimeSig, status: (await readRuntimeState(root)).lastStatus ?? "idle" };
+      }
+      if (runtimeStatusCache.status === "active") {
+        await printState("active");
+      }
+      if ((separateTrees.size > 0 || excludedDirs.size > 0) && Date.now() - lastSeparateTreeCheckAt >= SEPARATE_TREE_RECHECK_MS) {
+        await recheckSeparateTrees();
+        await dropVanishedExclusions();
+      }
+      reportWatcherReadiness();
+    })().catch((error) => {
+      console.error(`watch warning: ${errorMessage(error)}`);
+    });
+  }, 1000);
 
   await new Promise<void>(() => {
     // Keep process alive until SIGINT/SIGTERM.

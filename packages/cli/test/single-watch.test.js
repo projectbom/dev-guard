@@ -380,6 +380,68 @@ test("Ctrl+C right when startup hands over to the running watch is never lost: t
   assert.ok((await readRecord(repo.root)).stoppedAt, "the process record says it stopped");
 });
 
+test("Ctrl+C once the record says READY is a real stop (exit 0, Git observer stopped, record stopped) even while startup is still printing — 130 only before the watch runs", { timeout: 120_000 }, async () => {
+  // The record (with fileWatcher.readyAt) was written, and the watcher's
+  // ready callback could write readyAt, while the end of startup still
+  // awaited printState's file reads — and Ctrl+C only reached shutdown()
+  // after those. A Ctrl+C in that window took the startup-cancel path:
+  // exit 130, Git observer not stopped, record never marked stopped (seen
+  // once under full-suite load in the handover test above). The preload
+  // holds that window open — the first runtime.json read after this
+  // process's record exists waits until the test has sent SIGINT — so the
+  // order is fixed, not a matter of load.
+  const repo = await fixture({ outside: false });
+  const log = join(repo.parent, "startup-window.log");
+  const release = join(repo.parent, "startup-window.release");
+  const preload = join(repo.parent, "startup-window.mjs");
+  await writeFile(preload, [
+    'import fs from "node:fs";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    `const log = ${JSON.stringify(log)};`,
+    `const release = ${JSON.stringify(release)};`,
+    `const record = ${JSON.stringify(join(repo.root, devguardPaths.watchProcess))};`,
+    "const readFile = fs.promises.readFile;",
+    "let held = false;",
+    "fs.promises.readFile = async function (path, ...rest) {",
+    '  if (!held && typeof path === "string" && path.endsWith("/.devguard/runtime.json") && fs.existsSync(record)) {',
+    "    held = true;",
+    '    fs.appendFileSync(log, "held\\n");',
+    "    const deadline = Date.now() + 20_000;",
+    "    while (!fs.existsSync(release) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));",
+    '    fs.appendFileSync(log, "released\\n");',
+    "  }",
+    "  return readFile.call(this, path, ...rest);",
+    "};",
+    "syncBuiltinESMExports();",
+    ""
+  ].join("\n"));
+  const watch = spawnWatch(repo, { nodeArgs: ["--import", preload] });
+  try {
+    await waitFor(async () => (await readFile(log, "utf8").catch(() => "")).includes("held"), { what: "startup held in its last await" });
+    await waitFor(async () => {
+      const record = await readRecord(repo.root);
+      return record?.pid === watch.child.pid && Boolean(record.fileWatcher?.readyAt);
+    }, { what: "this watch's record says READY" });
+    assert.match(watch.out.stdout, /Git observer: on/);
+    watch.child.kill("SIGINT");
+    // Let startup go on only after the signal had a chance to be dispatched.
+    await sleep(300);
+    await writeFile(release, "");
+    const result = await Promise.race([watch.exited, sleep(15_000).then(() => ({ code: "TIMEOUT" }))]);
+    if (result.code === "TIMEOUT") watch.child.kill("SIGKILL");
+    assert.equal(result.code, 0, `a stop after READY is shutdown(), not a startup cancel: ${JSON.stringify(result)} ${watch.out.stderr.slice(-400)}`);
+  } finally {
+    await writeFile(release, "").catch(() => undefined);
+    if (watch.child.exitCode === null && watch.child.signalCode === null) watch.child.kill("SIGKILL");
+  }
+  assert.match(watch.out.stdout, /dev-guard watch stopped/);
+  assert.equal(existsSync(join(repo.root, devguardPaths.watchLock)), false, "lock released");
+  const record = await readRecord(repo.root);
+  assert.equal(record.pid, watch.child.pid);
+  assert.ok(record.stoppedAt, "the record says it stopped — no later heartbeat overwrote it");
+  assert.equal(record.gitObserver.enabled, true);
+});
+
 // --- units ----------------------------------------------------------------------------
 
 test("git status parsing: counts, conflicts, bounded sample, digest of paths and codes only", () => {

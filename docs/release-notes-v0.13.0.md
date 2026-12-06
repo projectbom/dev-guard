@@ -1,6 +1,6 @@
-# DevGuard v0.13.0 — Current-State Truth (proposed)
+# DevGuard v0.13.0 — Current-State Truth
 
-`@dev-guard/cli` 0.13.0 is proposed; the version is not bumped yet. `@dev-guard/core` is unchanged.
+`@dev-guard/cli` 0.13.0. `@dev-guard/core` is unchanged (0.11.0, not republished); no core source or API changed.
 
 0.12 recorded the past accurately but kept too much of it as "current". This release makes the projection decide correctly what is still true. Details: [verified-project-state.md](./verified-project-state.md).
 
@@ -61,6 +61,8 @@ The first Git Observer run on PartnerFlow rotated the 2 MiB ledger. The checkpoi
 ## Watch fixes found while stabilizing
 
 - **Ctrl+C at the end of startup was lost.** The watch swapped its startup signal listener for the shutdown listener (remove, then add). Node closes a signal's handle when its listener count reaches 0, and a SIGINT already caught for that handle is never delivered to the new one. A Ctrl+C in that turn left the watch running. Seen as the full-suite timeout in `single-watch.test.js`: under load, 6 of 128 stops hung. Now one listener stays registered for the whole run and only its target changes: 0 of 64 under the same load.
+- **Ctrl+C right after the watch said READY took the startup-cancel path.** Ctrl+C was handed to the real shutdown only at the very end of startup, after `printState` had read `runtime.json` and `state.json`. The process record, and the file watcher's `readyAt`, could already be written during those reads. A Ctrl+C in that window exited 130 without stopping the Git Observer, and the record never got `stoppedAt`. Seen once in about 13 full-suite runs (`Ctrl+C right when startup hands over`). The handover now happens before the record is first written, with no `await` after the file watcher and the Git Observer start. A heartbeat still in flight no longer overwrites the stopped record. Contract: exit 130 means "cancelled before the watch was running" (lock released), and any stop after that is the full shutdown with exit 0. A new test holds that window open with a preload: the old build exits 130 there and the fixed one exits 0. 16 of 16 runs of both Ctrl+C tests passed under 4-way parallel load.
+- **No browser from tests, agents or remote runs.** The dashboard opened the default browser with `open <url>`, which ignores `BROWSER`. So the dashboard-mode tests that relied on `BROWSER=echo` opened real browser tabs on every full run. The dashboard now opens a browser only when stdout is a terminal and neither `CI` nor `DEV_GUARD_NO_BROWSER=1` is set. Otherwise it prints the URL. Test children get `DEV_GUARD_NO_BROWSER=1` from `fixtureEnv()`. `dev-guard dashboard` in a terminal still opens it, and `--no-open` / `--no-dashboard` are unchanged.
 - **A nested clone made right after its directory was watched.** A directory's "not a separate tree" answer is cached for 2 s. An edit there within those 2 s of `git init` counted as a change of the main task, and the watcher was not rebuilt until some later event (`low-overhead-watch.test.js`, whose own wait also raced the previous finalize). A `.git` entry seen inside a watched directory now drops that cached answer immediately.
 
 ## Low-Overhead Watch, phase 2 (watch scope)

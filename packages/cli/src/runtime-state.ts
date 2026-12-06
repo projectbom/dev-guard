@@ -360,7 +360,7 @@ export interface PostCompletionBaseline {
    * Dirty files at completion beyond POST_COMPLETION_BASELINE_LIMIT (not in
    * fileHashes). An unrecorded file is then "changed since completion" only
    * if it was modified after completion (mtime), never merely for being
-   * unrecorded — PartnerFlow's 16K-file dirty tree made every later
+   * unrecorded — a large project's 16K-file dirty tree made every later
    * finalization report ~11K "changed" files.
    */
   unrecorded?: number;
@@ -3401,8 +3401,8 @@ function selectPlannedFiles(input: { firstPass: PreparedTaskContextFile[]; refer
     ? [...namedReferences, ...ranked.filter((file) => prior.has(file.path)), ...otherReferences, ...ranked.filter((file) => !prior.has(file.path))]
     : [...namedReferences, ...ranked.filter((file) => file.role === "TARGET"), ...otherReferences, ...ranked.filter((file) => file.role !== "TARGET")];
   const slots = readingList ? Math.max(3, SUGGESTED_FILE_LIMIT - input.explicitInputs.length) : Math.max(0, SUGGESTED_FILE_LIMIT - tierA.length);
-  // Routed (Code Index) CANDIDATEs are the weakest tier. PartnerFlow
-  // 2026-11-24→12-06: 397 routed code candidates were read 4 times, 318
+  // Routed (Code Index) CANDIDATEs are the weakest tier. On a large
+  // project, 2026-11-24→12-06: 397 routed code candidates were read 4 times, 318
   // routed document candidates never. Keep a few code ones; a document only
   // when it is a TARGET (those were read: 24 of 120).
   let routedCandidates = 0;

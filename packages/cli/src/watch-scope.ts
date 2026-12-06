@@ -4,7 +4,7 @@
  * segments of isIgnoredWatchPath and separate Git trees (worktree-boundary.ts).
  *
  * macOS refuses directory watches past roughly four thousand per process
- * (EMFILE). A project that keeps tool caches inside its tree (PartnerFlow:
+ * (EMFILE). A project that keeps tool caches inside its tree (a large project:
  * an npm `_cacache` of ~1,000 directories, an empty pnpm store skeleton of
  * 514) runs into that limit, and then real source directories go unwatched.
  *

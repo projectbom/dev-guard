@@ -399,7 +399,13 @@ test("10. an inaccessible worktree is isolated: recorded as such, the other work
 
 test("4+no overlap. loop: one poll at a time, unchanged polls start no git and append nothing, stop leaves no timer", async () => {
   const repo = await fixtureRepo({ local: false });
-  const loop = new GitWatchLoop(repo.root, { intervalMs: 15, fullPollEvery: 1_000 });
+  // onPoll fires at the very end of a poll, after its stats are counted.
+  const completed = [];
+  // Live fs signals off: under load macOS FSEvents can deliver the fixture's own
+  // `git worktree add` writes 0.1–0.7 s late to a watch started after them,
+  // which (correctly) triggers a clean re-check. That timing is the OS's, not
+  // this loop's; the signal planner is covered with injected watches.
+  const loop = new GitWatchLoop(repo.root, { intervalMs: 15, fullPollEvery: 1_000, uncommitted: { signals: false }, onPoll: (result) => completed.push(result) });
   loop.start();
   loop.start(); // idempotent
   await waitFor(() => loop.stats.polls >= 1, { what: "first poll" });
@@ -414,7 +420,12 @@ test("4+no overlap. loop: one poll at a time, unchanged polls start no git and a
   await sleep(1100);
   const sha = await repo.commit(repo.worktrees.outside);
   await waitFor(async () => (await commitLines(repo.ledger, sha)) === 1, { what: "commit seen after a skip streak" });
+  // The ledger append happens inside observer.poll(); the loop counts the poll
+  // only after its post-poll bookkeeping. Wait for that poll to complete.
+  const recorded = (result) => result.events.some((event) => event.payload.activity === "COMMITS_ADDED" && (event.payload.commits ?? []).some((commit) => sha.startsWith(commit.sha)));
+  await waitFor(() => completed.some(recorded), { what: "the poll that recorded the commit completed" });
   assert.equal(loop.stats.polls, 2);
+  assert.equal(completed.length, 2, "exactly two full polls: the first look and the commit");
   await assert.rejects(Promise.all([loop.observer.poll(), loop.observer.poll()]), /already running/, "a second concurrent poll is refused");
   await loop.stop();
   assert.equal(loop.isScheduled, false);
