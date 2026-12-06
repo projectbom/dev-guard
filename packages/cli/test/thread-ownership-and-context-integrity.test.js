@@ -33,6 +33,7 @@ import { readTaskTelemetry } from "../dist/task-telemetry.js";
 import { devguardPaths } from "../dist/paths.js";
 import { codexRolloutPressure, hashThreadId, identityFromMcpContext, resolveCodexTaskOwner } from "../dist/thread-ownership.js";
 import { findLegacyGlobalInstructions } from "../dist/doctor.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 process.env.LC_ALL = "en-US";
 process.env.LANG = "en-US";
@@ -376,7 +377,7 @@ test("MCP: prepare_task_context delivers ONE payload (no structuredContent dupli
   await git(root, ["add", "-A"]);
   await git(root, ["commit", "-m", "app"]);
   await ensureCodeIndex(root);
-  const env = { ...process.env, CLAUDE_CODE_SESSION_ID: "mcp-test-session", HOME: root, CODEX_HOME: codexHome };
+  const env = fixtureEnv({ CLAUDE_CODE_SESSION_ID: "mcp-test-session", HOME: root, CODEX_HOME: codexHome });
   const transport = new StdioClientTransport({ command: process.execPath, args: [cliEntry, "mcp"], cwd: root, env, stderr: "ignore" });
   const client = new Client({ name: "devguard-test", version: "0" });
   await client.connect(transport);
@@ -455,7 +456,7 @@ test("hook scripts pass the provider thread id to `dev-guard done`", async () =>
   const { refreshGeneratedHookScripts } = await import("../dist/hooks.js");
   void refreshGeneratedHookScripts;
   const root = await makeRepo("devguard-hookscript-");
-  await execFileAsync(process.execPath, [cliEntry, "install-hooks", "--agent", "all"], { cwd: root, env: { ...process.env, HOME: root } }).catch(() => undefined);
+  await execFileAsync(process.execPath, [cliEntry, "install-hooks", "--agent", "all"], { cwd: root, env: fixtureEnv({ HOME: root }) }).catch(() => undefined);
   const stop = await readFile(join(root, devguardPaths.codexHook), "utf8").catch(() => "");
   const notify = await readFile(join(root, devguardPaths.codexNotifyHook), "utf8").catch(() => "");
   assert.match(stop, /export DEV_GUARD_HOOK_THREAD_ID="\$session_id"/);

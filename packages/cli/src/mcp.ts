@@ -8,9 +8,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { fromRoot } from "./fs.js";
 import { devguardPaths } from "./paths.js";
-import { prepareTaskContext, recordTaskOutcome, recordUserDecision, recordValidationEvidence, threadStateForAgent, toAgentContextPayload } from "./runtime-state.js";
+import { recordTaskOutcome, recordUserDecision, recordValidationEvidence, threadStateForAgent } from "./runtime-state.js";
 import { LIMITS } from "./project-state.js";
 import { identityFromMcpContext } from "./thread-ownership.js";
+import { LifecycleRefusal, startAgentTask } from "./agent-lifecycle.js";
+import { resolveExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
 
 /**
  * DevGuard's own installed version — read from the CLI package's own
@@ -46,7 +48,7 @@ const toolInputSchema = {
     .boolean()
     .optional()
     .describe(
-      "Set true ONLY to re-fetch context for the SAME task you already called this tool for in this conversation (e.g. resuming after an interruption) — this keeps validation evidence and the task goal tied to that same task. Omit or set false (the default) every time you are starting a genuinely new task, even if its wording happens to repeat an earlier one: each new task gets its own clean lineage, so evidence/goals from a previous task never leak into it."
+      "Set true ONLY to re-fetch context for the SAME task you already called this tool for in this conversation (e.g. resuming after an interruption) — this keeps validation evidence and the task goal tied to that same task. Omit or set false (the default) every time you are starting a genuinely new task, even if its wording happens to repeat an earlier one: each new task gets its own clean lineage, so evidence/goals from a previous task never leak into it. (An identical re-send within minutes, before anything was recorded for the open task, is treated as a retry and keeps that task; the result's `lifecycle` says so.)"
     ),
   projectRoot: z.string().optional().describe("Optional project root. Defaults to the MCP server working directory.")
 };
@@ -69,13 +71,16 @@ const recordValidationInputSchema = {
 
 const recordTaskOutcomeInputSchema = {
   status: z.enum(["PASS", "FAIL", "STOPPED", "BLOCKED", "UNKNOWN"]).describe(
-    "PASS: the task objective was completed. FAIL: the intended work was attempted and did not meet the expected result (e.g. a test expected 200 and got 500). STOPPED: execution intentionally stopped because a designed safety/gate condition was reached (e.g. a safety gate detected baseline drift). BLOCKED: work cannot continue until an external dependency, approval or prerequisite changes (e.g. a production mutation needs user approval). UNKNOWN: the outcome cannot be established reliably. Never report a deliberate STOP or a BLOCK as FAIL."
+    "PASS: the task objective was completed. FAIL: the intended work was attempted and did not meet the expected result (e.g. a test expected 200 and got 500). STOPPED: execution stopped at a designed safety/gate condition (e.g. a safety gate detected baseline drift); a defect may still be behind it, so say so in `reason` when one is. BLOCKED: work cannot continue until an external dependency, approval or prerequisite changes (e.g. a production mutation needs user approval). UNKNOWN: the outcome cannot be established reliably. Never report a deliberate STOP or a BLOCK as FAIL."
   ),
   reason: z.string().max(LIMITS.reason).optional().describe("One or two factual sentences: why this outcome. Not a report."),
   blockedOn: z.string().max(LIMITS.blockedOn).optional().describe("BLOCKED/STOPPED only: the exact dependency, approval or condition that must change."),
   nextIntent: z.string().max(LIMITS.nextIntent).optional().describe("The concrete next step this work needs, only if it is actually known. Omit rather than guess."),
   supersedes: z.array(z.string().min(1).max(120)).max(LIMITS.supersedes).optional().describe(
-    "Ids this outcome explicitly settles: an earlier task id (e.g. a blocker's task from prepare_task_context `state`) or a validation identity like 'TEST::unit'. Only when this task actually resolved it."
+    "Ids this outcome replaces without having fixed them: a blocker id (blk_…) or task id from prepare_task_context `state`, or a validation identity like 'TEST::unit'."
+  ),
+  resolves: z.array(z.string().min(1).max(120)).max(LIMITS.supersedes).optional().describe(
+    "Blocker ids (blk_…, from prepare_task_context `state`) this task actually settled. Name only what it settled: other blockers stay in force."
   ),
   projectRoot: z.string().optional().describe("Optional project root. Defaults to the MCP server working directory.")
 };
@@ -83,7 +88,9 @@ const recordTaskOutcomeInputSchema = {
 const recordUserDecisionInputSchema = {
   decision: z.string().min(1).max(LIMITS.decision).describe("The user's explicit decision as one short sentence, e.g. 'Do not deploy to production.' Only what the user actually stated — never inferred from casual wording."),
   scope: z.enum(["TASK", "LINEAGE", "PROJECT"]).optional().describe("TASK: this task and its continuations. LINEAGE (default): this line of continued work. PROJECT: every later task in this project."),
-  supersedes: z.array(z.string().min(1).max(64)).max(LIMITS.supersedes).optional().describe("decisionId(s) of earlier decisions the user explicitly replaced or revoked."),
+  supersedes: z.array(z.string().min(1).max(64)).max(LIMITS.supersedes).optional().describe("decisionId(s) (dec_…, from prepare_task_context `state`) of earlier decisions the user explicitly replaced or revoked; releasing a hold this way brings its blocker back."),
+  parks: z.array(z.string().min(1).max(64)).max(LIMITS.supersedes).optional().describe("Blocker ids (blk_…) the user explicitly put on hold. Parked work is not resolved: it stops being the current action until the user releases it."),
+  verbatim: z.boolean().optional().describe("True only when `decision` is the user's exact words. Otherwise it is shown as relayed by the agent."),
   projectRoot: z.string().optional().describe("Optional project root. Defaults to the MCP server working directory.")
 };
 
@@ -103,23 +110,25 @@ export async function runMcpServer(root: string): Promise<void> {
     },
     async ({ task, explicitInputs, continueCurrentTask, projectRoot }, extra) => {
       try {
-        const project = await resolveMcpProjectRoot(root, projectRoot);
-        const result = await prepareTaskContext({
-          root: project,
-          task,
-          explicitInputs,
-          continueCurrentTask,
-          persistTask: true,
-          caller: identityFromMcpContext(process.env, extra?._meta),
-          observeCodexOwner: true
-        });
+        const { root: project, execution } = await resolveMcpProject(root, projectRoot);
+        // The shared agent lifecycle (agent-lifecycle.ts): the same start
+        // rules and payload as the shell adapter (`dev-guard agent start`).
         // Compact, de-duplicated agent payload (see toAgentContextPayload):
         // this text is what lands in the agent's context on every task start.
         // Delivered ONCE, as text. No outputSchema is declared, so MCP does
         // not require structuredContent, and every client (Claude Code,
         // Codex) reads `content`; sending both made clients that surface
         // the whole result (Codex) receive the payload twice.
-        const payload = toAgentContextPayload(result);
+        const { payload } = await startAgentTask({
+          root: project,
+          task,
+          explicitInputs,
+          continueCurrentTask,
+          caller: identityFromMcpContext(process.env, extra?._meta),
+          channel: "mcp",
+          observeCodexOwner: true,
+          ...(execution ? { execution } : {})
+        });
         return {
           content: [
             {
@@ -147,10 +156,11 @@ export async function runMcpServer(root: string): Promise<void> {
     },
     async ({ kind, status, name, command, exitCode, summary, reason, projectRoot }, extra) => {
       try {
-        const project = await resolveMcpProjectRoot(root, projectRoot);
+        const { root: project, execution } = await resolveMcpProject(root, projectRoot);
         const caller = identityFromMcpContext(process.env, extra?._meta);
         const result = await recordValidationEvidence({
           root: project,
+          ...(execution ? { execution } : {}),
           kind,
           status,
           name,
@@ -190,13 +200,13 @@ export async function runMcpServer(root: string): Promise<void> {
     {
       title: "Record DevGuard task outcome",
       description:
-        "Call once when a task ends (before `dev-guard done`, or right after it in the same thread) with its structured outcome: PASS, FAIL, STOPPED (a designed safety gate stopped it on purpose), BLOCKED (waiting on an external dependency or approval), or UNKNOWN. This is the task's current state for the next agent — not a report: keep reason/blockedOn/nextIntent to a sentence each. Recorded as AGENT_REPORTED.",
+        "Call once when a task ends (before `dev-guard done`, or right after it in the same thread) with its structured outcome: PASS, FAIL, STOPPED (a designed safety gate stopped it; a defect may still be behind it), BLOCKED (waiting on an external dependency or approval), or UNKNOWN. This is the task's current state for the next agent — not a report: keep reason/blockedOn/nextIntent to a sentence each. Pass blk_ ids this task settled in `resolves`. Recorded as AGENT_REPORTED.",
       inputSchema: recordTaskOutcomeInputSchema
     },
-    async ({ status, reason, blockedOn, nextIntent, supersedes, projectRoot }) => {
+    async ({ status, reason, blockedOn, nextIntent, supersedes, resolves, projectRoot }) => {
       try {
         const project = await resolveMcpProjectRoot(root, projectRoot);
-        const recorded = await recordTaskOutcome({ root: project, status, reason, blockedOn, nextIntent, supersedes });
+        const recorded = await recordTaskOutcome({ root: project, status, reason, blockedOn, nextIntent, supersedes, resolves });
         return { content: [{ type: "text", text: JSON.stringify(recorded) }] };
       } catch (error) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify(mcpErrorPayload(error), null, 2) }] };
@@ -209,13 +219,13 @@ export async function runMcpServer(root: string): Promise<void> {
     {
       title: "Record a user decision",
       description:
-        "Call when the user explicitly states a decision that must carry into later work (e.g. 'do not deploy production', 'local implementation only', 'maximum 3 correction attempts'), or explicitly replaces an earlier one (pass its decisionId in `supersedes`). DevGuard carries it to the next task as USER_DECISION; it does not enforce it. Never record your own inferences.",
+        "Call when the user explicitly states a decision that must carry into later work (e.g. 'do not deploy production', 'local implementation only', 'maximum 3 correction attempts'), explicitly replaces an earlier one (pass its decisionId in `supersedes`), or holds a piece of work (pass its blk_ id in `parks`). DevGuard carries it to the next task as USER_DECISION; it does not enforce it. Never record your own inferences.",
       inputSchema: recordUserDecisionInputSchema
     },
-    async ({ decision, scope, supersedes, projectRoot }) => {
+    async ({ decision, scope, supersedes, parks, verbatim, projectRoot }) => {
       try {
         const project = await resolveMcpProjectRoot(root, projectRoot);
-        const recorded = await recordUserDecision({ root: project, decision, scope, supersedes });
+        const recorded = await recordUserDecision({ root: project, decision, scope, supersedes, parks, verbatim });
         return { content: [{ type: "text", text: JSON.stringify(recorded) }] };
       } catch (error) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify(mcpErrorPayload(error), null, 2) }] };
@@ -244,6 +254,7 @@ export interface McpRootDiagnostics {
 /** Root errors carry their own identity diagnostics and fix; never environment variables. */
 export function mcpErrorPayload(error: unknown): Record<string, unknown> {
   if (error instanceof McpRootError) return { error: error.message, diagnostics: error.diagnostics, next: error.fix };
+  if (error instanceof LifecycleRefusal) return { error: error.message, next: error.next, ...error.details };
   return {
     error: error instanceof Error ? error.message : String(error),
     next: "Run the MCP server from the project root or pass a projectRoot inside the configured working directory. Ensure .devguard exists and dev-guard done has generated a Code Index before relying on routed context."
@@ -258,6 +269,17 @@ export class McpRootError extends Error {
 }
 
 export async function resolveMcpProjectRoot(serverRoot: string, requestedRoot?: string): Promise<string> {
+  return (await resolveMcpProject(serverRoot, requestedRoot)).root;
+}
+
+/**
+ * The project (ledger) root and, for a linked Git worktree of a DevGuard
+ * project, the execution worktree — the same resolution as the shell
+ * adapter (execution-worktree.ts). The requested directory must still be
+ * inside the MCP root; the ledger root is then derived from Git, never from
+ * the request.
+ */
+export async function resolveMcpProject(serverRoot: string, requestedRoot?: string): Promise<{ root: string; execution?: ExecutionWorktree }> {
   const configuredRoot = resolve(serverRoot);
   const candidate = resolve(configuredRoot, requestedRoot?.trim() || ".");
   const [configuredRealRoot, candidateRealRoot] = await Promise.all([
@@ -283,6 +305,11 @@ export async function resolveMcpProjectRoot(serverRoot: string, requestedRoot?: 
     );
   }
   if (!(await access(fromRoot(candidateRealRoot, devguardPaths.runtime)).then(() => true, () => false))) {
+    const linked = await resolveExecutionContext(candidateRealRoot).catch(() => undefined);
+    if (linked?.execution && linked.execution.absPath === candidateRealRoot) {
+      await access(fromRoot(linked.projectRoot, devguardPaths.codeIndex)).catch(() => undefined);
+      return { root: linked.projectRoot, execution: linked.execution };
+    }
     throw await rootError(
       `DevGuard is not set up in ${candidateRealRoot} (no ${devguardPaths.runtime}).`,
       configuredRealRoot,
@@ -291,7 +318,7 @@ export async function resolveMcpProjectRoot(serverRoot: string, requestedRoot?: 
     );
   }
   await access(fromRoot(candidateRealRoot, devguardPaths.codeIndex)).catch(() => undefined);
-  return candidateRealRoot;
+  return { root: candidateRealRoot };
 }
 
 async function rootError(reason: string, mcpRoot: string, requestedRoot: string, fix: string): Promise<McpRootError> {

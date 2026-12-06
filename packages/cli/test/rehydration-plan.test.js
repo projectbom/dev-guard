@@ -263,7 +263,7 @@ test("read plan: one canonical plan with a planned-initial estimate (characters/
 
 test("MCP: explicitInputs passes through the tool schema; the payload marks the user's files", async () => {
   const root = await opsFixture();
-  const env = { ...process.env, HOME: root, CODEX_HOME: join(root, ".no-codex") };
+  const env = fixtureEnv({ HOME: root, CODEX_HOME: join(root, ".no-codex") });
   delete env.CLAUDE_CODE_SESSION_ID;
   const transport = new StdioClientTransport({ command: process.execPath, args: [cliEntry, "mcp"], cwd: root, env, stderr: "ignore" });
   const client = new Client({ name: "devguard-rehydration-test", version: "0" });
@@ -299,6 +299,7 @@ test("explicit input validation in isolation: symlink escapes and duplicates", a
 
 import { classifyCommand } from "../dist/agent-activity.js";
 import { contextIssues } from "../dist/context-efficiency.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 function efficiency(overrides) {
   return {

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { existsSync } from "node:fs";
 import { access } from "node:fs/promises";
+import { join } from "node:path";
 import { runCheck } from "./check.js";
 import { runConfigure } from "./configure.js";
 import { runDashboard } from "./dashboard.js";
@@ -7,6 +9,7 @@ import { runDoctor } from "./doctor.js";
 import { runInferTask } from "./infer-task.js";
 import { getHookStatus, runInstallHooks, writeHookStatusReport } from "./hooks.js";
 import { runInit } from "./init.js";
+import { runLedger } from "./ledger-repair.js";
 import { runKnowledge } from "./knowledge.js";
 import { legacyDevguardWarning } from "./migration.js";
 import { devguardPaths } from "./paths.js";
@@ -18,6 +21,7 @@ import { runScan } from "./scan.js";
 import { runSetup } from "./setup.js";
 import { runSelf, runSelfCheck, runRecordDecision, runRecordOutcome, runRecordValidation } from "./self.js";
 import { runMcpServer } from "./mcp.js";
+import { runAgentCommand } from "./agent-lifecycle.js";
 import { runTaskAI } from "./task-ai.js";
 import { runTelemetry } from "./telemetry.js";
 import { runUpdate } from "./update.js";
@@ -29,6 +33,9 @@ import { computeRolloverAssessment, measureResumeBundleCost } from "./rollover.j
 import { runInstallAgentInstructions } from "./install-agent-instructions.js";
 import { formatStrategyFlag, getAgentStrategyReport } from "./agent-strategies.js";
 import { formatWatchDashboard } from "./watch-format.js";
+import { devguardTaskState, gitStatusLines, readGitObserverAssessment, readLiveGitActivity } from "./git-activity-status.js";
+import { readProjectStateCache } from "./project-state.js";
+import { resolveExecutionContext } from "./execution-worktree.js";
 
 async function main(): Promise<void> {
   const command = process.argv[2];
@@ -53,7 +60,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (process.argv.slice(3).some((arg) => arg === "--help" || arg === "-h")) {
+  // Arguments after `--` belong to a wrapped command (`dev-guard agent run -- <cmd>`).
+  const ownArgs = process.argv.indexOf("--") === -1 ? process.argv.slice(3) : process.argv.slice(3, process.argv.indexOf("--"));
+  if (ownArgs.some((arg) => arg === "--help" || arg === "-h")) {
     printHelp();
     return;
   }
@@ -61,6 +70,22 @@ async function main(): Promise<void> {
   if (command === "setup") {
     await runSetup(root, process.argv.slice(3));
     return;
+  }
+
+  // A linked Git worktree of a DevGuard project has no state of its own:
+  // these commands would create a second `.devguard` there. The worktree-
+  // aware path is `dev-guard agent start|run|finish` (or the MCP tools).
+  if (command === "done" || command === "record-validation" || command === "record-outcome" || command === "record-decision") {
+    const hasOwnState = existsSync(join(root, ".devguard", "runtime.json"));
+    const linked = hasOwnState ? undefined : await resolveExecutionContext(root).catch(() => undefined);
+    if (linked?.execution) {
+      process.stderr.write(
+        `dev-guard ${command}: ${linked.execution.absPath} is a linked Git worktree of the DevGuard project ${linked.projectRoot}. Nothing was recorded (no .devguard is created in a worktree).\n` +
+          "Use `dev-guard agent run -- <check>` / `dev-guard agent finish --status <...>` here: they record to the project's ledger, bound to this worktree.\n"
+      );
+      process.exitCode = 2;
+      return;
+    }
   }
 
   if (command === "init") {
@@ -156,6 +181,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "ledger") {
+    await runLedger(root, process.argv.slice(3));
+    return;
+  }
+
   if (command === "report") {
     await runReport(root, process.argv.slice(3));
     return;
@@ -196,6 +226,11 @@ async function main(): Promise<void> {
 
   if (command === "self-check") {
     await runSelfCheck(root);
+    return;
+  }
+
+  if (command === "agent") {
+    await runAgentCommand(root, process.argv.slice(3));
     return;
   }
 
@@ -270,7 +305,8 @@ Configuration file: .devguard/config.json
         "poll": false,
         "depth": 8,
         "compact": false,
-        "includeLockfiles": false
+        "includeLockfiles": false,
+        "gitObserver": true
       }
     }
 
@@ -291,6 +327,11 @@ Watch options (all have config file equivalents):
   --poll                     Use filesystem polling instead of events
   --include-lockfiles        Track lockfile changes
   --compact | --ultra        Suppress per-event console output
+  --no-git-observer          Do not observe Git (default: on — main + linked worktrees,
+                             commits, branch switches, HEAD rewrites, uncommitted changes
+                             of separate worktrees; also DEV_GUARD_GIT_OBSERVER=0 or
+                             watch.gitObserver=false)
+  --git-poll-interval <s>    Git Observer poll interval (default: 30)
 
 Hooks (agent Stop Hook strategies):
   dev-guard install-hooks [--force] [--agent <claude|codex|codex-notify|all>] [--install-dispatcher]
@@ -315,9 +356,12 @@ All commands:
   dev-guard watch [--manual|--no-auto] [--no-auto-complete] [--auto-complete-delay <s>]
                   [--no-dashboard] [--stable-after <s>] [--depth <n>]
                   [--poll] [--include-lockfiles] [--compact|--ultra]
+                  [--no-git-observer] [--git-poll-interval <s>]
   dev-guard dashboard [--port <port>] [--no-open]
   dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run]
   dev-guard telemetry                 task event counts + drift telemetry summary
+  dev-guard ledger [repair [--apply]] [--json]
+                                      ledger generations, last rotation, read-only repair dry run
   dev-guard report [--compact] [--copy] [--json] [--since <ref>]
   dev-guard review [--heuristic] [--fix-prompt] [--copy] [--output <file>] [--copy-fix]
                    [--include-context-files] [--staged] [--commit <ref>]
@@ -337,9 +381,13 @@ All commands:
                                --status <PASS|FAIL|UNKNOWN> [--name <name>] [--command <cmd>]
                                [--exit-code <n>] [--summary <text>] [--reason <text>]
   dev-guard record-outcome --status <PASS|FAIL|STOPPED|BLOCKED|UNKNOWN> [--reason <text>]
-                           [--blocked-on <text>] [--next-intent <text>] [--supersedes <id,...>]
+                           [--blocked-on <text>] [--next-intent <text>] [--supersedes <id,...>] [--resolves <blk_id,...>]
   dev-guard record-decision --decision "<the user's decision>" [--scope <TASK|LINEAGE|PROJECT>]
-                            [--supersedes <decisionId,...>]
+                            [--supersedes <decisionId,...>] [--parks <blk_id,...>] [--verbatim]
+  dev-guard agent start --task "<request>" [--input <path>]... [--continue]
+  dev-guard agent run [--task-id <id>] [--kind <TEST|BUILD|TYPECHECK|LINT|...>] [--name <name>] -- <command> [args...]
+  dev-guard agent finish --status <PASS|FAIL|STOPPED|BLOCKED|UNKNOWN> [--task-id <id>] [--reason <text>]
+                         [--blocked-on <text>] [--next-intent <text>] [--resolves <blk_id,...>]
 
 Commands:
   watch                   Start here: prepares the project when needed (first run), then monitors the AI coding session
@@ -376,8 +424,13 @@ Advanced / recovery:
   record-validation       Record external validation evidence (build/test/typecheck/manual QA/runtime smoke)
                           for Quality Report and Handoff, e.g.:
                           dev-guard record-validation --kind BUILD --status PASS --command "pnpm build"
-  record-outcome          Record the task's structured outcome (STOPPED/BLOCKED are deliberate, not FAIL)
+  record-outcome          Record the task's structured outcome (STOPPED/BLOCKED are not FAIL)
   record-decision         Record an explicit user decision carried into later tasks (never enforced)
+  agent                   Shell lifecycle for agents without the DevGuard MCP (e.g. a cloud-orchestrated
+                          ChatGPT/Codex session running commands on this machine): start = the same
+                          context as MCP prepare_task_context (JSON); run = execute a check and record its
+                          real exit code (OBSERVED); finish = outcome + done. Agents call it; users need not.
+                          Works from a linked Git worktree too: the project's ledger, bound to that worktree.
 `);
 }
 
@@ -452,7 +505,11 @@ async function runDone(root: string): Promise<void> {
     });
     if (result.ignored) {
       console.log("dev-guard done: completion ignored");
-      console.log(`- reason: ${result.ignored.reason} (hook thread ${result.ignored.sourceThreadHash} does not own the current task; owner ${result.ignored.ownerThreadHash})`);
+      console.log(
+        result.ignored.reason === "foreign_thread"
+          ? `- reason: ${result.ignored.reason} (hook thread ${result.ignored.sourceThreadHash} does not own the current task; owner ${result.ignored.ownerThreadHash})`
+          : `- reason: ${result.ignored.reason} (the current task was started with \`dev-guard agent start\` and ends with its agent's \`dev-guard agent finish\`)`
+      );
       console.log("- The current task was left untouched for its own thread to finish.");
       return;
     }
@@ -616,6 +673,15 @@ async function runStatus(root: string): Promise<void> {
   console.log(`Last summary: ${state.lastSummary ?? "none"}`);
   console.log(`Drift: ${state.lastDrift ?? "unknown"}`);
   console.log(`Quality: ${state.lastQualityVerdict ?? "unknown"}`);
+  console.log("");
+  // Watcher / Git Observer / external Git activity / DevGuard task, kept
+  // apart: Git activity is an observation, never this task's progress.
+  const [gitAssessment, gitActivity, projected] = await Promise.all([
+    readGitObserverAssessment(root),
+    readLiveGitActivity(root).catch(() => undefined),
+    readProjectStateCache(root).catch(() => undefined)
+  ]);
+  for (const line of gitStatusLines(gitAssessment, gitActivity, devguardTaskState(projected))) console.log(line);
   console.log("");
   const claudeHook = hookStatus.claudeInstalled && hookStatus.claudeHookFile ? "INSTALLED" : "NOT_INSTALLED";
   const codexHook = hookStatus.codexInstalled && hookStatus.codexHookFile ? "INSTALLED" : "NOT_INSTALLED";

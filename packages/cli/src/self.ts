@@ -22,6 +22,7 @@ import { runReview } from "./review.js";
 import { runTaskAI } from "./task-ai.js";
 import { recordQAExecutionResult, recordTaskOutcome, recordUserDecision, recordValidationEvidence, type ValidationEvidenceKind } from "./runtime-state.js";
 import { DECISION_SCOPES, TASK_OUTCOME_STATUSES } from "./project-state.js";
+import { identityFromShellEnv } from "./thread-ownership.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -170,7 +171,10 @@ export async function runRecordValidation(root: string, args: string[]): Promise
     summary: options.get("summary"),
     reason: options.get("reason"),
     exitCode,
-    source: "cli"
+    source: "cli",
+    // The agent thread this shell runs in, when the provider exposes it —
+    // the same transcript match MCP gets (never synthesized).
+    caller: identityFromShellEnv(process.env)
   });
   console.log(`dev-guard record-validation: recorded ${result.kind} "${result.name}" as ${result.status}`);
   console.log("- next: run dev-guard done to regenerate Quality Report / Handoff with this evidence");
@@ -186,7 +190,8 @@ export async function runRecordOutcome(root: string, args: string[]): Promise<vo
     reason: options.get("reason"),
     blockedOn: options.get("blocked-on"),
     nextIntent: options.get("next-intent"),
-    supersedes: options.get("supersedes")?.split(",")
+    supersedes: options.get("supersedes")?.split(","),
+    resolves: options.get("resolves")?.split(",")
   });
   console.log(`dev-guard record-outcome: recorded ${result.status} for task ${result.taskId} (AGENT_REPORTED)`);
 }
@@ -196,7 +201,7 @@ export async function runRecordDecision(root: string, args: string[]): Promise<v
   const decision = options.get("decision");
   if (!decision || decision === "true") throw new Error("--decision \"<the user's decision>\" is required");
   const scope = DECISION_SCOPES.find((candidate) => candidate === options.get("scope")?.toUpperCase());
-  const result = await recordUserDecision({ root, decision, scope, supersedes: options.get("supersedes")?.split(",") });
+  const result = await recordUserDecision({ root, decision, scope, supersedes: options.get("supersedes")?.split(","), parks: options.get("parks")?.split(","), verbatim: options.get("verbatim") === "true" });
   console.log(`dev-guard record-decision: recorded ${result.decisionId} (${result.scope}, USER_DECISION)`);
 }
 

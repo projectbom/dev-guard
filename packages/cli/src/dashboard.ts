@@ -10,8 +10,11 @@ import { readProjectKnowledge, type ProjectKnowledge } from "./knowledge.js";
 import { buildDashboardOverview } from "./dashboard-view.js";
 import { readProjectStateCache } from "./project-state.js";
 import { dashboardVerifiedState } from "./verified-state-view.js";
+import { dashboardGitActivity, readGitObserverAssessment, readLiveGitActivity } from "./git-activity-status.js";
+import { GitLedgerTail } from "./git-watch.js";
 import { detectLegacyGlobalInstructions, displayInstructionPath } from "./instruction-authority.js";
 import { getWriteHealth } from "./write-health.js";
+import { assessWatcher, readWatchProcessRecord, type WatchProcessRecord } from "./watch-process.js";
 import { getAgentStrategyReport } from "./agent-strategies.js";
 import { formatWatchDashboard } from "./watch-format.js";
 import { dashboardTranslations } from "./dashboard-i18n.js";
@@ -214,6 +217,18 @@ export async function startDashboardServer(root: string, options: { port?: numbe
   };
 }
 
+/** One incremental ledger tail per project: a dashboard poll reads only appended bytes, never Git itself. */
+const gitTails = new Map<string, GitLedgerTail>();
+function gitTailFor(root: string): GitLedgerTail {
+  let tail = gitTails.get(root);
+  if (!tail) {
+    if (gitTails.size >= 8) gitTails.clear();
+    tail = new GitLedgerTail(root);
+    gitTails.set(root, tail);
+  }
+  return tail;
+}
+
 async function handleRequest(root: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
   const url = new URL(request.url ?? "/", `http://${HOST}`);
   if (request.method === "POST" && url.pathname === "/api/review-complete") {
@@ -288,14 +303,16 @@ async function handleRequest(root: string, request: IncomingMessage, response: S
     try {
       // Verified state: the projection last written by prepare / validation /
       // outcome / done — the same object Handoff and Quality Report rendered.
-      const [state, efficiency, legacy, projected] = await Promise.all([
+      const [state, efficiency, legacy, projected, gitActivity, gitAssessment] = await Promise.all([
         getDashboardState(root),
         getContextEfficiencyReport(root).catch(() => undefined),
         detectLegacyGlobalInstructions().catch(() => []),
-        readProjectStateCache(root).catch(() => undefined)
+        readProjectStateCache(root).catch(() => undefined),
+        readLiveGitActivity(root, gitTailFor(root)).catch(() => undefined),
+        readGitObserverAssessment(root).catch(() => undefined)
       ]);
       // Write Health is in-process: this server runs inside the watch
-      // process, which is the one heartbeating runtime.json.
+      // process, which is the one writing runtime.json and its heartbeat.
       const writeFailure = getWriteHealth().failing[0]?.category;
       const overview = buildDashboardOverview(
         {
@@ -311,6 +328,7 @@ async function handleRequest(root: string, request: IncomingMessage, response: S
         efficiency?.taskCard?.readPlan,
         dashboardVerifiedState(projected)
       );
+      if (gitAssessment) overview.git = dashboardGitActivity(gitActivity, gitAssessment);
       sendJson(response, { state, efficiency: efficiency ?? null, overview });
     } catch (error) {
       sendJson(response, { error: errorMessage(error) }, 500);
@@ -366,8 +384,9 @@ async function readJsonBody<T>(request: IncomingMessage): Promise<T> {
 
 async function getDashboardState(root: string): Promise<DashboardState> {
   const initialized = await isDevGuardInitialized(root);
-  const [runtime, strategyReport, reports, projectState, history, knowledge, openAI] = await Promise.all([
+  const [runtime, watchRecord, strategyReport, reports, projectState, history, knowledge, openAI] = await Promise.all([
     readRuntimeState(root),
+    readWatchProcessRecord(root),
     getAgentStrategyReport(root),
     readReportState(root),
     readProjectState(root),
@@ -382,7 +401,7 @@ async function getDashboardState(root: string): Promise<DashboardState> {
     manual: false,
     runtimeVerified
   });
-  const watchRunning = isWatchRunning(runtime);
+  const watchRunning = isWatchRunning(runtime, watchRecord);
   const sessionFiles = sessionChangedFiles(runtime, projectState);
   const recentFiles = sessionFiles.slice(0, 5);
   const empty = initialized && !watchRunning && !runtime.watchStartedAt && runtime.pendingChangedFiles.length === 0 && history.length === 0;
@@ -626,10 +645,9 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-function isWatchRunning(runtime: RuntimeState): boolean {
-  if (!runtime.watchHeartbeatAt) return false;
-  const age = Date.now() - Date.parse(runtime.watchHeartbeatAt);
-  return Number.isFinite(age) && age >= 0 && age < 8_000;
+/** Same rule as `dev-guard status` (watch-process.ts): the process record is the heartbeat; runtime.json's is read for older watches. */
+function isWatchRunning(runtime: RuntimeState, record: WatchProcessRecord | undefined): boolean {
+  return assessWatcher({ now: Date.now(), runtime, ...(record ? { record } : {}) }).assessment.state === "RUNNING";
 }
 
 function sessionChangedFiles(runtime: RuntimeState, projectState: Awaited<ReturnType<typeof readProjectState>>): string[] {
@@ -1314,9 +1332,17 @@ function metricTile(m) {
     '<div class="ov-v">' + esc(v.main) + '</div>' +
     '<div class="ov-note">' + (v.note ? esc(v.note) + ' · ' : '') + evidenceTag(m.evidence) + '</div></div>';
 }
+function blockerSummary(v) {
+  const counts = [v.blockers + ' ' + t('ovBlockersInForce')];
+  if (v.parked) counts.push(v.parked + ' ' + t('ovBlockersParked'));
+  if (v.unknown) counts.push(v.unknown + ' ' + t('ovBlockersUnknown'));
+  if (v.resolved) counts.push(v.resolved + ' ' + t('ovBlockersResolved'));
+  return counts.join(' · ') + (v.blockedOn ? ' — ' + v.blockedOn : '');
+}
+
 function actionBlock(o, s) {
   const a = o.action;
-  const text = a.id === 'FIX_ISSUE' ? actionText(o.issue) : a.id === 'FIX_HEALTH' ? t('ovHealthAction_' + o.health.reason) : t('ovAct_' + a.id);
+  const text = a.id === 'RESOLVE_BLOCKER' ? t('ovAct_RESOLVE_BLOCKER') + ' ' + a.text : a.id === 'FIX_ISSUE' ? actionText(o.issue) : a.id === 'FIX_HEALTH' ? t('ovHealthAction_' + o.health.reason) : t('ovAct_' + a.id);
   let extra = '';
   if (a.command) extra += ' <code class="ov-cmd">' + esc(a.command) + '</code>';
   if (a.id === 'REVIEW_QUALITY' && Date.now() >= reviewCompleteUntil) {
@@ -1343,11 +1369,11 @@ function renderOverview(data) {
       '<div class="ov-pill health-' + esc(o.health.level) + '" data-testid="ov-health" title="' + esc(t('ovHealthReason_' + o.health.reason)) + '"><span class="ov-k">' + esc(t('ovHealth')) + '</span><b>' + esc(t('ovHealth_' + o.health.level)) + '</b></div>' +
       (o.verified
         ? '<div class="ov-pill state-' + esc(o.verified.state) + '" data-testid="ov-state" title="' + esc(o.verified.stateReason || '') + '"><span class="ov-k">' + esc(t('ovState')) + '</span><b>' + esc(t('ovState_' + o.verified.state)) + '</b></div>' +
-          '<div class="ov-pill' + (o.verified.mismatched ? ' state-FAIL' : '') + '" data-testid="ov-verified" title="' + esc(t('ovVerifiedHint')) + '"><span class="ov-k">' + esc(t('ovVerified')) + '</span><b>' + esc(o.verified.verified + ' ' + t('ovVerifiedObserved') + (o.verified.current > o.verified.verified ? ' · ' + (o.verified.current - o.verified.verified) + ' ' + t('ovVerifiedReported') : '') + (o.verified.mismatched ? ' · ' + o.verified.mismatched + ' ' + t('ovVerifiedMismatch') : '')) + '</b></div>'
+          '<div class="ov-pill' + (o.verified.mismatched ? ' state-FAIL' : '') + '" data-testid="ov-verified" title="' + esc(t('ovVerifiedHint')) + '"><span class="ov-k">' + esc(t('ovVerified')) + '</span><b>' + esc(o.verified.verified + ' ' + t('ovVerifiedObserved') + (o.verified.current > o.verified.verified ? ' · ' + (o.verified.current - o.verified.verified) + ' ' + t('ovVerifiedReported') : '') + (o.verified.mismatched ? ' · ' + o.verified.mismatched + ' ' + t('ovVerifiedMismatch') : '') + (o.verified.stale ? ' · ' + o.verified.stale + ' ' + t('ovVerifiedStale') : '') + (o.verified.uncertain ? ' · ' + o.verified.uncertain + ' ' + t('ovVerifiedUncertain') : '') + (o.verified.pointInTime ? ' · ' + o.verified.pointInTime + ' ' + t('ovVerifiedPointInTime') : '')) + '</b></div>'
         : '') +
       '<div class="ov-pill thread-' + esc(o.thread.level) + '" data-testid="ov-thread" title="' + esc(o.thread.reason) + '"><span class="ov-k">' + esc(t('ovThread')) + '</span><b>' + esc(t('ovThread_' + o.thread.level)) + '</b></div>' +
     '</div>' +
-    (o.verified && o.verified.blockedOn ? '<div class="ov-line"><span class="ov-k">' + esc(t('ovBlockedOn')) + '</span><div data-testid="ov-blocked">' + esc(o.verified.blockedOn) + '</div></div>' : '') +
+    (o.verified && (o.verified.blockers || o.verified.parked || o.verified.unknown || o.verified.resolved) ? '<div class="ov-line"><span class="ov-k">' + esc(t('ovBlockedOn')) + '</span><div data-testid="ov-blocked" title="revision ' + esc(o.verified.revision || '') + '">' + esc(blockerSummary(o.verified)) + '</div></div>' : '') +
     (o.verified && o.verified.decisions ? '<div class="ov-line"><span class="ov-k">' + esc(t('ovDecisions')) + '</span><div data-testid="ov-decisions" title="' + esc(o.verified.topDecision || '') + '">' + esc(o.verified.decisions + (o.verified.topDecision ? ' · ' + o.verified.topDecision : '')) + '</div></div>' : '') +
     (o.health.reason === 'legacy-instructions'
       ? '<div class="ov-health-note ov-health-compact" data-testid="ov-health-note"><b>' + esc(t('ovHealthReason_legacy-instructions')) + '</b>' +
@@ -1365,6 +1391,28 @@ function renderOverview(data) {
   const metrics = o.metrics.length
     ? '<section class="ov-block" data-testid="ov-metrics"><div class="section-label">' + esc(t('ovTaskSection')) + '</div><div class="ov-metrics">' + o.metrics.map(metricTile).join('') + '</div></section>'
     : '';
+
+  /* GIT ACTIVITY — external observations, read-only, never part of the task */
+  let git = '';
+  if (o.git) {
+    const g = o.git, a = g.activity;
+    const latest = a && a.recent && a.recent[0];
+    git = '<section class="ov-block" data-testid="ov-git"><div class="section-label">' + esc(t('ovGit')) + ' · ' + esc(t('ovGitSource')) + '</div><dl class="eff-kv">' +
+      kv(t('ovGitWatcher'), '<span data-testid="ov-git-watcher">' + esc(g.watcher) + '</span>' + (g.versions.running !== 'UNKNOWN' || g.watcher === 'RUNNING' ? ' · ' + esc(t('ovGitRunning') + ' ' + g.versions.running + ' / ' + t('ovGitInstalled') + ' ' + g.versions.installed) : '')) +
+      (g.fileWatcher ? kv(t('ovFileWatcher'), '<span data-testid="ov-file-watcher" title="' + esc(g.fileWatcherReason || '') + '">' + esc(g.fileWatcher) + '</span>' + (g.fileWatcherReason ? ' — ' + esc(g.fileWatcherReason) : '') + (g.excludedPaths && g.excludedPaths.length ? ' · watch.exclude: ' + esc(g.excludedPaths.join(', ')) : '')) : '') +
+      kv(t('ovGitObserver'), '<span data-testid="ov-git-observer" title="' + esc(g.observerReason) + '">' + esc(g.observer) + '</span> — ' + esc(g.observerReason)) +
+      (g.lastPollAt ? kv(t('ovGitLastPoll'), esc(relativeTime(g.lastPollAt))) : '') +
+      (g.lastFailureAt || g.lastWarning ? kv(t('ovGitLastFailure'), esc((g.lastFailureAt ? relativeTime(g.lastFailureAt) : '') + (g.lastError ? ' — ' + g.lastError : '') + (g.lastWarning ? ' — ' + g.lastWarning : ''))) : '') +
+      kv(t('ovGitWorktrees'), '<span data-testid="ov-git-worktrees">' + esc(g.worktrees) + '</span>') +
+      (g.uncommitted && g.uncommitted.length ? kv(t('ovGitUncommitted'), '<span data-testid="ov-git-uncommitted">' + g.uncommitted.map(esc).join('<br>') + '</span>') : '') +
+      (g.scope && g.scope.length ? kv(t('ovGitScope'), '<span data-testid="ov-git-scope">' + g.scope.map(s => '<span title="' + esc(s.detail) + '">' + esc(s.state + ' · ' + s.scope) + '</span>').join('<br>') + '</span>') : '') +
+      (a ? kv(t('ovGitCounts'), '<span data-testid="ov-git-counts">' + esc(a.counts.commits + ' ' + t('ovGitCommits') + ' · ' + a.counts.branchSwitches + ' ' + t('ovGitSwitches') + (a.counts.rewrites ? ' · ' + a.counts.rewrites + ' ' + t('ovGitRewrites') : '')) + '</span>') +
+        kv(t('ovGitMode'), '<span data-testid="ov-git-mode">' + esc(a.observationMode) + '</span>' + (a.observationMode === 'BACKFILL' ? ' — ' + esc(t('ovGitBackfillNote')) : ' — ' + esc(a.counts.live + ' live · ' + a.counts.backfill + ' backfill'))) +
+        kv(t('ovGitLatest'), esc(latest ? latest.at + ' · ' + latest.activity + (latest.count != null ? ' ×' + latest.count : '') + ' · ' + latest.path + ' (' + latest.mode + ')' : (a.latestActivityAt || '—'))) : '') +
+      (g.absence ? kv(t('ovGitLatest'), '<span data-testid="ov-git-absence">' + esc(g.absence) + '</span>') : '') +
+      kv(t('ovGitTask'), '<span data-testid="ov-git-task">UNKNOWN</span> — ' + esc(t('ovGitNote'))) +
+      '</dl>' + (g.notices && g.notices.length ? g.notices.map(n => '<div class="ov-line ov-health-note" data-testid="ov-git-notice">' + esc(n) + '</div>').join('') : '') + '</section>';
+  }
 
   /* CONTEXT FLOW — the one chart */
   let flow = '';
@@ -1407,6 +1455,13 @@ function renderOverview(data) {
       recent.map(r => '<div class="eff-row"><span class="lbl" title="' + esc(r.label) + '">' + esc(r.label) + '</span>' + (r.estTokens > 0 ? stackBar(r.costByCategory, r.estTokens, Math.max(2, r.estTokens / maxTask * 100), CAT_ORDER, CAT_COLOR, 'cat') : '<div></div>') + '<span class="num">' + fmtApprox(r.estTokens) + (r.sameThreadAsPrevious ? ' ↺' : '') + (r.compactions ? ' ⧉' + r.compactions : '') + '</span></div>').join('') +
       '<div class="eff-legend-line">↺ ' + esc(t('effSameThread')) + ' · ⧉ ' + esc(t('tlCOMPACTION')) + ' · ' + esc(t('effTimelineNote')) + '</div>'));
   }
+  if (o.git && o.git.activity) {
+    const a = o.git.activity;
+    sections.push(section('git', t('ovGit') + ' (' + a.worktrees.total + ')', '<dl class="eff-kv">' +
+      a.worktrees.list.map(w => kv(w.kind, esc(w.path + ' · ' + (w.status !== 'PRESENT' ? w.status + ' · ' : '') + (w.detached ? 'detached HEAD' : (w.branch || '—').replace(/^refs[/]heads[/]/, '')) + (w.head ? ' @ ' + w.head.slice(0, 9) : '') + (w.lastActivityAt ? ' · ' + w.lastActivityAt : '')))).join('') +
+      '</dl><ul class="eff-recs">' + a.recent.map(r => '<li>' + esc(r.at + ' · ' + r.activity + (r.count != null ? ' ×' + r.count : '') + ' · ' + r.path + (r.from || r.to ? ' · ' + (r.from || '?') + ' → ' + (r.to || '?') : '') + ' (' + r.mode + ')') + '</li>').join('') + '</ul>' +
+      '<div class="eff-legend-line">' + esc(a.note) + '</div>'));
+  }
   if (o.secondaryIssues.length) {
     sections.push(section('issues', t('dIssues') + ' (' + o.secondaryIssues.length + ')', '<ul class="eff-recs">' +
       o.secondaryIssues.map(i => '<li>' + esc(issueText(i)) + '<div class="why">' + esc(actionText(i)) + ' · ' + esc(i.why) + '</div></li>').join('') + '</ul>'));
@@ -1448,7 +1503,7 @@ function renderOverview(data) {
   }
   const details = '<details class="ov-details" data-testid="ov-details" data-key="details"' + (detailsOpen.details ? ' open' : '') + ' ontoggle="toggleDetails(this)"><summary>' + esc(t('ovDetails')) + '</summary><div class="ov-details-body">' + sections.join('') + '</div></details>';
 
-  root.innerHTML = now + metrics + flow + details;
+  root.innerHTML = now + metrics + git + flow + details;
 }
 
 async function tick() {

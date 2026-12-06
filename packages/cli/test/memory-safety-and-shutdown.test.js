@@ -36,6 +36,7 @@ import {
   ensureCodeIndex
 } from "../dist/runtime-state.js";
 import { readJsonFile, readTailLines } from "../dist/fs.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 const execFileAsync = promisify(execFile);
 const cleanupRoots = [];
@@ -273,6 +274,7 @@ test("Test F: dev-guard watch exits promptly on SIGINT with no leftover process"
   const cliEntry = new URL("../dist/index.js", import.meta.url).pathname;
   const child = spawn(process.execPath, [cliEntry, "watch", "--manual", "--no-dashboard", "--compact"], {
     cwd: root,
+    env: fixtureEnv(),
     stdio: ["ignore", "pipe", "pipe"]
   });
 

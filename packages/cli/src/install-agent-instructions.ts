@@ -36,6 +36,13 @@ function sharedDevGuardInstructions(_agentName: "Codex" | "Claude"): string[] {
     "- Tell the user at the task boundary: when the latest state is `SOON` or `NEW_THREAD`, end your FINAL reply for the task with the provided `userNotice` sentence (one or two sentences, in the user's language) — `SOON`: start the next large task or separate step in a fresh thread; `NEW_THREAD`: switch to a fresh thread before continuing. Put it after the results, never first.",
     "- Say nothing about threads when the state is `LOW` or `UNKNOWN`, and do not warn in intermediate updates while you are still finishing the same task.",
     "",
+    "No DevGuard MCP tools in this session (e.g. ChatGPT / Codex orchestrated in the cloud, running commands on this machine)? Run the same lifecycle from the shell — same task, evidence and handoff:",
+    "",
+    "1. Start, once per task, from the directory you work in (a linked Git worktree of this project is fine): `dev-guard agent start --task \"<the user's request>\"` (one `--input <repo-relative path>` per file the user named). Its JSON is the `prepare_task_context` result; follow it the same way, and keep its `adapter.taskId`. Do not start the same task again (a different request opens a new task); to resume it after an interruption, run `dev-guard agent start --continue --task \"<the request>\"` from the same directory.",
+    "2. Checks: run each one there through `dev-guard agent run --task-id <taskId> --kind <TEST|BUILD|TYPECHECK|LINT> -- <command>`, which records the real exit code. A check you did not run stays NOT_RECORDED; never report it as passed.",
+    "3. End: `dev-guard agent finish --task-id <taskId> --status <PASS|FAIL|STOPPED|BLOCKED|UNKNOWN> --reason \"<one sentence>\"` (plus `--next-intent` when the next step is known). `--status PASS` only when the requested work is done and its checks passed; interrupted, failed or unverified work is FAIL, STOPPED, BLOCKED or UNKNOWN, never PASS. Without `finish` the task stays open as interrupted, never done.",
+    "4. If a `dev-guard agent` command refuses or is unavailable, tell the user DevGuard did not record it and why (its `error`/`next`), then continue; never create DevGuard state yourself.",
+    "",
     "Only when MCP is unavailable or its result is insufficient, in this order:",
     "",
     `1. \`${devguardPaths.agentBrief}\` — compact current-task brief.`,
@@ -50,16 +57,16 @@ function sharedDevGuardInstructions(_agentName: "Codex" | "Claude"): string[] {
     "Validation and completion:",
     "",
     "- After running a build/test/manual check for the task, report it with `record_validation_result` — also for a check run right after `dev-guard done` in the same thread (it binds to the task just closed; do not call `prepare_task_context` again only to record it).",
-    "- When the task ends, record its outcome with `record_task_outcome`: PASS, FAIL, STOPPED (a designed safety gate stopped it on purpose), BLOCKED (waiting on an external dependency or approval) or UNKNOWN — one sentence each for `reason`, `blockedOn`, `nextIntent`. Never report a deliberate stop as FAIL.",
-    "- When the user explicitly states a decision that must carry into later work (e.g. \"do not deploy production\"), or replaces an earlier one, record it with `record_user_decision`. Never record your own inferences.",
-    "- The `state` block of `prepare_task_context` is the verified project state: `verified` checks were observed by DevGuard in your transcript; `reported` ones are an agent's word only; STOPPED/BLOCKED are not defects.",
+    "- When the task ends, record its outcome with `record_task_outcome`: PASS, FAIL, STOPPED (stopped at a designed safety gate; a defect or unfinished work may still be behind it, so say so in `reason`), BLOCKED (waiting on an external dependency or approval) or UNKNOWN — one sentence each for `reason`, `blockedOn`, `nextIntent`. Pass the `blk_` ids this task actually settled in `resolves`.",
+    "- When the user explicitly states a decision that must carry into later work (e.g. \"do not deploy production\"), replaces an earlier one (`supersedes` with its `dec_` id), or holds work (`parks` with its `blk_` id), record it with `record_user_decision`. Never record your own inferences.",
+    "- The `state` block of `prepare_task_context` is the verified project state: `verified` checks were observed by DevGuard in your transcript; `reported` ones are an agent's word only; `pointInTime` ones describe a live system at that moment; `blockers` are in force and parked work is on hold, not resolved.",
     "- Finish with `dev-guard done` (or let the installed Stop hook run it). Do not re-open the generated handoff or reports afterwards.",
     "",
     "Rules:",
     "",
     `- Do not manually edit \`${devguardPaths.contextDir}/*\`, \`${devguardPaths.reportsDir}/*\`, \`${devguardPaths.promptsDir}/*\`, or \`${devguardPaths.runtime}\`; they are generated artifacts.`,
     "- Do not make broad unrelated changes.",
-    "- Do not invent unsupported DevGuard commands; verify commands with `dev-guard --help`."
+    "- Do not invent DevGuard commands. The commands named here need no `--help` check; use `dev-guard --help` only for one you have not seen."
   ];
 }
 

@@ -160,12 +160,41 @@ export async function writeFileIfMissing(path: string, content: string): Promise
   }
 }
 
+/**
+ * Appends line-oriented text (JSONL ledgers, history, logs). A write that
+ * failed part-way (ENOSPC mid-append) leaves a torn last line without its
+ * newline; appending straight after it would glue the next, successful
+ * record onto the fragment and lose that record too. So a line append to a
+ * file that does not end in a newline starts with one: the fragment stays
+ * its own (skipped) line. One 1-byte read per append.
+ */
 export async function appendTextFile(path: string, content: string): Promise<void> {
   perfMark(`appendTextFile:${path}:mkdir-start`);
   await mkdir(dirname(path), { recursive: true });
   perfMark(`appendTextFile:${path}:mkdir-done`);
-  await appendFile(path, content, "utf8");
+  const text = content.endsWith("\n") && (await endsWithoutNewline(path)) ? `\n${content}` : content;
+  await appendFile(path, text, "utf8");
   perfMark(`appendTextFile:${path}:append-done`);
+}
+
+async function endsWithoutNewline(path: string): Promise<boolean> {
+  let handle;
+  try {
+    handle = await open(path, "r");
+  } catch {
+    return false;
+  }
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return false;
+    const last = Buffer.alloc(1);
+    await handle.read(last, 0, 1, size - 1);
+    return last[0] !== 0x0a;
+  } catch {
+    return false;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 export async function writeTextFile(path: string, content: string): Promise<void> {

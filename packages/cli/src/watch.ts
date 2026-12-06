@@ -1,6 +1,6 @@
 import { existsSync, watch as fsWatch } from "node:fs";
 import { stat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import {
   ensureDevguardWorkspace,
   hashRuntimeFiles,
@@ -22,8 +22,34 @@ import { defaultWatchConfig, loadWatchConfig, type WatchConfig } from "./config.
 import { formatPreparation, prepareWatchProject, validateProjectRoot } from "./prepare.js";
 import { logMemSnapshot, logTopReads, memDebugEnabled } from "./mem-debug.js";
 import { isWriteBackingOff } from "./write-health.js";
+import { GIT_WATCH_DEFAULTS, startGitWatch, type GitWatchLoop } from "./git-watch.js";
+import { WorktreeBoundaryFilter, classifyGitEntry, type WorktreeBoundaryKind } from "./worktree-boundary.js";
+import { NEAR_LIMIT_RATIO, WATCH_PROCESS_SCHEMA_VERSION, acquireWatchLock, WATCH_RECORD_REFRESH_MS, fileWatcherErrorSummary, fileWatcherState, loadedBuild, observerHealthFromStats, writeWatchProcessRecord, type FileWatcherHealthRecord } from "./watch-process.js";
+import { CacheDirFilter, compileWatchExclude, matchWatchExclude, type CacheEvidence, type WatchExcludeSet } from "./watch-scope.js";
+import { installSpawnFdReserve } from "./spawn-fd-reserve.js";
 
 const HEARTBEAT_FAILURE_BACKOFF_MS = 5_000;
+/** Test/diagnostic hook (like DEV_GUARD_GIT_POLL_MS): a shorter interval, never below 100 ms. */
+const intervalFromEnv = (name: string, fallback: number): number => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value >= 100 ? value : fallback;
+};
+/** How often separate Git trees kept out of the file watcher are re-checked (a `.git` removed in place). */
+const SEPARATE_TREE_RECHECK_MS = intervalFromEnv("DEV_GUARD_SEPARATE_TREE_RECHECK_MS", 30_000);
+/** A watcher rebuild (new tree found while watching, or one became a plain directory) at most this often. */
+const WATCHER_REBUILD_MIN_INTERVAL_MS = intervalFromEnv("DEV_GUARD_WATCHER_REBUILD_MIN_MS", 30_000);
+const WATCHER_REBUILD_DEBOUNCE_MS = Math.min(2_000, WATCHER_REBUILD_MIN_INTERVAL_MS);
+const MAX_TRACKED_SEPARATE_TREES = 256;
+const MAX_TRACKED_EXCLUDED_DIRS = 1_024;
+/**
+ * macOS: libuv keeps every directory watch of a process in ONE FSEvents
+ * stream, which takes at most 4,096 paths. Past that, the stream cannot
+ * start and EVERY directory watch of the process gets EMFILE — not just the
+ * excess (measured: 4,096 empty directories watch fine, 4,100 fail all
+ * 4,100). Elsewhere: no such per-process cap (Linux has inotify's own,
+ * system-wide limit).
+ */
+const DIR_WATCH_LIMIT: number | undefined = process.platform === "darwin" ? intervalFromEnv("DEV_GUARD_DIR_WATCH_LIMIT", 4_096) : undefined;
 
 type WatchStatus = "idle" | "active" | "ready_for_done" | "finalizing" | "processed";
 
@@ -36,6 +62,17 @@ interface WatchOptions {
   manual: boolean;
   dashboard: boolean;
   autoCompleteDelayMs: number;
+  /**
+   * Git Observer (P0-1): on by default — commits, branch switches, HEAD
+   * rewrites and uncommitted changes of separate worktrees. Off only by
+   * --no-git-observer, DEV_GUARD_GIT_OBSERVER=0 or watch.gitObserver=false.
+   */
+  gitObserver: boolean;
+  /** Where the on/off came from (shown at start, so an opt-out is never silent). */
+  gitObserverSource: "default" | "flag" | "env" | "config";
+  gitPollMs: number;
+  /** `watch.exclude`: project-relative paths the file watcher never enters (watch-scope.ts). */
+  exclude: WatchExcludeSet;
 }
 
 const watchRoots = [".", "app", "components", "lib", "hooks", "utils", "constants", "styles", "supabase", "src", "packages", "docs", DEVGUARD_DIR];
@@ -53,6 +90,44 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
   }
   const watchConfig = await loadWatchConfig(root);
   const options = parseWatchOptions(args, watchConfig);
+  // One watch per project, decided before anything starts (dashboard port,
+  // hooks, the file watcher). A running watch is never stopped for the user.
+  const lockAttempt = acquireWatchLock(root).catch((error: unknown) => {
+    console.error(`dev-guard watch: could not check for another watch (${errorMessage(error)}); starting anyway`);
+    return undefined;
+  });
+  // Ctrl+C while still starting (prepare can take a while on a large
+  // project): release the lock and leave, instead of dying with it held.
+  // Installed before the lock is taken: the lock file exists as soon as
+  // acquireWatchLock writes it, and a Ctrl+C in that turn used to kill the
+  // watch by the default signal action with the lock still held.
+  const earlyStop = () => {
+    void lockAttempt.then((taken) => (taken?.acquired ? taken.release() : undefined)).finally(() => process.exit(130));
+  };
+  // ONE listener per signal for the whole run; only its target changes once
+  // startup is done. Swapping listeners (remove earlyStop, then add
+  // shutdown) dropped a Ctrl+C that arrived in that turn: Node closes the
+  // signal handle when the listener count reaches 0, and a signal libuv had
+  // already caught for the closed handle is never delivered to the new one.
+  // The watch then kept running after Ctrl+C.
+  let onStopSignal: () => void = earlyStop;
+  const stopSignal = () => onStopSignal();
+  process.on("SIGINT", stopSignal);
+  process.on("SIGTERM", stopSignal);
+  const lock = await lockAttempt;
+  if (lock && !lock.acquired) {
+    const { holder } = lock;
+    console.error(`dev-guard watch: another watch is already running for this project${holder.pid ? ` (pid ${holder.pid}${holder.startedAt ? `, started ${holder.startedAt}` : ""})` : ""} — ${holder.reason}.`);
+    console.error("  Nothing was started. That watch keeps running; DevGuard never stops it for you. To restart, stop it first (Ctrl+C in its terminal), then run `dev-guard watch` again.");
+    process.exitCode = 1;
+    return;
+  }
+  if (lock?.acquired && lock.tookOver) console.log(`watch: took over a stale watch lock — ${lock.tookOver}`);
+  // Before the file watcher takes thousands of fds: keep a few low fd numbers
+  // for child processes (macOS posix_spawn refuses pipe fds >= 10,240 — see
+  // spawn-fd-reserve.ts). Without it every `git` of the watch failed with
+  // `spawn EBADF` on a large project.
+  installSpawnFdReserve();
   const locale = await refreshRuntimeLocale(root);
   let dashboard: DashboardServerHandle | undefined;
   let dashboardOpenFailed = false;
@@ -131,6 +206,28 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
   let lastPrintedKey = "";
   let lastTransitionKey = "";
   let lastSeenProcessedAt = (await readProjectState(root)).lastProcessedAt;
+  const worktreeBoundaries = new WorktreeBoundaryFilter(root);
+  const reportedBoundaries = new Set<string>();
+  const cacheDirs = new CacheDirFilter(root);
+  /**
+   * Directories kept out of the file watcher by watch.exclude or as a
+   * verified cache (bounded). An event from one of them — a cache that
+   * appeared while the watcher was already inside, the removal of an
+   * excluded directory — is never a project change.
+   */
+  const excludedDirs = new Map<string, WatchExclusion>();
+  const excludedAncestor = (path: string): string | undefined => {
+    if (excludedDirs.size === 0) return undefined;
+    let index = path.indexOf("/");
+    for (;;) {
+      const dir = index < 0 ? path : path.slice(0, index);
+      if (excludedDirs.has(dir)) return dir;
+      if (index < 0) return undefined;
+      index = path.indexOf("/", index + 1);
+    }
+  };
+  /** The active file watcher (replaced by a rebuild). */
+  let currentWatcher: unknown;
 
   const printState = async (nextStatus: WatchStatus) => {
     const runtime = await readRuntimeState(root);
@@ -169,11 +266,12 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
   };
 
   const refreshExternalDoneState = async () => {
-    const [runtime, projectState] = await Promise.all([readRuntimeState(root), readProjectState(root)]);
+    const projectState = await readProjectState(root);
     const processedAt = projectState.lastProcessedAt;
     if (!processedAt || processedAt === lastSeenProcessedAt) {
       return;
     }
+    const runtime = await readRuntimeState(root);
     const pendingIsStale = runtime.pendingChangedFiles.length === 0 || (await allPendingFilesAtOrBefore(root, runtime.pendingChangedFiles, processedAt));
     if (pendingIsStale) {
       lastSeenProcessedAt = processedAt;
@@ -271,6 +369,47 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     if (isIgnoredWatchPath(path) || isLockfilePath(path, options)) {
       return;
     }
+    // watch.exclude and verified caches: never a project change (the
+    // fs.watch fallback and a watcher that entered a directory before it
+    // became a cache still deliver events from there).
+    const normalizedPath = path.replace(/\\/g, "/");
+    if (matchWatchExclude(options.exclude, normalizedPath)) return;
+    const cache = cacheDirs.cacheAncestorSync(normalizedPath);
+    if (cache) {
+      // Once per directory (getWatched() walks every watched path).
+      if (!excludedDirs.has(cache.dir) && watcherIsInside(currentWatcher, join(root, cache.dir))) {
+        onExcluded(cache.dir, { source: "cache", evidence: cache.evidence });
+        scheduleWatcherRebuild(`${cache.dir}/ is a verified cache (${cache.evidence.evidence})`);
+      }
+      return;
+    }
+    const formerCache = excludedAncestor(normalizedPath);
+    if (formerCache) {
+      // No longer a cache: removed (its removal is no project change), or
+      // recreated as a plain directory (watched again from now on).
+      excludedDirs.delete(formerCache);
+      reportedExclusions.delete(formerCache);
+      cacheDirs.forget(formerCache);
+      if (!(await stat(join(root, formerCache)).then(() => true).catch(() => false))) return;
+    }
+    // A separate Git working tree inside the project (a linked worktree under
+    // .local/, a nested clone): never a change of the main task. The Git
+    // Observer records what happens there; the file watcher stays out of it.
+    const boundary = await worktreeBoundaries.boundaryFor(path).catch(() => undefined);
+    if (boundary) {
+      if (!options.compact && !reportedBoundaries.has(boundary.dir)) {
+        if (reportedBoundaries.size >= 256) reportedBoundaries.clear();
+        reportedBoundaries.add(boundary.dir);
+        console.log(`change ignored: ${boundary.dir}/ is a separate Git ${boundary.kind === "LINKED" ? "worktree" : "repository"} — not a change of this project's task${options.gitObserver ? " (the Git observer records its commits)" : ""}`);
+      }
+      // Found only now (it appeared while the watch was already inside it):
+      // rebuild the file watcher so the tree stops being watched at all.
+      if (watcherIsInside(currentWatcher, join(root, boundary.dir))) {
+        trackSeparateTree(boundary.dir, boundary.kind);
+        scheduleWatcherRebuild(`${boundary.dir}/ became a separate Git ${boundary.kind === "LINKED" ? "worktree" : "repository"}`);
+      }
+      return;
+    }
 
     // If auto-finalization is actively running, buffer the change for replay afterwards
     if (isAutoFinalizing) {
@@ -342,8 +481,224 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       });
   };
 
-  const watcher = await createWatcher(root, enqueueChange, options);
+  // Separate Git trees (linked worktrees, nested clones) are kept out of the
+  // file watcher from the first traversal on: chokidar never enters them.
+  // Tracked (bounded) so a tree that later becomes a plain directory is
+  // watched again.
+  const separateTrees = new Map<string, WorktreeBoundaryKind>();
+  const trackSeparateTree = (dir: string, kind: WorktreeBoundaryKind): boolean => {
+    if (separateTrees.has(dir)) return false;
+    if (separateTrees.size >= MAX_TRACKED_SEPARATE_TREES) separateTrees.delete(separateTrees.keys().next().value as string);
+    separateTrees.set(dir, kind);
+    return true;
+  };
+  const onSeparateTree = (dir: string, kind: WorktreeBoundaryKind) => {
+    if (!trackSeparateTree(dir, kind) || options.compact) return;
+    console.log(`not watched: ${dir}/ is a separate Git ${kind === "LINKED" ? "worktree" : "repository"} — its edits are not this project's task${options.gitObserver ? " (the Git observer records its commits)" : ""}`);
+  };
+  const reportedExclusions = new Set<string>();
+  const onExcluded = (dir: string, why: WatchExclusion) => {
+    if (!excludedDirs.has(dir)) {
+      if (excludedDirs.size >= MAX_TRACKED_EXCLUDED_DIRS) excludedDirs.delete(excludedDirs.keys().next().value as string);
+      excludedDirs.set(dir, why);
+    }
+    if (why.source !== "cache" || options.compact || reportedExclusions.has(dir)) return;
+    reportedExclusions.add(dir);
+    console.log(`not watched: ${dir}/ is a verified cache — ${why.evidence.evidence}`);
+  };
+  const ignored = createWatchIgnored(root, options, worktreeBoundaries, onSeparateTree, { caches: cacheDirs, exclude: options.exclude, onExcluded });
+  // Shown always (compact too): these are the user's own decisions, and
+  // what they cost must be visible.
+  for (const rejected of options.exclude.rejected) console.error(`watch warning: watch.exclude entry "${rejected.entry}" ignored — ${rejected.reason}`);
+  for (const entry of options.exclude.paths) {
+    const exists = await stat(join(root, entry)).then(() => true).catch(() => false);
+    console.log(`not watched (watch.exclude): ${entry}${exists ? "/" : " — not found (entries match exact, case-sensitive project-relative paths)"}`);
+  }
+  if (options.exclude.paths.length > 0) {
+    console.log("  The file watcher does not see edits there: they are never pending and never auto-finalize. `dev-guard done` still lists those that are in the project's own `git status`; the Git observer covers only separate Git worktrees (their commits and uncommitted changes), never a plain excluded directory.");
+  }
+
+  // Rebuild = a fresh watcher with the current exclusions; the old one is
+  // closed only once the new one is ready, so no project edit goes unseen
+  // in between (a duplicate event in the overlap is harmless).
+  let rebuildTimer: NodeJS.Timeout | undefined;
+  let rebuilding = false;
+  let lastRebuildAt = 0;
+  let shuttingDown = false;
+  const scheduleWatcherRebuild = (why: string) => {
+    if (rebuildTimer || rebuilding || shuttingDown) return;
+    const wait = Math.max(WATCHER_REBUILD_DEBOUNCE_MS, lastRebuildAt + WATCHER_REBUILD_MIN_INTERVAL_MS - Date.now());
+    rebuildTimer = setTimeout(() => {
+      rebuildTimer = undefined;
+      void rebuildWatcher(why);
+    }, wait);
+  };
+  const rebuildWatcher = async (why: string) => {
+    if (rebuilding || shuttingDown) return;
+    rebuilding = true;
+    lastRebuildAt = Date.now();
+    try {
+      // The overlap does not double the directory watches: chokidar shares
+      // one fs.watch per path between the watchers of a process (measured
+      // on a 3,000-directory tree next to macOS's 4,096 cap: no EMFILE).
+      const next = await createWatcher(root, enqueueChange, options, ignored);
+      await watcherReady(next);
+      if (shuttingDown) {
+        await closeWatcher(next).catch(() => undefined);
+        return;
+      }
+      const previous = currentWatcher;
+      currentWatcher = next;
+      await closeWatcher(previous).catch(() => undefined);
+      if (!options.compact) console.log(`file watcher refreshed: ${why}`);
+    } catch (error) {
+      console.error(`watch warning: file watcher refresh failed (${errorMessage(error)}); the previous watcher stays active`);
+    } finally {
+      rebuilding = false;
+    }
+  };
+  const dropVanishedExclusions = async () => {
+    for (const [dir, why] of [...excludedDirs]) {
+      if (why.source !== "cache") continue;
+      const exists = await stat(join(root, dir)).then((info) => info.isDirectory()).catch(() => false);
+      if (!exists) {
+        excludedDirs.delete(dir);
+        reportedExclusions.delete(dir);
+        cacheDirs.forget(dir);
+      }
+    }
+  };
+  let lastSeparateTreeCheckAt = Date.now();
+  const recheckSeparateTrees = async () => {
+    lastSeparateTreeCheckAt = Date.now();
+    for (const dir of [...separateTrees.keys()]) {
+      const abs = join(root, dir);
+      const exists = await stat(abs).then((info) => info.isDirectory()).catch(() => false);
+      // Gone: chokidar's parent directory sees a re-creation and classifies it afresh.
+      if (!exists) {
+        separateTrees.delete(dir);
+        worktreeBoundaries.forget(dir);
+        continue;
+      }
+      if ((await classifyGitEntry(abs).catch(() => "CLONE" as const)) === null) {
+        separateTrees.delete(dir);
+        worktreeBoundaries.forget(dir);
+        reportedBoundaries.delete(dir);
+        scheduleWatcherRebuild(`${dir}/ is no longer a separate Git tree — watched again`);
+      }
+    }
+  };
+  currentWatcher = await createWatcher(root, enqueueChange, options, ignored);
   logMemSnapshot("runWatch:after-createWatcher");
+  if (memDebugEnabled()) void watcherReady(currentWatcher).then(() => logMemSnapshot("runWatch:watcher-ready", { separateTrees: separateTrees.size }));
+  // Independent of the file watcher above: it only appends Git activity to
+  // the ledger. No processDoneEvent, no runtime.json, no task/validation.
+  let gitWatch: GitWatchLoop | undefined;
+  if (options.gitObserver) {
+    const signalsEnv = process.env.DEV_GUARD_UNCOMMITTED_SIGNALS;
+    const fallbackMs = Number(process.env.DEV_GUARD_UNCOMMITTED_FALLBACK_MS);
+    gitWatch = startGitWatch(root, {
+      intervalMs: options.gitPollMs,
+      log: options.compact ? undefined : (line) => console.log(line),
+      warn: (line) => console.error(`watch warning: ${line}`),
+      uncommitted: {
+        ...(signalsEnv === "fs-events" ? { signals: true } : signalsEnv === "periodic" ? { signals: false } : {}),
+        ...(Number.isFinite(fallbackMs) && fallbackMs >= 100 ? { fallbackMs } : {}),
+        // One recursive watch per separate worktree is one more path in the
+        // process's FSEvents stream: started only while the file watcher's
+        // directory count leaves headroom under the cap (never the cause of an EMFILE).
+        canAddSignalWatch: (current) => {
+          if (DIR_WATCH_LIMIT === undefined) return true;
+          const health = watcherHealth(currentWatcher);
+          if (!health?.readyAt || health.directories === undefined || fileWatcherState(health) === "DEGRADED") return false;
+          return health.directories + current + 1 <= Math.floor(DIR_WATCH_LIMIT * NEAR_LIMIT_RATIO);
+        }
+      }
+    });
+    if (!options.compact) {
+      const signals = gitWatch.signals?.enabled ? "edit signals (one watch per separate worktree)" : "a slow periodic check";
+      console.log(`Git observer: on — every ${options.gitPollMs / 1000}s: main + linked worktrees, commits, branch switches, HEAD rewrites; uncommitted changes of separate worktrees via \`git status\` on ${signals}. Observations only — never a task, completion or validation.`);
+    }
+  } else {
+    console.log(`Git observer: off (${options.gitObserverSource === "flag" ? "--no-git-observer" : options.gitObserverSource === "env" ? "DEV_GUARD_GIT_OBSERVER=0" : "watch.gitObserver=false"}) — commits and edits in separate worktrees are not observed.`);
+  }
+  // This process's own record (pid, build, Git Observer health) for status /
+  // dashboard / prepare — and the watch's liveness heartbeat (a few hundred
+  // bytes every WATCH_RECORD_REFRESH_MS, instead of rewriting runtime.json).
+  // Single writer; never Git state (that is the ledger).
+  const build = loadedBuild();
+  const processStartedAt = new Date().toISOString();
+  const recordPath = join(root, devguardPaths.watchProcess);
+  let lastRecordBody = "";
+  let lastRecordWriteAt = 0;
+  const fileWatcherRecord = (): FileWatcherHealthRecord | undefined => {
+    const health = watcherHealth(currentWatcher);
+    if (!health) return undefined;
+    let caches = 0;
+    for (const why of excludedDirs.values()) if (why.source === "cache") caches += 1;
+    return {
+      ...health,
+      errors: { ...health.errors },
+      excluded: { caches, userPaths: [...options.exclude.paths], separateTrees: separateTrees.size },
+      ...(DIR_WATCH_LIMIT !== undefined ? { dirWatchLimit: DIR_WATCH_LIMIT } : {}),
+      ...(options.exclude.rejected.length > 0 ? { rejectedExcludes: options.exclude.rejected.map((rejected) => rejected.entry) } : {})
+    };
+  };
+  // One line when a watcher finishes its initial traversal, and one more if
+  // it degrades later (a directory added afterwards that cannot be watched).
+  let readinessReportedFor: unknown;
+  let degradedReportedFor: unknown;
+  const reportWatcherReadiness = () => {
+    const health = fileWatcherRecord();
+    if (!health?.readyAt) return;
+    const state = fileWatcherState(health);
+    const scope = [
+      health.excluded.caches ? `${health.excluded.caches} verified cache dir(s)` : "",
+      health.excluded.userPaths.length ? `${health.excluded.userPaths.length} watch.exclude path(s)` : "",
+      health.excluded.separateTrees ? `${health.excluded.separateTrees} separate Git tree(s)` : ""
+    ].filter(Boolean);
+    const summary = `${health.directories ?? "?"} directories, initial scan ${((health.readyMs ?? 0) / 1000).toFixed(1)}s${scope.length ? `; not entered: ${scope.join(", ")}` : ""}`;
+    if (state === "DEGRADED") {
+      if (degradedReportedFor === currentWatcher) return;
+      degradedReportedFor = currentWatcher;
+      readinessReportedFor = currentWatcher;
+      console.error(`file watcher: DEGRADED — ${health.backend === "fs.watch-fallback" ? health.lastError : `${fileWatcherErrorSummary(health.errors)} watch registration error(s): some project paths are not watched, so edits there go unseen`} (${summary})`);
+      console.error("  recovery: list large non-source directories (copies, data) in watch.exclude in .devguard/config.json, then restart dev-guard watch");
+      return;
+    }
+    if (readinessReportedFor === currentWatcher) return;
+    readinessReportedFor = currentWatcher;
+    if (!options.compact) console.log(`file watcher: ${state} — ${summary}`);
+    if (health.dirWatchLimit && health.directories !== undefined && health.directories >= Math.floor(health.dirWatchLimit * NEAR_LIMIT_RATIO)) {
+      console.error(`watch warning: ${health.directories} of the ${health.dirWatchLimit} directory watches macOS allows a process — past the limit EVERY directory watch fails (EMFILE). List large non-source directories in watch.exclude in .devguard/config.json.`);
+    }
+  };
+  const writeProcessRecord = async (stoppedAt?: string): Promise<void> => {
+    const health = observerHealthFromStats(options.gitObserver, options.gitPollMs, gitWatch?.stats);
+    const fileWatcher = fileWatcherRecord();
+    const body = JSON.stringify([health, fileWatcher]);
+    const now = Date.now();
+    if (!stoppedAt && body === lastRecordBody && now - lastRecordWriteAt < WATCH_RECORD_REFRESH_MS) return;
+    if (!stoppedAt && isWriteBackingOff(recordPath, HEARTBEAT_FAILURE_BACKOFF_MS, now)) return;
+    lastRecordBody = body;
+    lastRecordWriteAt = now;
+    await writeWatchProcessRecord(root, {
+      schemaVersion: WATCH_PROCESS_SCHEMA_VERSION,
+      pid: process.pid,
+      cliVersion: build.version,
+      build: { module: build.module, ...(build.builtAt ? { builtAt: build.builtAt } : {}) },
+      startedAt: processStartedAt,
+      heartbeatAt: new Date(now).toISOString(),
+      ...(stoppedAt ? { stoppedAt } : {}),
+      gitObserver: health,
+      ...(fileWatcher ? { fileWatcher } : {})
+    }).catch(() => undefined);
+  };
+  await writeProcessRecord();
+  void watcherReady(currentWatcher).then(() => {
+    reportWatcherReadiness();
+    return writeProcessRecord();
+  });
   if (!options.dashboard) {
     await printState(status);
   }
@@ -359,32 +714,41 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
         }
       }, 2000)
     : undefined;
+  // The 1 s tick reads runtime.json / state.json only when one of them
+  // changed (inode/size/mtime): an idle watch no longer parses a multi-MB
+  // runtime.json every second, and no longer rewrites it every ~5 s for a
+  // heartbeat — the process record above carries that.
+  const runtimeAbs = join(root, devguardPaths.runtime);
+  const stateAbs = join(root, devguardPaths.state);
+  let lastExternalKey = "";
+  let runtimeStatusCache: { sig: string; status: string } = { sig: "", status: "idle" };
   refreshTimer = setInterval(() => {
     void (async () => {
+      const [runtimeSig, stateSig] = await Promise.all([fileSignature(runtimeAbs), fileSignature(stateAbs)]);
       if (!isAutoFinalizing) {
-        await refreshExternalDoneState();
+        const key = `${runtimeSig}|${stateSig}|${lastSeenProcessedAt ?? ""}`;
+        if (key !== lastExternalKey) {
+          await refreshExternalDoneState();
+          lastExternalKey = `${await fileSignature(runtimeAbs)}|${await fileSignature(stateAbs)}|${lastSeenProcessedAt ?? ""}`;
+        }
       }
-      const runtime = await readRuntimeState(root);
-      const now = Date.now();
-      // While runtime.json writes are failing (e.g. disk full), retry the
-      // heartbeat at most every HEARTBEAT_FAILURE_BACKOFF_MS instead of every
-      // tick; the first success after that clears Write Health on its own.
-      const backingOff = isWriteBackingOff(join(root, devguardPaths.runtime), HEARTBEAT_FAILURE_BACKOFF_MS, now);
-      if (!backingOff && (!runtime.watchHeartbeatAt || now - Date.parse(runtime.watchHeartbeatAt) > 4_000)) {
-        await writeRuntimeState(root, {
-          ...runtime,
-          watchHeartbeatAt: new Date(now).toISOString()
-        });
+      await writeProcessRecord();
+      if (runtimeStatusCache.sig !== runtimeSig) {
+        runtimeStatusCache = { sig: runtimeSig, status: (await readRuntimeState(root)).lastStatus ?? "idle" };
       }
-      if ((runtime.lastStatus ?? "idle") === "active") {
+      if (runtimeStatusCache.status === "active") {
         await printState("active");
       }
+      if ((separateTrees.size > 0 || excludedDirs.size > 0) && Date.now() - lastSeparateTreeCheckAt >= SEPARATE_TREE_RECHECK_MS) {
+        await recheckSeparateTrees();
+        await dropVanishedExclusions();
+      }
+      reportWatcherReadiness();
     })().catch((error) => {
       console.error(`watch warning: ${errorMessage(error)}`);
     });
   }, 1000);
 
-  let shuttingDown = false;
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -396,12 +760,26 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     forceExit.unref();
     clearTimeout(stableTimer);
     clearTimeout(autoCompleteTimer);
+    clearTimeout(rebuildTimer);
     clearInterval(refreshTimer);
     if (debugTimer) clearInterval(debugTimer);
     try {
-      await closeWatcher(watcher);
+      await gitWatch?.stop();
     } catch (error) {
-      console.error(`watch warning: failed to close file watcher cleanly: ${errorMessage(error)}`);
+      console.error(`watch warning: failed to stop the Git observer cleanly: ${errorMessage(error)}`);
+    }
+    await writeProcessRecord(new Date().toISOString()).catch(() => undefined);
+    if (lock?.acquired) await lock.release().catch(() => undefined);
+    // The file watcher is not closed handle by handle: process.exit below
+    // releases every watch at once, while closing them one by one blocks
+    // for O(n²) on macOS (~45 s for 3,000 directories — Ctrl+C would hang).
+    // The fs.watch fallback (one handle) is closed as before.
+    if (Array.isArray(currentWatcher)) {
+      try {
+        await closeWatcher(currentWatcher);
+      } catch (error) {
+        console.error(`watch warning: failed to close file watcher cleanly: ${errorMessage(error)}`);
+      }
     }
     try {
       await dashboard?.close();
@@ -413,8 +791,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     process.exit(0);
   };
 
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  onStopSignal = () => void shutdown();
 
   await new Promise<void>(() => {
     // Keep process alive until SIGINT/SIGTERM.
@@ -487,6 +864,36 @@ function parseWatchOptions(args: string[], config: WatchConfig): WatchOptions {
   // Auto-complete: disabled by --manual, --no-auto-complete, or config.autoComplete=false
   const autoCompleteEnabled = !manual && !args.includes("--no-auto-complete") && (config.autoComplete ?? defaultWatchConfig.autoComplete);
 
+  // Git Observer: on by default. --no-git-observer / --git-observer, then
+  // DEV_GUARD_GIT_OBSERVER (0/false/off or 1/true/on), then watch.gitObserver.
+  const envObserver = (process.env.DEV_GUARD_GIT_OBSERVER ?? "").trim().toLowerCase();
+  let gitObserver = true;
+  let gitObserverSource: WatchOptions["gitObserverSource"] = "default";
+  if (args.includes("--no-git-observer")) {
+    gitObserver = false;
+    gitObserverSource = "flag";
+  } else if (args.includes("--git-observer")) {
+    gitObserverSource = "flag";
+  } else if (["0", "false", "off", "no"].includes(envObserver)) {
+    gitObserver = false;
+    gitObserverSource = "env";
+  } else if (["1", "true", "on", "yes"].includes(envObserver)) {
+    gitObserverSource = "env";
+  } else if (config.gitObserver === false) {
+    gitObserver = false;
+    gitObserverSource = "config";
+  }
+  let gitPollMs: number = GIT_WATCH_DEFAULTS.intervalMs;
+  if (args.includes("--git-poll-interval")) {
+    const seconds = readNumberOption(args, "--git-poll-interval", GIT_WATCH_DEFAULTS.intervalMs / 1000);
+    if (seconds < 1) throw new Error("--git-poll-interval must be at least 1 (seconds).");
+    gitPollMs = seconds * 1000;
+  } else if (process.env.DEV_GUARD_GIT_POLL_MS) {
+    // Test/diagnostic hook: sub-second polling for lifecycle tests.
+    const ms = Number(process.env.DEV_GUARD_GIT_POLL_MS);
+    if (Number.isFinite(ms) && ms >= 20) gitPollMs = ms;
+  }
+
   return {
     stableAfterMs: stableAfterSec * 1000,
     compact,
@@ -495,11 +902,107 @@ function parseWatchOptions(args: string[], config: WatchConfig): WatchOptions {
     includeLockfiles,
     manual,
     dashboard,
-    autoCompleteDelayMs: autoCompleteEnabled ? autoCompleteDelaySec * 1000 : 0
+    autoCompleteDelayMs: autoCompleteEnabled ? autoCompleteDelaySec * 1000 : 0,
+    gitObserver,
+    gitObserverSource,
+    gitPollMs,
+    exclude: compileWatchExclude(config.exclude)
   };
 }
 
-async function createWatcher(root: string, onChange: (path: string) => Promise<void> | void, options: WatchOptions): Promise<unknown> {
+/** Why the file watcher keeps out of a directory (beyond the fixed ignore rule and separate Git trees). */
+export type WatchExclusion = { source: "watch.exclude"; entry: string } | { source: "cache"; evidence: CacheEvidence };
+
+export interface WatchScopeOptions {
+  /** Verified caches (watch-scope.ts): never traversed. */
+  caches?: CacheDirFilter;
+  /** `watch.exclude`: never traversed. */
+  exclude?: WatchExcludeSet;
+  onExcluded?: (dir: string, why: WatchExclusion) => void;
+}
+
+/**
+ * The file watcher's ignore rule. Besides DevGuard's own artifacts, generated
+ * output and lockfiles, a directory that is the root of a separate Git tree
+ * (linked worktree, nested clone — not a submodule; see worktree-boundary.ts)
+ * is ignored, so chokidar never traverses or watches inside it. So are a
+ * path listed in `watch.exclude` and a directory proven to be a tool cache
+ * (watch-scope.ts) — decided before chokidar reads the directory, so no
+ * fs.watch handle is ever opened inside. Only directories are classified,
+ * one cached lstat each; a failed check never excludes a directory.
+ */
+export function createWatchIgnored(
+  root: string,
+  options: { includeLockfiles: boolean },
+  gate: WorktreeBoundaryFilter,
+  onSeparateTree?: (dir: string, kind: WorktreeBoundaryKind) => void,
+  scope: WatchScopeOptions = {}
+): (path: string, stats?: { isDirectory(): boolean; ino?: number }) => boolean {
+  return (path, stats) => {
+    // relative(root, path), not a string-prefix replace: chokidar calls
+    // `ignored` for the watch ROOT itself too (and that path has no
+    // trailing "root/" to strip), so a naive `path.replace(\`${root}/\`,
+    // "")` leaves the FULL ABSOLUTE path — including every ancestor
+    // directory segment OUTSIDE the project — unstripped. isIgnoredWatchPath
+    // matches by path SEGMENT, so an ancestor directory that happens to
+    // start with "devguard-" (a sibling checkout, a parent folder named
+    // after a generated-dir pattern, etc.) silently classified the ROOT
+    // itself as an ignored DevGuard artifact, which made chokidar watch
+    // nothing at all — no files, no changes, ever, with zero error
+    // output. Reproduced directly: a project at
+    // /tmp/devguard-whatever-test/ never saw a single file change.
+    // relative() always returns "" for the root itself (never matches
+    // any ignore pattern) and the correct project-relative path for
+    // everything else, regardless of trailing slashes.
+    const normalized = relative(root, path);
+    // A `.git` entry seen inside a watched directory (`git init`, `git clone`,
+    // `git worktree add` there): that directory's cached "not a separate
+    // tree" answer is void now. Without this, an edit made within the
+    // negative TTL was still a project change and the watcher was not
+    // rebuilt until a later event happened to re-classify the directory.
+    // (`.git` itself stays ignored: chokidar never emits an event for it.)
+    if (basename(normalized) === ".git") {
+      const parentDir = dirname(normalized);
+      if (parentDir && parentDir !== "." && !parentDir.startsWith("..")) gate.forget(parentDir);
+    }
+    if ((!isWatchUiRefreshPath(normalized) && isIgnoredWatchPath(normalized)) || isLockfilePath(normalized, options)) return true;
+    if (!normalized || normalized.startsWith("..")) return false;
+    const rel = sep === "/" ? normalized : normalized.split(sep).join("/");
+    if (scope.exclude) {
+      const entry = matchWatchExclude(scope.exclude, rel);
+      if (entry) {
+        if (entry === rel) scope.onExcluded?.(entry, { source: "watch.exclude", entry });
+        return true;
+      }
+    }
+    if (stats && !stats.isDirectory()) return false;
+    try {
+      const kind = gate.separateTreeSync(normalized, stats?.ino);
+      if (kind) {
+        onSeparateTree?.(rel, kind);
+        return true;
+      }
+    } catch {
+      // never excludes on a failed check
+    }
+    if (!scope.caches) return false;
+    try {
+      const evidence = scope.caches.cacheDirSync(rel, stats?.ino);
+      if (!evidence) return false;
+      scope.onExcluded?.(rel, { source: "cache", evidence });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+async function createWatcher(
+  root: string,
+  onChange: (path: string) => Promise<void> | void,
+  options: WatchOptions,
+  ignored: (path: string, stats?: { isDirectory(): boolean; ino?: number }) => boolean
+): Promise<unknown> {
   const existingRoots = watchRoots.map((path) => join(root, path)).filter((path) => existsSync(path));
   const rootWatchPath = join(root, ".");
   const paths = existingRoots.includes(rootWatchPath) ? [rootWatchPath] : existingRoots.length > 0 ? existingRoots : [root];
@@ -507,42 +1010,58 @@ async function createWatcher(root: string, onChange: (path: string) => Promise<v
   if (chokidar?.watch) {
     const watcher = chokidar.watch(paths, {
       ignoreInitial: true,
-      // relative(root, path), not a string-prefix replace: chokidar calls
-      // `ignored` for the watch ROOT itself too (and that path has no
-      // trailing "root/" to strip), so a naive `path.replace(\`${root}/\`,
-      // "")` leaves the FULL ABSOLUTE path — including every ancestor
-      // directory segment OUTSIDE the project — unstripped. isIgnoredWatchPath
-      // matches by path SEGMENT, so an ancestor directory that happens to
-      // start with "devguard-" (a sibling checkout, a parent folder named
-      // after a generated-dir pattern, etc.) silently classified the ROOT
-      // itself as an ignored DevGuard artifact, which made chokidar watch
-      // nothing at all — no files, no changes, ever, with zero error
-      // output. Reproduced directly: a project at
-      // /tmp/devguard-whatever-test/ never saw a single file change.
-      // relative() always returns "" for the root itself (never matches
-      // any ignore pattern) and the correct project-relative path for
-      // everything else, regardless of trailing slashes.
-      ignored: (path: string) => {
-        const normalized = relative(root, path);
-        return (!isWatchUiRefreshPath(normalized) && isIgnoredWatchPath(normalized)) || isLockfilePath(normalized, options);
-      },
+      ignored,
       depth: options.depth,
       usePolling: options.poll,
       interval: options.poll ? 500 : undefined,
       binaryInterval: options.poll ? 1000 : undefined,
       awaitWriteFinish: { stabilityThreshold: 800, pollInterval: 100 }
     });
+    // A watch error is per path (macOS, for one, refuses directory watches
+    // past a few thousand with EMFILE): the watcher keeps every path it did
+    // watch. Closing it on the first error — as it used to — silently
+    // stopped ALL change detection, project sources included. Reported once
+    // per error code, with a count once the initial traversal is done.
+    //
+    // Every such error is also counted in the watcher's health: a watcher
+    // that could not watch every path it was meant to is DEGRADED, not
+    // READY — "the process is alive" says nothing about whether an edit is
+    // seen (watch-process.ts fileWatcherState).
+    const startedAtMs = Date.now();
+    const health: FileWatcherHealth = { backend: "chokidar", startedAt: new Date(startedAtMs).toISOString(), errors: {} };
+    healthByWatcher.set(watcher, health);
+    const errorCounts = new Map<string, number>();
+    const ready = new Promise<void>((resolve) => watcher.on("ready", () => resolve()));
+    readyByWatcher.set(watcher, ready);
+    void ready.then(() => {
+      health.readyAt = new Date().toISOString();
+      health.readyMs = Date.now() - startedAtMs;
+      try {
+        health.directories = Object.keys((watcher as ChokidarLike).getWatched?.() ?? {}).length;
+      } catch {
+        // count unavailable: left out, never guessed
+      }
+      for (const [code, count] of errorCounts) {
+        if (count > 1) console.error(`watch warning: ${count} ${code} errors while setting up the file watcher — the paths they hit are not watched; everything else is.`);
+      }
+    });
     watcher.on("all", (_event: string, path: string) => {
       void onChange(relative(root, path));
     });
     watcher.on("error", (error: Error) => {
-      console.error(`watch warning: ${error.message}`);
+      const code = (error as NodeJS.ErrnoException).code ?? "ERROR";
+      const seen = errorCounts.get(code) ?? 0;
+      errorCounts.set(code, seen + 1);
+      health.errors[code] = seen + 1;
+      health.lastError = clipText(error.message, 200);
+      if (seen > 0) return;
+      console.error(`watch warning: ${error.message} — watching continues for every path that could be watched`);
       console.error("recovery:");
       console.error("- retry with dev-guard watch --poll");
       console.error("- lower depth: dev-guard watch --depth 4  (or set watch.depth in .devguard/config.json)");
       console.error("- increase the OS file descriptor limit");
+      if (code === "EMFILE") console.error("- macOS allows only a few thousand directory watches per process: list large non-source directories (copies, data) in watch.exclude in .devguard/config.json, or keep them outside the project");
       console.error("- run dev-guard done manually");
-      void watcher.close?.();
     });
     return watcher;
   }
@@ -553,17 +1072,24 @@ async function createWatcher(root: string, onChange: (path: string) => Promise<v
       void onChange(filename.toString());
     }
   });
+  // Top level only: edits below it are never seen — DEGRADED by construction.
+  const fallbackHealth: FileWatcherHealth = { backend: "fs.watch-fallback", startedAt: new Date().toISOString(), readyAt: new Date().toISOString(), readyMs: 0, directories: 1, errors: {}, lastError: "fs.watch fallback watches the project's top level only" };
   let fallbackErrored = false;
   watcher.on("error", (error) => {
     if (fallbackErrored) {
       return;
     }
     fallbackErrored = true;
+    const code = (error as NodeJS.ErrnoException).code ?? "ERROR";
+    fallbackHealth.errors[code] = (fallbackHealth.errors[code] ?? 0) + 1;
+    fallbackHealth.lastError = clipText(error.message, 200);
     console.error(`watch warning: ${error.message}`);
     console.error("recovery: retry with --poll, reduce --depth, or run dev-guard done manually");
     watcher.close();
   });
-  return [watcher];
+  const handle = [watcher];
+  healthByWatcher.set(handle, fallbackHealth);
+  return handle;
 }
 
 function isWatchUiRefreshPath(path: string): boolean {
@@ -602,6 +1128,42 @@ async function pathMtimeAtOrBefore(root: string, path: string, timestamp: string
   }
 }
 
+/** inode:size:mtime of a file, or "missing" — a cheap "did it change" key. */
+async function fileSignature(path: string): Promise<string> {
+  try {
+    const info = await stat(path);
+    return `${info.ino}:${info.size}:${info.mtimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+type ChokidarLike = { on?: (event: string, listener: (...args: unknown[]) => void) => unknown; getWatched?: () => Record<string, string[]> };
+
+const readyByWatcher = new WeakMap<object, Promise<void>>();
+
+/** What a file watcher knows about itself; the watch adds its exclusions and publishes it in the process record. */
+type FileWatcherHealth = Omit<FileWatcherHealthRecord, "excluded" | "rejectedExcludes">;
+const healthByWatcher = new WeakMap<object, FileWatcherHealth>();
+function watcherHealth(watcher: unknown): FileWatcherHealth | undefined {
+  return watcher && typeof watcher === "object" ? healthByWatcher.get(watcher) : undefined;
+}
+const clipText = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+/** Resolves once a chokidar watcher finished its initial traversal (immediately for the fs.watch fallback). */
+function watcherReady(watcher: unknown): Promise<void> {
+  const ready = watcher && typeof watcher === "object" ? readyByWatcher.get(watcher) : undefined;
+  return ready ?? Promise.resolve();
+}
+
+/** Is the watcher currently watching `absDir` or anything below it? */
+function watcherIsInside(watcher: unknown, absDir: string): boolean {
+  const w = watcher as ChokidarLike;
+  if (Array.isArray(watcher) || !w?.getWatched) return false;
+  const prefix = `${absDir}${sep}`;
+  return Object.keys(w.getWatched()).some((dir) => dir === absDir || dir.startsWith(prefix));
+}
+
 async function closeWatcher(watcher: unknown): Promise<void> {
   if (Array.isArray(watcher)) {
     for (const item of watcher) {
@@ -634,7 +1196,7 @@ function readNumberOption(args: string[], name: string, fallback: number): numbe
   return value;
 }
 
-function isLockfilePath(path: string, options: WatchOptions): boolean {
+function isLockfilePath(path: string, options: { includeLockfiles: boolean }): boolean {
   if (options.includeLockfiles) {
     return false;
   }

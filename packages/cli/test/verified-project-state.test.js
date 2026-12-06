@@ -256,7 +256,7 @@ test("STOPPED/BLOCKED outcomes, user decisions and supersession flow through eve
   for (const doc of [quality, handoff]) {
     assert.match(doc, /## Verified Project State/);
     assert.match(doc, /Outcome: \*\*STOPPED\*\*/);
-    assert.match(doc, /not a defect/);
+    assert.match(doc, /a defect may still be behind the stop/);
     assert.match(doc, /Do not deploy to production\./);
     assert.match(doc, /Verified \(observed\):.*TEST gate-unit: PASS \(observed\)/);
   }
@@ -270,9 +270,9 @@ test("STOPPED/BLOCKED outcomes, user decisions and supersession flow through eve
   const resumed = await prepareTaskContext({ root, task: "Continue the current work.", caller: caller(sid2) });
   const payload = toAgentContextPayload(resumed);
   assert.match(payload.task, /continuing: Run the gated rollout executor/);
-  assert.match(payload.nextAction, /Previous task STOPPED on a fresh baseline snapshot.*not a defect/);
+  assert.match(payload.nextAction, /Previous task STOPPED on a fresh baseline snapshot.*a recorded stop/);
   assert.match(payload.state.outcome, /^STOPPED — Safety gate/);
-  assert.deepEqual(payload.state.decisions, ["Do not deploy to production. [user, lineage]"]);
+  assert.deepEqual(payload.state.decisions, [`${first.decisionId}: Do not deploy to production. [relayed by agent, lineage]`]);
   assert.match(payload.state.nextIntent, /Capture a fresh baseline/);
   assert.ok(payload.state.validations.verified.some((line) => /gate-unit: PASS/.test(line)));
   assert.ok(payload.files.some((file) => file.path === "src/own.ts"), "the continued task's file is routed");
@@ -280,7 +280,7 @@ test("STOPPED/BLOCKED outcomes, user decisions and supersession flow through eve
 
   // The user approves deployment: B supersedes A; no policy is enforced.
   const second = await recordUserDecision({ root, decision: "Deployment is now approved for this task.", supersedes: [first.decisionId] });
-  assert.deepEqual(second.state.decisions, ["Deployment is now approved for this task. [user, lineage]"]);
+  assert.deepEqual(second.state.decisions, [`${second.decisionId}: Deployment is now approved for this task. [relayed by agent, lineage]`]);
   // Continuation succeeds → the old STOP is superseded and no longer the next action.
   await transcript2.add("node src/own.ts", 0);
   const rerun = await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", status: "PASS", name: "rollout", command: "node src/own.ts", source: "mcp-agent", caller: caller(sid2) });

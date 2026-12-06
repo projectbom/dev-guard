@@ -21,6 +21,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 import { ensureCodeIndex, ensureDevguardWorkspace, prepareTaskContext, processDoneEvent, structuredIdentifierTokens, toAgentContextPayload } from "../dist/runtime-state.js";
 import { jsonSections, markdownSections } from "../dist/document-ranges.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 process.env.LC_ALL = "en-US";
 process.env.LANG = "en-US";
@@ -81,7 +82,7 @@ async function writeRollout(threadId, cwd, inputTokens) {
 }
 
 async function withMcp(root, run, extraEnv = {}) {
-  const env = { ...process.env, CODEX_HOME: codexHome, HOME: root, ...extraEnv };
+  const env = fixtureEnv({ CODEX_HOME: codexHome, HOME: root, ...extraEnv });
   delete env.CLAUDE_CODE_SESSION_ID;
   const transport = new StdioClientTransport({ command: process.execPath, args: [cliEntry, "mcp"], cwd: root, env, stderr: "ignore" });
   const client = new Client({ name: "devguard-notice-test", version: "0" });
@@ -98,7 +99,7 @@ const call = async (client, name, args, threadId = THREAD) =>
   JSON.parse((await client.callTool({ name, arguments: args, _meta: threadId ? { threadId } : undefined })).content[0].text);
 
 async function agentDone(root, threadId = THREAD, extraEnv = {}) {
-  const env = { ...process.env, CODEX_HOME: codexHome, CODEX_THREAD_ID: threadId, ...extraEnv };
+  const env = fixtureEnv({ CODEX_HOME: codexHome, CODEX_THREAD_ID: threadId, ...extraEnv });
   delete env.DEV_GUARD_COMPLETION_SOURCE;
   const { stdout } = await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root, env });
   return stdout;
@@ -182,7 +183,7 @@ test("P0 notice follows the project locale", async () => {
 
 test("P0 instruction contract: the managed AGENTS.md/CLAUDE.md section tells agents when (and when not) to relay the notice", async () => {
   const root = await makeRepo("devguard-notice-instructions-");
-  await execFileAsync(process.execPath, [cliEntry, "install-agent-instructions", "--force"], { cwd: root });
+  await execFileAsync(process.execPath, [cliEntry, "install-agent-instructions", "--force"], { cwd: root, env: fixtureEnv() });
   const { readFile } = await import("node:fs/promises");
   for (const file of ["AGENTS.md", "CLAUDE.md"]) {
     const text = await readFile(join(root, file), "utf8");

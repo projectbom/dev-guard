@@ -43,8 +43,16 @@ const ROTATE_LOCK_STALE_MS = 60_000;
 export const HISTORY_RETENTION: JsonlRetentionPolicy = { rotateBytes: 8 * MiB };
 export const CHANGE_LOG_RETENTION: JsonlRetentionPolicy = { rotateBytes: 8 * MiB };
 export const TELEMETRY_RETENTION: JsonlRetentionPolicy = { rotateBytes: 4 * MiB };
-/** Structured task events (~1 KB per task): a rotation re-seeds the live file with a state checkpoint. */
+/**
+ * Structured task events. Rotated by project-state.ts (rotateProjectLedger),
+ * not by rotateJsonlIfNeeded: the state checkpoint is appended to the live
+ * file BEFORE it is renamed, so deleting the previous `.1` never deletes the
+ * only copy of current state. `.1` therefore holds ≤ rotateBytes of events
+ * plus one checkpoint (≤ PROJECT_CHECKPOINT_MAX_BYTES).
+ */
 export const PROJECT_EVENTS_RETENTION: JsonlRetentionPolicy = { rotateBytes: 2 * MiB };
+/** A checkpoint larger than this is not written: the rotation is blocked and reported instead. */
+export const PROJECT_CHECKPOINT_MAX_BYTES = 4 * MiB;
 
 /** Suffix of the single rotated generation kept next to each bounded log. */
 export const ROTATED_SUFFIX = ".1";
@@ -71,7 +79,8 @@ export async function rotateJsonlIfNeeded(path: string, policy: JsonlRetentionPo
   }
 }
 
-async function acquireRotateLock(lockPath: string): Promise<boolean> {
+/** Exclusive create-only rotation lock (shared with the project ledger's own rotation). */
+export async function acquireRotateLock(lockPath: string): Promise<boolean> {
   if ((await writeFileIfMissing(lockPath, String(Date.now()))) === "created") return true;
   const held = await stat(lockPath).catch(() => undefined);
   if (held && Date.now() - held.mtimeMs <= ROTATE_LOCK_STALE_MS) return false;

@@ -63,9 +63,9 @@ Every fact carries its provenance:
 | `USER_DECISION` | An explicit user decision carried through the agent (`record_user_decision`). Carried, not enforced. |
 | `DERIVED` | Computed deterministically from other evidence (staleness, supersession, "resolve the blocker"). |
 
-Task outcomes (`record_task_outcome`) distinguish `PASS`, `FAIL`, `STOPPED` (a designed safety gate stopped the run on purpose), `BLOCKED` (waiting on an external dependency or approval) and `UNKNOWN`. A deliberate stop is never shown as a failure.
+Task outcomes (`record_task_outcome`) distinguish `PASS`, `FAIL`, `STOPPED` (a designed safety gate stopped the run; a defect may still be behind it), `BLOCKED` (waiting on an external dependency or approval) and `UNKNOWN`. A deliberate stop is never shown as a failure.
 
-Validation evidence is `CURRENT`, `STALE` (a file that supports it changed — only the files the task touched and the files the command names, so an unrelated change in a large dirty tree does not stale it) or `SUPERSEDED` (a later result for the same check, or a later outcome in the same continuation). An agent's PASS that the transcript contradicts is a `MISMATCH` and never counts as verified.
+Validation evidence is `CURRENT`, `STALE` (a file that supports it changed — only the files the task touched and the files the command names, so an unrelated change in a large dirty tree does not stale it) or `SUPERSEDED` (a later result for the same check, or a later outcome in the same continuation). A changed file counts by its role for that check: evidence and output written after it never stale it. `UNCERTAIN` means a change whose relation to the check cannot be established, and `POINT_IN_TIME` means what a live system showed at that moment; neither counts as current. Blockers are `IN_FORCE`, `PARKED` (on hold, not resolved), `RESOLVED`, `SUPERSEDED` or `UNKNOWN`, with stable ids. An agent's PASS that the transcript contradicts is a `MISMATCH` and never counts as verified.
 
 No vector database, no embeddings, no LLM and no network calls are involved; the state stays in `.devguard/`. Markdown reports are views of the projection, never its source. See [docs/verified-project-state.md](./docs/verified-project-state.md).
 
@@ -175,6 +175,8 @@ dev-guard watch
 ```
 
 The first `watch` prepares DevGuard automatically — creates the `.devguard/` config, indexes the project (Code Index), analyzes its structure (Project Knowledge), adds the DevGuard section to `AGENTS.md` / `CLAUDE.md`, registers the DevGuard MCP server for Claude Code and Codex, installs completion hooks best-effort — then opens the local dashboard and starts watching. Later runs find everything fresh and start immediately ("Project ready."); only missing or stale parts are refreshed.
+
+`dev-guard watch` is the only command needed. It also runs the **Git Observer** by default: it finds the main worktree and every linked worktree (also ones outside the project or under gitignored folders such as `.local/`), and records commits, branch switches and HEAD rewrites there, plus **uncommitted changes** in separate worktrees. These are found with a bounded `git status`, run once at start and then only when something may have changed: the worktree's index moved, or (macOS/Windows) its one recursive watch saw an edit. Linux has no such single-handle watch, so there it is a check every 5 minutes. This works the same whoever did the work: Claude, Codex, ChatGPT web working in a local worktree, or a person. These are *observed* activity: they never become a task, a completion, a QA PASS or a deployment. Those come only from hooks / MCP (*verified* activity). Work that exists only in the cloud and never reached a local worktree is shown as `NOT_OBSERVABLE`. Only one watch runs per project: a second `dev-guard watch` says which one is running and exits, and it never stops the running one. To turn the observer off, use `--no-git-observer`, `DEV_GUARD_GIT_OBSERVER=0` or `watch.gitObserver: false` (`--git-observer` / `DEV_GUARD_GIT_OBSERVER=1` are still accepted).
 
 In a Git repository, the first run also makes sure DevGuard's local state stays out of Git: it appends `.devguard/` and `devguard.backup-*/` to `.gitignore` (creating it if needed) unless Git already ignores them — existing lines are never changed or reordered. Project integration files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.codex/config.toml`) are not ignored; commit or share them as you like. If `.devguard/` is already tracked, DevGuard warns and leaves the Git index alone (stop tracking it yourself with `git rm -r --cached .devguard`). Outside Git, no `.gitignore` is created.
 
@@ -314,6 +316,18 @@ dev-guard watch --manual
 # or:
 dev-guard watch --no-auto-complete
 ```
+
+### What the file watcher watches
+
+The watch never enters DevGuard's own `.devguard/`, generated output (`node_modules`, `dist`, `build`, `.next`, `coverage`, …), separate Git trees (linked worktrees, nested clones — their commits and uncommitted changes are the Git observer's business; submodules stay watched) and **verified tool caches**: a directory is skipped only on proof that its tool wrote it — an npm `_cacache` with `index-v5`/`content-v2`, a pnpm store `v<N>/` with `files/` + `index/`, a Playwright browser with `INSTALLATION_COMPLETE`, or a `CACHEDIR.TAG`. A name such as `cache`, `tmp` or `core-source` is never enough. Everything else, `.local/` notes and copied source trees included, stays watched.
+
+macOS allows only a few thousand directory watches per process. A project that keeps large non-source data inside its tree (copies, run output) can still exceed it; the watch then reports the file watcher as `DEGRADED` (console, `dev-guard status`, dashboard) instead of `READY`, because some paths are not watched. List such directories in `.devguard/config.json`:
+
+```json
+{ "watch": { "exclude": [".local/old-copy-20261107", "tmp/run-output"] } }
+```
+
+or `dev-guard config set watch.exclude ".local/old-copy-20261107,tmp/run-output"` (`none` clears), then restart `watch`. Entries are project-relative paths matched by whole path segments; absolute paths, paths outside the project, `.devguard`, the project root and globs are rejected. The watch prints every exclusion at start. What it costs: the watch does not see edits there, so they are never pending and never auto-finalize. `dev-guard done` still lists the ones that are in the project's own `git status`, and the Git observer covers only separate Git worktrees (their commits and uncommitted changes), so an excluded copy without its own `.git` is not observed at all.
 
 ## Project Knowledge
 
