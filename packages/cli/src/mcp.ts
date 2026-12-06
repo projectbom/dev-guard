@@ -8,11 +8,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { fromRoot } from "./fs.js";
 import { devguardPaths } from "./paths.js";
-import { recordTaskOutcome, recordUserDecision, recordValidationEvidence, threadStateForAgent } from "./runtime-state.js";
-import { LIMITS } from "./project-state.js";
-import { identityFromMcpContext } from "./thread-ownership.js";
+import { readProjectState, readRuntimeState, recordTaskOutcome, recordUserDecision, recordValidationEvidence, threadStateForAgent } from "./runtime-state.js";
+import { isContinueRequest, LIMITS } from "./project-state.js";
+import { identityFromMcpContext, toOwner, type ObservedThreadIdentity } from "./thread-ownership.js";
 import { LifecycleRefusal, startAgentTask } from "./agent-lifecycle.js";
-import { resolveExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
+import { executionByKey, resolveExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
 
 /**
  * DevGuard's own installed version — read from the CLI package's own
@@ -50,7 +50,13 @@ const toolInputSchema = {
     .describe(
       "Set true ONLY to re-fetch context for the SAME task you already called this tool for in this conversation (e.g. resuming after an interruption) — this keeps validation evidence and the task goal tied to that same task. Omit or set false (the default) every time you are starting a genuinely new task, even if its wording happens to repeat an earlier one: each new task gets its own clean lineage, so evidence/goals from a previous task never leak into it. (An identical re-send within minutes, before anything was recorded for the open task, is treated as a retry and keeps that task; the result's `lifecycle` says so.)"
     ),
-  projectRoot: z.string().optional().describe("Optional project root. Defaults to the MCP server working directory.")
+  projectRoot: z.string().optional().describe("Optional project root. Defaults to the MCP server working directory."),
+  workingDirectory: z
+    .string()
+    .optional()
+    .describe(
+      "Where you will edit files and run checks for this task, when that is NOT the project root: a linked Git worktree of this project (e.g. `.local/<task>/source`, or a worktree outside the project folder). Absolute or project-relative. This task's changed files, code state and checks are then that worktree's, and later DevGuard calls of this task use it without repeating it. Omit when you work in the project root."
+    )
 };
 
 const validationKindEnum = z.enum(["BUILD", "TYPECHECK", "TEST", "LINT", "MANUAL_QA", "RUNTIME_SMOKE", "CUSTOM"]);
@@ -108,9 +114,16 @@ export async function runMcpServer(root: string): Promise<void> {
         "Call this once at the start of every new coding task, before searching or reading project source files — this is DevGuard's only signal that a new task has begun, so a bare call always starts a clean task lineage (see continueCurrentTask for the one exception). Pass any files the user named in `explicitInputs`. It uses the local DevGuard Code Index to return TARGET files to read first (CANDIDATE files only if the targets are not enough — never batch-read them all), source-tagged constraints, a next action, unresolved validation from the previous task, and rollover advice. Read the returned ranges before any repository-wide search, and do not also read DevGuard's markdown reports when this result is sufficient. Follow the returned rollover advice: a small related follow-up may continue in this thread while thread pressure is low; start a separate or large task in a fresh agent thread. After you run a build/test/manual check for this task, report it with record_validation_result so Quality Report/Handoff reflect real evidence.",
       inputSchema: toolInputSchema
     },
-    async ({ task, explicitInputs, continueCurrentTask, projectRoot }, extra) => {
+    async ({ task, explicitInputs, continueCurrentTask, projectRoot, workingDirectory }, extra) => {
       try {
-        const { root: project, execution } = await resolveMcpProject(root, projectRoot);
+        const resolved = await resolveMcpProject(root, projectRoot);
+        const project = resolved.root;
+        const execution = await mcpExecution(project, resolved.execution, {
+          projectRoot,
+          workingDirectory,
+          inherit: Boolean(continueCurrentTask) || isContinueRequest(task) ? "continuing" : "never",
+          caller: identityFromMcpContext(process.env, extra?._meta)
+        });
         // The shared agent lifecycle (agent-lifecycle.ts): the same start
         // rules and payload as the shell adapter (`dev-guard agent start`).
         // Compact, de-duplicated agent payload (see toAgentContextPayload):
@@ -156,8 +169,10 @@ export async function runMcpServer(root: string): Promise<void> {
     },
     async ({ kind, status, name, command, exitCode, summary, reason, projectRoot }, extra) => {
       try {
-        const { root: project, execution } = await resolveMcpProject(root, projectRoot);
+        const resolved = await resolveMcpProject(root, projectRoot);
+        const project = resolved.root;
         const caller = identityFromMcpContext(process.env, extra?._meta);
+        const execution = await mcpExecution(project, resolved.execution, { projectRoot, inherit: "task", caller });
         const result = await recordValidationEvidence({
           root: project,
           ...(execution ? { execution } : {}),
@@ -266,6 +281,52 @@ export class McpRootError extends Error {
     super(message);
     this.name = "McpRootError";
   }
+}
+
+/**
+ * The working tree an MCP call is about. The MCP server cannot see where the
+ * agent's commands run, so:
+ * - an explicit `workingDirectory` (prepare) wins — it must be a working
+ *   tree of the same repository (Git common dir), wherever it lives;
+ * - else the tree `projectRoot` named;
+ * - else, when the caller named no tree at all, the task's own tree
+ *   (`inherit: "task"`: the open task, or the task just closed for a
+ *   follow-up check; `"continuing"`: a continue of the open/closed task) —
+ *   a call that names no tree is never treated as a call from another tree.
+ */
+export async function mcpExecution(
+  project: string,
+  fromProjectRoot: ExecutionWorktree | undefined,
+  input: { projectRoot?: string; workingDirectory?: string; inherit: "task" | "continuing" | "never"; caller?: ObservedThreadIdentity }
+): Promise<ExecutionWorktree | undefined> {
+  const named = input.workingDirectory?.trim();
+  if (named) {
+    const target = resolve(project, named);
+    const context = await resolveExecutionContext(target).catch((error: unknown) => {
+      throw new Error(`workingDirectory ${named}: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    const [contextRoot, projectReal] = await Promise.all([realpath(context.projectRoot).catch(() => context.projectRoot), realpath(project).catch(() => project)]);
+    if (contextRoot !== projectReal) {
+      throw new Error(`workingDirectory ${named} is not a working tree of this project's repository (it belongs to ${contextRoot}). Nothing was recorded.`);
+    }
+    return context.execution;
+  }
+  if (fromProjectRoot || input.projectRoot?.trim() || input.inherit === "never") return fromProjectRoot;
+  // Only the task's own MCP agent inherits: a shell-adapter task (its agent
+  // runs `dev-guard agent` in its tree) or a task another thread owns is
+  // never claimed by an MCP call that named no tree.
+  const callerHash = input.caller ? toOwner(input.caller).threadIdHash : undefined;
+  const sameAgent = (ownerHash: string | undefined) => !ownerHash || !callerHash || ownerHash === callerHash;
+  const runtime = await readRuntimeState(project);
+  const open = runtime.currentTask?.text?.trim() ? runtime.currentTask : undefined;
+  let key: string | undefined;
+  if (open) {
+    if (open.finishBy !== "agent" && sameAgent(open.owner?.threadIdHash)) key = open.execution?.key;
+  } else if (runtime.sessionId) {
+    const baseline = (await readProjectState(project).catch(() => undefined))?.postCompletionBaseline;
+    if (baseline?.sessionId === runtime.sessionId && baseline.finishBy !== "agent" && sameAgent(baseline.ownerThreadHash)) key = baseline.execution?.key;
+  }
+  return key ? executionByKey(project, key) : undefined;
 }
 
 export async function resolveMcpProjectRoot(serverRoot: string, requestedRoot?: string): Promise<string> {

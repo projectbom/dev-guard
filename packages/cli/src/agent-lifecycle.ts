@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { devguardPaths } from "./paths.js";
 import { agentGitActivity, readGitObserverAssessment } from "./git-activity-status.js";
+import type { UntaskedWorktreeWork } from "./git-attribution.js";
 import { foldEvents, isContinueRequest, readProjectEvents, TASK_OUTCOME_STATUSES, type FoldedState } from "./project-state.js";
 import {
   prepareTaskContext,
@@ -149,6 +150,18 @@ export async function startAgentTask(input: StartAgentTaskInput): Promise<StartA
     const assessment = await readGitObserverAssessment(input.root).catch(() => undefined);
     const gitActivity = agentGitActivity(result.verifiedState.gitActivity, assessment);
     if (gitActivity) payload.gitActivity = gitActivity;
+  }
+  // Git work no DevGuard task accounts for (git-attribution.ts): said once,
+  // compactly, so the agent inspects it instead of silently building on it.
+  const untasked = result.verifiedState?.untaskedGitWork;
+  if (untasked) {
+    payload.untaskedGitWork = {
+      note: untasked.note,
+      since: untasked.since,
+      worktrees: untasked.worktrees.map((entry) => untaskedLine(entry)),
+      ...(untasked.more ? { more: untasked.more } : {}),
+      ...(untasked.unknown ? { unknownActivity: untasked.unknown } : {})
+    };
   }
   // Said only when it changes what the agent should assume about the task.
   if (decision.transition === "retry" || decision.transition === "resumed-open" || decision.transition === "replaced-open") {
@@ -625,4 +638,15 @@ async function gitOutput(cwd: string, args: string[]): Promise<string | undefine
 
 function printJson(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+/** `path (branch): 2 commits, 1 branch switch, edits seen — 07:43Z → 07:47Z`. */
+export function untaskedLine(entry: UntaskedWorktreeWork): string {
+  const parts = [
+    entry.commits ? `${entry.commits} commit${entry.commits === 1 ? "" : "s"}` : "",
+    entry.branchSwitches ? `${entry.branchSwitches} branch switch${entry.branchSwitches === 1 ? "" : "es"}` : "",
+    entry.edits ? "uncommitted edits seen" : ""
+  ].filter(Boolean);
+  const span = entry.firstAt === entry.lastAt ? entry.lastAt : `${entry.firstAt} → ${entry.lastAt}`;
+  return `${entry.path}${entry.branch ? ` (${entry.branch})` : ""}: ${parts.join(", ")} — ${span}`;
 }

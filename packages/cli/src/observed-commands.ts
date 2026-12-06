@@ -20,7 +20,7 @@
 import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { hashThreadId, type ObservedThreadIdentity } from "./thread-ownership.js";
 
 export interface ObservedCommand {
@@ -42,6 +42,14 @@ export interface ObservedCommand {
   sequential?: boolean;
   /** Steps piped into an output filter: their exit code was never seen. */
   filteredSteps?: string[];
+  /**
+   * Where it ran: the provider's working directory for the command (absolute),
+   * when the transcript records one. Used only to see which working tree a
+   * task's commands touched (never to match a validation).
+   */
+  cwd?: string;
+  /** Other directories the command itself names (`cd X`, `pushd X`, `git -C X`), resolved against `cwd` (bounded). */
+  dirs?: string[];
 }
 
 export type Verification = "MATCHED" | "MISMATCH" | "UNVERIFIED" | "AMBIGUOUS";
@@ -312,7 +320,7 @@ interface TranscriptCache {
   owner?: string;
   commands: ObservedCommand[];
   /** Claude only: pending tool_use ids → command. */
-  pending?: Map<string, { command: string; at: string }>;
+  pending?: Map<string, { command: string; at: string; cwd?: string }>;
 }
 
 const transcriptCache = new Map<string, TranscriptCache>();
@@ -422,6 +430,7 @@ export function codexCommandFromItem(item: Record<string, unknown>, at: string, 
   const split = splitCommand(text);
   if (!split.core) return undefined;
   const exitCode = typeof item.exit_code === "number" ? item.exit_code : undefined;
+  const cwd = typeof item.cwd === "string" ? fileUrlPath(item.cwd) : undefined;
   return {
     command: split.core,
     key: commandKey(text),
@@ -430,7 +439,8 @@ export function codexCommandFromItem(item: Record<string, unknown>, at: string, 
     provider: "codex",
     thread,
     ...(split.filtered ? { filtered: true } : {}),
-    ...stepFields(split)
+    ...stepFields(split),
+    ...placeFields(text, cwd)
   };
 }
 
@@ -463,7 +473,7 @@ function ingestClaudeLine(line: string, state: TranscriptCache, thread: string):
   const isUse = line.includes('"tool_use"') && line.includes('"Bash"');
   const isResult = line.includes('"tool_result"');
   if (!isUse && !isResult) return;
-  let entry: { timestamp?: string; message?: { content?: unknown } };
+  let entry: { timestamp?: string; cwd?: unknown; message?: { content?: unknown } };
   try {
     entry = JSON.parse(line);
   } catch {
@@ -471,15 +481,16 @@ function ingestClaudeLine(line: string, state: TranscriptCache, thread: string):
   }
   const content = Array.isArray(entry.message?.content) ? (entry.message?.content as Array<Record<string, unknown>>) : [];
   state.pending ??= new Map();
+  const lineCwd = typeof entry.cwd === "string" && isAbsolute(entry.cwd) ? entry.cwd : undefined;
   for (const part of content) {
     if (part.type === "tool_use" && part.name === "Bash") {
       const input = (part.input ?? {}) as { command?: unknown };
-      if (typeof input.command === "string" && typeof part.id === "string") state.pending.set(part.id, { command: input.command, at: entry.timestamp ?? "" });
+      if (typeof input.command === "string" && typeof part.id === "string") state.pending.set(part.id, { command: input.command, at: entry.timestamp ?? "", ...(lineCwd ? { cwd: lineCwd } : {}) });
     } else if (part.type === "tool_result" && typeof part.tool_use_id === "string") {
       const use = state.pending.get(part.tool_use_id);
       if (!use) continue;
       state.pending.delete(part.tool_use_id);
-      const command = claudeCommandFromResult(use.command, part, entry.timestamp ?? use.at, thread);
+      const command = claudeCommandFromResult(use.command, part, entry.timestamp ?? use.at, thread, use.cwd);
       if (command) state.commands.push(command);
     }
   }
@@ -488,7 +499,7 @@ function ingestClaudeLine(line: string, state: TranscriptCache, thread: string):
 }
 
 /** A Claude Bash tool_result → observed command. Background starts and interrupted calls carry no exit code. */
-export function claudeCommandFromResult(command: string, result: Record<string, unknown>, at: string, thread: string): ObservedCommand | undefined {
+export function claudeCommandFromResult(command: string, result: Record<string, unknown>, at: string, thread: string, cwd?: string): ObservedCommand | undefined {
   const split = splitCommand(command);
   if (!split.core) return undefined;
   const text = typeof result.content === "string"
@@ -511,8 +522,43 @@ export function claudeCommandFromResult(command: string, result: Record<string, 
     provider: "claude",
     thread,
     ...(split.filtered ? { filtered: true } : {}),
-    ...stepFields(split)
+    ...stepFields(split),
+    ...placeFields(command, cwd)
   };
+}
+
+const MAX_NAMED_DIRS = 3;
+const NAMED_DIR = /(?:^|&&|\|\||;|\n|\()\s*(?:cd|pushd)\s+("[^"\n]+"|'[^'\n]+'|[^\s;&|()]+)|\bgit\s+-C\s+("[^"\n]+"|'[^'\n]+'|[^\s;&|()]+)/g;
+
+/** `file:///a/b` → `/a/b`; a plain absolute path stays; anything else is unknown. */
+function fileUrlPath(value: string): string | undefined {
+  if (value.startsWith("file://")) {
+    try {
+      return decodeURIComponent(new URL(value).pathname);
+    } catch {
+      return undefined;
+    }
+  }
+  return isAbsolute(value) ? value : undefined;
+}
+
+/**
+ * Where a command ran (`cwd`) and the directories it names itself
+ * (`cd X && …`, `pushd X`, `git -C X …`), resolved against `cwd`. A relative
+ * name without a known `cwd`, `-`, or a variable is skipped: only what the
+ * text says for certain.
+ */
+export function placeFields(text: string, cwd: string | undefined): Pick<ObservedCommand, "cwd" | "dirs"> {
+  const dirs = new Set<string>();
+  for (const match of text.matchAll(NAMED_DIR)) {
+    if (dirs.size >= MAX_NAMED_DIRS) break;
+    const raw = (match[1] ?? match[2] ?? "").replace(/^["']|["']$/g, "");
+    if (!raw || raw === "-" || raw.includes("$") || raw.includes("`")) continue;
+    const expanded = raw === "~" ? homedir() : raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : raw;
+    if (isAbsolute(expanded)) dirs.add(resolve(expanded));
+    else if (cwd) dirs.add(resolve(cwd, expanded));
+  }
+  return { ...(cwd ? { cwd } : {}), ...(dirs.size ? { dirs: [...dirs] } : {}) };
 }
 
 /** Test seam: forget incremental transcript state. */

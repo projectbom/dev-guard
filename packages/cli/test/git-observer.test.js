@@ -438,9 +438,10 @@ test("15. adding Git events leaves tasks, validations, decisions, blockers and c
   assert.deepEqual(checkpointed.git.worktrees, withGit.git.worktrees, "duplicates after a checkpoint change nothing");
 
   const now = { fingerprints: {}, codeStateHash: "h" };
-  // gitActivity (U3) is the one field Git events add: a separate, task-unbound projection.
+  // gitActivity (U3) and untaskedGitWork (Git work no task accounts for) are
+  // the only fields Git events add: separate projections beside the tasks.
   const strip = (view) => {
-    const { generatedAt: _generatedAt, ledger: _ledger, gitActivity: _gitActivity, ...rest } = view;
+    const { generatedAt: _generatedAt, ledger: _ledger, gitActivity: _gitActivity, untaskedGitWork: _untaskedGitWork, ...rest } = view;
     return rest;
   };
   const a = projectFoldedState(withoutGit, now, "2026-11-16T00:00:00.000Z");

@@ -27,6 +27,7 @@ import { promisify } from "node:util";
 import { PROJECT_CHECKPOINT_MAX_BYTES, PROJECT_EVENTS_RETENTION, ROTATED_SUFFIX, acquireRotateLock } from "./artifact-retention.js";
 import { appendTextFile, fromRoot, writeTextFile } from "./fs.js";
 import { applyGitActivity, compactGitForCheckpoint, projectGitActivity, type FoldedGitState, type GitActivityPayload, type GitActivityView } from "./git-activity.js";
+import { untaskedGitWork, type UntaskedGitWork } from "./git-attribution.js";
 import { commandKey, normalizeCommand, type Verification } from "./observed-commands.js";
 import { worktreeCodeStateHash } from "./execution-worktree.js";
 import { devguardPaths } from "./paths.js";
@@ -187,6 +188,23 @@ export interface TaskClosedPayload {
   ownedFingerprints?: Record<string, string>;
   carriedDirtyCount: number;
   carriedDirtyHash?: string;
+  /**
+   * Linked worktrees the task's own thread ran commands in (its transcript's
+   * command working directories and `cd`/`git -C` targets) — OBSERVED, not
+   * inferred from the task text. Absent when none, or when the transcript
+   * could not be read. Git activity in these worktrees during the task is
+   * the task's (see git-attribution.ts). `[]` = the transcript was read and
+   * no linked worktree was used.
+   */
+  observedWorktrees?: ObservedWorktree[];
+}
+
+export interface ObservedWorktree {
+  /** Git Observer worktree key `<repo>/<admin>`. */
+  worktree: string;
+  path: string;
+  commands: number;
+  lastAt: string;
 }
 
 export interface CommandObservedPayload {
@@ -889,6 +907,12 @@ export interface ProjectStateView {
    * validation; absent until the Git Observer recorded something.
    */
   gitActivity?: GitActivityView;
+  /**
+   * Git work since the previous task began that no DevGuard task accounts
+   * for (git-attribution.ts). DERIVED from Git observations + the tasks'
+   * observed worktrees; absent when there is none.
+   */
+  untaskedGitWork?: UntaskedGitWork;
 }
 
 export interface CurrentFileState {
@@ -1157,9 +1181,27 @@ export function projectFoldedState(folded: FoldedState, now: CurrentFileState, g
   };
   const gitActivity = projectGitActivity(folded.git);
   if (gitActivity) view.gitActivity = gitActivity;
+  const untasked = untaskedGitWork(folded.git, folded.tasks, untaskedSince(folded.tasks, generatedAt), Date.parse(generatedAt) || Date.now());
+  if (untasked) view.untaskedGitWork = untasked;
   lifecycleIndexes.set(view, new Map(views.map((entry) => [`${entry.identity}@${entry.completedAt}`, entry.lifecycle])));
   blockerIndexes.set(view, new Map(blockerViews.map((entry) => [entry.blockerId, entry.lifecycle])));
   return view;
+}
+
+const UNTASKED_LOOKBACK_MS = 7 * 86_400_000;
+
+/**
+ * From when Git work is checked for "no task accounts for it": the start of
+ * the task before the open one (so the gap before this task and the
+ * previous task's own window are both covered), else the latest task's
+ * start; never more than a week back.
+ */
+function untaskedSince(tasks: readonly FoldedTask[], generatedAt: string): string {
+  const starts = tasks.map((task) => task.startedAt).sort();
+  const latest = tasks.reduce<FoldedTask | undefined>((best, task) => (!best || task.startedAt > best.startedAt ? task : best), undefined);
+  const anchor = latest && !latest.closedAt ? starts.at(-2) : starts.at(-1);
+  const floor = new Date((Date.parse(generatedAt) || Date.now()) - UNTASKED_LOOKBACK_MS).toISOString();
+  return anchor && anchor > floor ? anchor : floor;
 }
 
 type LaterChange = { taskId: string; closedAt: string; worktree: string; files: readonly string[] };

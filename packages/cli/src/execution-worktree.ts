@@ -18,7 +18,7 @@
  * `git worktree list` and a read of the admin `gitdir` file.
  */
 import { execFile } from "node:child_process";
-import { access, readFile, realpath } from "node:fs/promises";
+import { access, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { computeWorkingTreeContentHash } from "./git.js";
@@ -140,6 +140,79 @@ export function sameExecution(a: Pick<ExecutionWorktree, "key"> | undefined, b: 
 /** A short label for messages: the worktree path, or "the project's main working tree". */
 export function executionLabel(execution: Pick<ExecutionWorktree, "path"> | undefined): string {
   return execution ? `linked worktree ${execution.path}` : "the project's main working tree";
+}
+
+/**
+ * A stored execution worktree (by key) as a full ExecutionWorktree at its
+ * current place, or undefined when Git no longer knows it.
+ */
+export async function executionByKey(projectRootInput: string, key: string): Promise<ExecutionWorktree | undefined> {
+  const admin = key.slice(key.indexOf("/") + 1);
+  if (!key.includes("/") || !admin || admin === "main") return undefined;
+  const projectRoot = await realOr(projectRootInput);
+  const located = await locateExecutionWorktree(projectRoot, { admin, key });
+  if (!located.ok) return undefined;
+  return {
+    kind: "LINKED",
+    key,
+    admin,
+    path: displayPath(projectRoot, located.absPath),
+    absPath: located.absPath,
+    ...(located.head ? { head: located.head } : {}),
+    ...(located.branch ? { branch: located.branch } : {}),
+    detached: located.detached
+  };
+}
+
+/** A linked worktree of the project's repository, as Git records it (no HEAD lookup). */
+export interface LinkedWorktreeRef {
+  key: string;
+  admin: string;
+  /** Project-relative POSIX path, or `<outside>/<name>`. */
+  path: string;
+  absPath: string;
+}
+
+/**
+ * Every linked worktree of the project's repository whose directory still
+ * exists — from Git's own records (`<common-dir>/worktrees/<admin>/gitdir`),
+ * wherever the worktree lives (inside the project, `/tmp`, a sibling folder).
+ * One `git rev-parse`; no `git worktree list`, nothing written.
+ */
+export async function listLinkedWorktrees(projectRootInput: string): Promise<LinkedWorktreeRef[]> {
+  const projectRoot = await realOr(projectRootInput);
+  const project = await locate(projectRoot);
+  if (!project) return [];
+  const base = join(project.commonDir, "worktrees");
+  const admins = await readdir(base).catch(() => [] as string[]);
+  const found = await Promise.all(
+    admins.map(async (admin): Promise<LinkedWorktreeRef | undefined> => {
+      const pointer = (await readFile(join(base, admin, "gitdir"), "utf8").catch(() => "")).trim();
+      if (!pointer) return undefined;
+      const dotGit = isAbsolute(pointer) ? pointer : resolve(base, admin, pointer);
+      const absPath = await realpath(dirname(dotGit)).catch(() => undefined);
+      if (!absPath || absPath === projectRoot) return undefined;
+      return { key: worktreeKeyFor(projectRoot, project.commonDir, admin), admin, path: displayPath(projectRoot, absPath), absPath };
+    })
+  );
+  return found.filter((entry): entry is LinkedWorktreeRef => Boolean(entry)).sort((a, b) => b.absPath.length - a.absPath.length);
+}
+
+/**
+ * The linked worktree a directory lies in (the deepest one, for worktrees
+ * nested in worktrees), or undefined for the main tree / anywhere else.
+ * `/tmp/x` and `/private/tmp/x` are the same place on macOS: both spellings match.
+ */
+export function linkedWorktreeOf(worktrees: readonly LinkedWorktreeRef[], dir: string): LinkedWorktreeRef | undefined {
+  const spellings = new Set([resolve(dir)]);
+  for (const value of [...spellings]) {
+    if (value.startsWith("/private/")) spellings.add(value.slice("/private".length));
+    else if (value.startsWith("/tmp/") || value.startsWith("/var/")) spellings.add(`/private${value}`);
+  }
+  for (const worktree of worktrees) {
+    for (const spelling of spellings) if (isInside(worktree.absPath, spelling)) return worktree;
+  }
+  return undefined;
 }
 
 // --- helpers -------------------------------------------------------------------

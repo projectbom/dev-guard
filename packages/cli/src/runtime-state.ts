@@ -65,10 +65,11 @@ import {
   type ExecutionRecord,
   type FoldedState,
   type Lifecycle,
+  type ObservedWorktree,
   type ProjectStateView,
   type TaskOutcomeStatus
 } from "./project-state.js";
-import { executionLabel, locateExecutionWorktree, sameExecution, type ExecutionWorktree } from "./execution-worktree.js";
+import { executionLabel, linkedWorktreeOf, listLinkedWorktrees, locateExecutionWorktree, sameExecution, type ExecutionWorktree } from "./execution-worktree.js";
 import { compactVerifiedState, verifiedStateMarkdown, withVerifiedStateSection } from "./verified-state-view.js";
 
 const execFileAsync = promisify(execFile);
@@ -352,6 +353,8 @@ export interface PostCompletionBaseline {
   followUpOpen?: boolean;
   /** The completed task's linked worktree: its follow-ups are judged there, and only for callers in it. */
   execution?: Pick<ExecutionWorktree, "key" | "admin" | "path">;
+  /** The completed task was a shell-adapter task (`dev-guard agent`): an MCP call never inherits its tree. */
+  finishBy?: "agent";
 }
 
 const POST_COMPLETION_BASELINE_LIMIT = 5000;
@@ -1403,6 +1406,7 @@ async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: str
   }
   const commands = [...latestByKey.values()].sort((a, b) => b.at.localeCompare(a.at)).slice(0, STATE_LIMITS.observedCommandsPerTask);
   const touched = await taskTouchedFiles(codeRoot, task, owned);
+  const observedWorktrees = observed?.length ? await worktreesTouchedByCommands(root, observed).catch(() => []) : [];
   await appendProjectEvents(root, [
     {
       type: "TASK_CLOSED",
@@ -1416,7 +1420,10 @@ async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: str
         // task scope also keeps never-finalized pre-task work).
         ...(touched.length > 0 && touched.length <= STATE_LIMITS.scopeFiles ? { ownedFingerprints: await fingerprintFiles(codeRoot, touched) } : {}),
         carriedDirtyCount: carried.length,
-        ...(carried.length > 0 ? { carriedDirtyHash: listHash(carried) } : {})
+        ...(carried.length > 0 ? { carriedDirtyHash: listHash(carried) } : {}),
+        // [] = the transcript was read and no linked worktree was used;
+        // absent = the task's commands could not be observed.
+        ...(observed !== undefined ? { observedWorktrees } : {})
       }
     },
     ...commands.map((command) => ({
@@ -1427,6 +1434,33 @@ async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: str
       payload: { command: command.command, commandKey: command.key, ...(command.exitCode !== undefined && !command.filtered ? { exitCode: command.exitCode } : {}), observedAt: command.at }
     }))
   ]);
+}
+
+const OBSERVED_WORKTREES_LIMIT = 8;
+
+/**
+ * Linked worktrees of this repository that the task's commands ran in or
+ * named (`cd X`, `git -C X`) — by Git's own worktree records, wherever they
+ * live. Commands in the main tree are not listed: it is every task's default.
+ */
+export async function worktreesTouchedByCommands(root: string, commands: readonly ObservedCommand[]): Promise<ObservedWorktree[]> {
+  const linked = await listLinkedWorktrees(root);
+  if (linked.length === 0) return [];
+  const byKey = new Map<string, ObservedWorktree>();
+  for (const command of commands) {
+    const places = new Set<string>();
+    for (const dir of [command.cwd, ...(command.dirs ?? [])]) {
+      const worktree = dir ? linkedWorktreeOf(linked, dir) : undefined;
+      if (worktree) places.add(worktree.key);
+      if (worktree && !byKey.has(worktree.key)) byKey.set(worktree.key, { worktree: worktree.key, path: worktree.path, commands: 0, lastAt: command.at });
+    }
+    for (const key of places) {
+      const entry = byKey.get(key)!;
+      entry.commands += 1;
+      if (command.at > entry.lastAt) entry.lastAt = command.at;
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt)).slice(0, OBSERVED_WORKTREES_LIMIT);
 }
 
 export interface RecordTaskOutcomeInput {
@@ -2590,6 +2624,7 @@ export async function processDoneEvent(root: string, options: { completionSource
   const postCompletionBaseline = runtime.currentTask || followUpDelta
     ? await buildPostCompletionBaseline(codeRoot, changedFiles, {
         ...(taskExecution ? { execution: { key: taskExecution.key, admin: taskExecution.admin, path: taskExecution.path } } : {}),
+        ...(runtime.currentTask?.finishBy ? { finishBy: runtime.currentTask.finishBy } : {}),
         sessionId: runtime.sessionId ?? "",
         codeStateHash,
         ownerThreadHash: runtime.currentTask?.owner?.threadIdHash ?? followUpDelta?.ownerThreadHash,
@@ -2724,7 +2759,7 @@ export async function processDoneEvent(root: string, options: { completionSource
   } // end finalizeOnce
 }
 
-async function buildPostCompletionBaseline(root: string, changedFiles: string[], identity: { sessionId: string; codeStateHash?: string; ownerThreadHash?: string; taskFiles: string[]; followUpOpen: boolean; execution?: PostCompletionBaseline["execution"] }): Promise<PostCompletionBaseline> {
+async function buildPostCompletionBaseline(root: string, changedFiles: string[], identity: { sessionId: string; codeStateHash?: string; ownerThreadHash?: string; taskFiles: string[]; followUpOpen: boolean; execution?: PostCompletionBaseline["execution"]; finishBy?: "agent" }): Promise<PostCompletionBaseline> {
   // Files only: a directory has no content hash, and a watcher-reported
   // directory entry that later disappears is not a change.
   const files = (await withoutDirectories(root, changedFiles)).slice(0, POST_COMPLETION_BASELINE_LIMIT);
@@ -2737,7 +2772,8 @@ async function buildPostCompletionBaseline(root: string, changedFiles: string[],
     fileHashes: Object.fromEntries(files.map((file) => [file, hashes[file] ?? MISSING_FILE_HASH])),
     taskFiles: [...new Set(identity.taskFiles)].slice(0, POST_COMPLETION_BASELINE_LIMIT),
     ...(identity.followUpOpen ? {} : { followUpOpen: false }),
-    ...(identity.execution ? { execution: identity.execution } : {})
+    ...(identity.execution ? { execution: identity.execution } : {}),
+    ...(identity.finishBy ? { finishBy: identity.finishBy } : {})
   };
 }
 
