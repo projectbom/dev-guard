@@ -103,6 +103,16 @@ Scratch fixture (main 60 dirs / 600 files, 2 linked worktrees × 400 dirs / 4,00
 | git subprocesses (observer) | 0 | 4 `rev-parse`, 4 `worktree list`, 5 `status` |
 | Git ledger events | 0 | 8 (incl. 3 `WORKTREE_DIRTY` for 19 edits) |
 
+## PartnerFlow audit fixes (12-06)
+
+Found by auditing PartnerFlow work since the 11-20 build (75 sessions, 44 tasks, 137 prepares).
+
+- **Observed execution worktrees.** 0 of 44 tasks recorded where they ran, while about 17 % of commands ran in linked or external worktrees. `done` now records `observedWorktrees` from the task's transcript commands (`cwd`, `cd`, `pushd`, `git -C`). MCP tools accept `workingDirectory` and otherwise inherit the open task's tree (never an adapter task's or another thread's). Worktrees are never guessed from the task text: in PartnerFlow the named worktree often differed from the one used.
+- **`untaskedGitWork`.** ChatGPT web Local Work committed in worktrees on 12-04 and 12-06 with no DevGuard task. Prepare now lists such work per worktree (commits, branch switches, uncommitted edits, first/last time). A Git change belongs to a task only by observation, never by time alone.
+- **Checkpoint size.** Settled `UNCERTAIN` checks beyond the shown cap are retired as counts. Replay: 3.59 → 2.43 MB, validations 538 → 239.
+- **Completion baseline over 5,000 files.** Unrecorded files are compared by mtime with the completion time instead of always counting as changed.
+- **Read plan.** At most 3 routed CANDIDATEs, code/config only. Age-based TARGET demotion was measured and rejected: old TARGET documents were read more often (19 of 81) than fresh ones (5 of 39).
+
 ## Compatibility
 
 Existing `.devguard/` state is not migrated. Events only gain optional fields, an older `current.json` still renders, and `schemaVersion` stays 1. Running watch and MCP processes keep the code they loaded until they restart. A watch of an older build still running blocks a new `dev-guard watch` on the same project (by its heartbeat) until it is stopped by hand.

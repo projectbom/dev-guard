@@ -69,6 +69,7 @@ import {
   type ProjectStateView,
   type TaskOutcomeStatus
 } from "./project-state.js";
+import { isCodeOrConfig } from "./project-state-rules.js";
 import { executionLabel, linkedWorktreeOf, listLinkedWorktrees, locateExecutionWorktree, sameExecution, type ExecutionWorktree } from "./execution-worktree.js";
 import { compactVerifiedState, verifiedStateMarkdown, withVerifiedStateSection } from "./verified-state-view.js";
 
@@ -3364,6 +3365,8 @@ async function withShallowCandidates(root: string, index: CodeIndex, task: strin
 
 /** Ranked (non-explicit) suggestions per call — the long-standing 8-file budget. */
 const SUGGESTED_FILE_LIMIT = 8;
+/** Routed (Code Index) code CANDIDATEs kept per plan; routed documents are never CANDIDATEs. */
+const ROUTED_CANDIDATE_LIMIT = 3;
 /** From this many explicit inputs on, the user's list is the reading list: ranked files become CANDIDATEs. */
 const EXPLICIT_READING_LIST = 3;
 
@@ -3398,6 +3401,18 @@ function selectPlannedFiles(input: { firstPass: PreparedTaskContextFile[]; refer
     ? [...namedReferences, ...ranked.filter((file) => prior.has(file.path)), ...otherReferences, ...ranked.filter((file) => !prior.has(file.path))]
     : [...namedReferences, ...ranked.filter((file) => file.role === "TARGET"), ...otherReferences, ...ranked.filter((file) => file.role !== "TARGET")];
   const slots = readingList ? Math.max(3, SUGGESTED_FILE_LIMIT - input.explicitInputs.length) : Math.max(0, SUGGESTED_FILE_LIMIT - tierA.length);
+  // Routed (Code Index) CANDIDATEs are the weakest tier. PartnerFlow
+  // 2026-11-24→12-06: 397 routed code candidates were read 4 times, 318
+  // routed document candidates never. Keep a few code ones; a document only
+  // when it is a TARGET (those were read: 24 of 120).
+  let routedCandidates = 0;
+  const kept = order.filter((file) => {
+    if (file.role !== "CANDIDATE" || file.source) return true;
+    if (!isCodeOrConfig(file.path)) return false;
+    routedCandidates += 1;
+    return routedCandidates <= ROUTED_CANDIDATE_LIMIT;
+  });
+  order.splice(0, order.length, ...kept);
   // Execution lineage (tier C) has its own bounded slots: it never pushes
   // out user inputs, direct previous artifacts or references, and generic
   // suggestions never push it out.
