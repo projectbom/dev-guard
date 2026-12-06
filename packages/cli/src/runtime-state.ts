@@ -355,6 +355,14 @@ export interface PostCompletionBaseline {
   execution?: Pick<ExecutionWorktree, "key" | "admin" | "path">;
   /** The completed task was a shell-adapter task (`dev-guard agent`): an MCP call never inherits its tree. */
   finishBy?: "agent";
+  /**
+   * Dirty files at completion beyond POST_COMPLETION_BASELINE_LIMIT (not in
+   * fileHashes). An unrecorded file is then "changed since completion" only
+   * if it was modified after completion (mtime), never merely for being
+   * unrecorded — PartnerFlow's 16K-file dirty tree made every later
+   * finalization report ~11K "changed" files.
+   */
+  unrecorded?: number;
 }
 
 const POST_COMPLETION_BASELINE_LIMIT = 5000;
@@ -2762,7 +2770,8 @@ export async function processDoneEvent(root: string, options: { completionSource
 async function buildPostCompletionBaseline(root: string, changedFiles: string[], identity: { sessionId: string; codeStateHash?: string; ownerThreadHash?: string; taskFiles: string[]; followUpOpen: boolean; execution?: PostCompletionBaseline["execution"]; finishBy?: "agent" }): Promise<PostCompletionBaseline> {
   // Files only: a directory has no content hash, and a watcher-reported
   // directory entry that later disappears is not a change.
-  const files = (await withoutDirectories(root, changedFiles)).slice(0, POST_COMPLETION_BASELINE_LIMIT);
+  const all = await withoutDirectories(root, changedFiles);
+  const files = all.slice(0, POST_COMPLETION_BASELINE_LIMIT);
   const hashes = await hashWorkingFiles(root, files);
   return {
     sessionId: identity.sessionId,
@@ -2773,7 +2782,8 @@ async function buildPostCompletionBaseline(root: string, changedFiles: string[],
     taskFiles: [...new Set(identity.taskFiles)].slice(0, POST_COMPLETION_BASELINE_LIMIT),
     ...(identity.followUpOpen ? {} : { followUpOpen: false }),
     ...(identity.execution ? { execution: identity.execution } : {}),
-    ...(identity.finishBy ? { finishBy: identity.finishBy } : {})
+    ...(identity.finishBy ? { finishBy: identity.finishBy } : {}),
+    ...(all.length > files.length ? { unrecorded: all.length - files.length } : {})
   };
 }
 
@@ -2788,14 +2798,33 @@ async function changedSinceCompletion(root: string, changedFiles: string[], base
   const known = files.filter((file) => recorded[file] !== undefined);
   const now = await hashWorkingFiles(root, known);
   const current = new Set(files);
+  // Past the baseline's cap a file may simply be unrecorded: changed only if modified after completion.
+  const unrecordedButOld = baseline.unrecorded ? await notModifiedSince(root, files.filter((file) => recorded[file] === undefined), baseline.completedAt) : new Set<string>();
   // Baselines written before directories were excluded can hold a directory
   // entry, and older ones an ephemeral generated file (`__pycache__/*.pyc`)
   // a run created and later deleted; neither "returned to its committed state".
   const reverted = await withoutDirectories(root, Object.keys(recorded).filter((file) => !current.has(file) && !isIgnoredWatchPath(file)));
   return {
-    changed: files.filter((file) => recorded[file] === undefined || recorded[file] !== (now[file] ?? MISSING_FILE_HASH)),
+    changed: files.filter((file) => (recorded[file] === undefined ? !unrecordedButOld.has(file) : recorded[file] !== (now[file] ?? MISSING_FILE_HASH))),
     reverted
   };
+}
+
+/** Files (relative to root) whose mtime is not after `sinceIso`: they were already there, unchanged since then. */
+async function notModifiedSince(root: string, files: string[], sinceIso: string): Promise<Set<string>> {
+  const since = Date.parse(sinceIso);
+  const old = new Set<string>();
+  if (!Number.isFinite(since)) return old;
+  const BATCH = 256;
+  for (let index = 0; index < files.length; index += BATCH) {
+    const batch = files.slice(index, index + BATCH);
+    const stats = await Promise.all(batch.map((file) => stat(join(root, file)).catch(() => undefined)));
+    batch.forEach((file, position) => {
+      const info = stats[position];
+      if (info && info.mtimeMs <= since) old.add(file);
+    });
+  }
+  return old;
 }
 
 /**

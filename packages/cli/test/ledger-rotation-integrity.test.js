@@ -405,6 +405,46 @@ test("planCheckpoint: required state is never traded for size; a pure call retir
   assert.deepEqual(compactForCheckpoint(folded), plan.folded);
 });
 
+test("planCheckpoint retires settled UNCERTAIN checks (only closed tasks' later code changes make them uncertain); its own changed files keep it; counts stay whole", () => {
+  // PartnerFlow 2026-12-06: 373 of 563 live checks were UNCERTAIN — opaque
+  // local scripts after later tasks changed code — and none could retire, so
+  // the checkpoint grew to 3.6 MB. History cannot be undone: such a check can
+  // never be CURRENT again.
+  const b = builders(clock());
+  const events = [];
+  const check = (taskId, name, files) => b.validation(taskId, name, "PASS", { mode: "SCOPED", files }, { kind: "MANUAL_QA", command: `python3 scripts/${name}.py` });
+  events.push(b.started("old", "Old QA"), check("old", "verify-a", { "scripts/verify-a.py": "h1" }), check("old", "verify-b", { "scripts/verify-b.py": "h1", "scripts/notes.txt": "n1" }));
+  // Three newer ones: the projection shows only the newest UNCERTAIN checks, and those always stay.
+  for (const name of ["verify-c", "verify-d", "verify-e"]) events.push(check("old", name, { [`scripts/${name}.py`]: "h1" }));
+  events.push(b.outcome("old", "PASS"), b.closed("old"));
+  for (let index = 0; index < 8; index += 1) events.push(b.started(`later_${index}`, `Later ${index}`), b.outcome(`later_${index}`, "PASS"), b.closed(`later_${index}`, [`apps/api/src/m${index}.ts`]));
+  // The newest window: enough newer checks that the old ones fall outside it.
+  events.push(b.started("recent", "Recent work"));
+  for (let index = 0; index < 160; index += 1) events.push(b.validation("recent", `unit-${index}`, "PASS", { mode: "SESSION" }));
+  events.push(b.outcome("recent", "PASS"), b.closed("recent"));
+  const folded = foldEvents(events.map((event, index) => ({ schemaVersion: 1, eventId: `ev_${index}`, ...event })));
+  // Now: verify-a's own file is unchanged (uncertain only through later code changes);
+  // verify-b's sibling notes.txt changed (its own data — could change back).
+  const now = { fingerprints: { "scripts/verify-a.py": "h1", "scripts/verify-b.py": "h1", "scripts/notes.txt": "n2", "scripts/verify-c.py": "h1", "scripts/verify-d.py": "h1", "scripts/verify-e.py": "h1" } };
+  const before = projectFoldedState(folded, now, "t");
+  assert.equal(before.validations.counts.uncertain, 5);
+  const shownBefore = before.validations.uncertain.map((entry) => entry.identity);
+  assert.deepEqual(shownBefore, ["MANUAL_QA::verify-e", "MANUAL_QA::verify-d", "MANUAL_QA::verify-c"]);
+
+  const plan = planCheckpoint(folded, now);
+  assert.equal(plan.mode, "COMPACT");
+  const kept = plan.folded.validations.map((entry) => entry.name);
+  assert.ok(!kept.includes("verify-a"), "settled UNCERTAIN retired");
+  assert.ok(kept.includes("verify-b"), "UNCERTAIN through its own changed files is kept");
+  assert.equal(plan.retired.validations.uncertain, 1);
+  const after = projectFoldedState(plan.folded, now, "t");
+  assert.equal(after.validations.counts.uncertain, before.validations.counts.uncertain, "retired checks still count");
+  assert.deepEqual(after.validations.uncertain.map((entry) => entry.identity), shownBefore, "the shown checks are untouched");
+  // A second checkpoint over the first adds nothing twice.
+  const again = planCheckpoint(foldEvents([{ schemaVersion: 1, eventId: "cp", timestamp: "2026-12-01T00:00:00.000Z", type: "STATE_CHECKPOINT", provenance: "DERIVED", payload: { folded: plan.folded } }]), now);
+  assert.equal(projectFoldedState(again.folded, now, "t").validations.counts.uncertain, before.validations.counts.uncertain);
+});
+
 test("replay: the synthetic ledger fixture projects the same after a checkpoint", async () => {
   const fixture = JSON.parse(await readFile(fileURLToPath(new URL("./fixtures-replay-state.json", import.meta.url)), "utf8"));
   const folded = foldEvents(fixture);

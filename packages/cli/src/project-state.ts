@@ -242,7 +242,8 @@ export interface CheckpointRetention {
  * back, so totals do not shift at a rotation.
  */
 export interface RetiredHistory {
-  validations: { stale: number; pointInTime: number; unbound: number; superseded: number };
+  /** `uncertain`: settled UNCERTAIN checks (absent in checkpoints written before it existed). */
+  validations: { stale: number; pointInTime: number; unbound: number; superseded: number; uncertain?: number };
   tasks: number;
   blockers: { resolved: number; superseded: number };
   decisions: { superseded: number };
@@ -258,6 +259,7 @@ function addRetired(into: RetiredHistory | undefined, add: RetiredHistory): Reti
   base.validations.pointInTime += add.validations.pointInTime;
   base.validations.unbound += add.validations.unbound;
   base.validations.superseded += add.validations.superseded;
+  if (add.validations.uncertain) base.validations.uncertain = (base.validations.uncertain ?? 0) + add.validations.uncertain;
   base.tasks += add.tasks;
   base.blockers.resolved += add.blockers.resolved;
   base.blockers.superseded += add.blockers.superseded;
@@ -266,7 +268,7 @@ function addRetired(into: RetiredHistory | undefined, add: RetiredHistory): Reti
 }
 
 function retiredTotal(retired: RetiredHistory): number {
-  return retired.validations.stale + retired.validations.pointInTime + retired.validations.unbound + retired.validations.superseded + retired.tasks + retired.decisions.superseded;
+  return retired.validations.stale + retired.validations.pointInTime + retired.validations.unbound + retired.validations.superseded + (retired.validations.uncertain ?? 0) + retired.tasks + retired.decisions.superseded;
 }
 
 interface EventEnvelope<T extends string, P> {
@@ -1171,7 +1173,7 @@ export function projectFoldedState(folded: FoldedState, now: CurrentFileState, g
         superseded: superseded.length + (retired?.validations.superseded ?? 0),
         mismatched: mismatched.length,
         unbound: unbound + (retired?.validations.unbound ?? 0),
-        uncertain: uncertain.length,
+        uncertain: uncertain.length + (retired?.validations.uncertain ?? 0),
         pointInTime: pointInTime.length + (retired?.validations.pointInTime ?? 0),
         ambiguous: currentValidations.filter((entry) => entry.verification === "AMBIGUOUS").length
       }
@@ -1284,7 +1286,9 @@ function judgeFreshness(
   }
   if (later.length > 0) return { lifecycle: "STALE", because: `a later task changed what this check covers: ${listed(later)}`, settled: true };
   const open = [...unsure, ...laterUnsure];
-  return open.length > 0 ? { lifecycle: "UNCERTAIN", because: `changed since this check, relation unknown: ${listed(open)}` } : undefined;
+  // Only closed tasks' changes (history, cannot be undone) make it uncertain:
+  // it can never be CURRENT again — settled. Its own files changing may revert.
+  return open.length > 0 ? { lifecycle: "UNCERTAIN", because: `changed since this check, relation unknown: ${listed(open)}`, ...(unsure.length === 0 ? { settled: true } : {}) } : undefined;
 }
 
 // --- ledger I/O ------------------------------------------------------------
@@ -1595,7 +1599,7 @@ function retireSettledValidations(state: FoldedState, now: CurrentFileState | un
     list.push(entry);
     lists.set(lifecycle, list);
   }
-  const caps: Partial<Record<Lifecycle, number>> = { STALE: LIST_CAPS.stale, POINT_IN_TIME: LIST_CAPS.pointInTime };
+  const caps: Partial<Record<Lifecycle, number>> = { STALE: LIST_CAPS.stale, POINT_IN_TIME: LIST_CAPS.pointInTime, UNCERTAIN: LIST_CAPS.uncertain };
   for (const [lifecycle, list] of lists) {
     const cap = caps[lifecycle] ?? list.length;
     for (const entry of [...list].sort((a, b) => b.recordedAt.localeCompare(a.recordedAt)).slice(0, cap)) shown.add(entry);
@@ -1618,13 +1622,18 @@ function retireSettledValidations(state: FoldedState, now: CurrentFileState | un
     if (!lifecycle) continue;
     drop.add(entry);
     if (lifecycle === "STALE") retired.validations.stale += 1;
+    else if (lifecycle === "UNCERTAIN") retired.validations.uncertain = (retired.validations.uncertain ?? 0) + 1;
     else retired.validations.pointInTime += 1;
   }
   if (drop.size > 0) state.validations = state.validations.filter((entry) => !drop.has(entry));
 }
 
-/** STALE / POINT_IN_TIME for good, or undefined while the check could still be (or become) current. */
-function retirableLifecycle(validation: FoldedValidation, now: CurrentFileState | undefined, task: FoldedTask | undefined, latest: FoldedTask | undefined, laterChanges: readonly LaterChange[]): "STALE" | "POINT_IN_TIME" | undefined {
+/**
+ * STALE / POINT_IN_TIME / UNCERTAIN for good, or undefined while the check
+ * could still be (or become) current. UNCERTAIN only when settled: closed
+ * tasks' changes (history) are what it cannot rule out, never its own files.
+ */
+function retirableLifecycle(validation: FoldedValidation, now: CurrentFileState | undefined, task: FoldedTask | undefined, latest: FoldedTask | undefined, laterChanges: readonly LaterChange[]): "STALE" | "POINT_IN_TIME" | "UNCERTAIN" | undefined {
   const ended = task?.outcomes.at(-1)?.status === "PASS" || Boolean(task?.outcomeSupersededBy);
   if (validation.status !== "PASS") return ended ? "STALE" : undefined; // an unresolved failure always stays
   if (validationNature(validation) === "POINT_IN_TIME") return "POINT_IN_TIME";
@@ -1635,7 +1644,9 @@ function retirableLifecycle(validation: FoldedValidation, now: CurrentFileState 
     const nowHash = validation.scope.worktree ? now.worktreeCodeStates?.[validation.scope.worktree] : now.codeStateHash;
     return validation.scope.codeStateHash && nowHash && validation.scope.codeStateHash !== nowHash ? "STALE" : undefined;
   }
-  return judgeFreshness(validation, now, task, latest, laterChanges)?.lifecycle === "STALE" ? "STALE" : undefined;
+  const judged = judgeFreshness(validation, now, task, latest, laterChanges);
+  if (judged?.lifecycle === "STALE") return "STALE";
+  return judged?.lifecycle === "UNCERTAIN" && judged.settled ? "UNCERTAIN" : undefined;
 }
 
 /** Closed, older tasks' changed-file lists once no kept check can be staled by them (counts stay). */
@@ -1677,7 +1688,7 @@ function sameState(before: StateDigest, after: StateDigest): boolean {
   // A check or blocker may be missing only when it was settled history.
   for (const [key, lifecycle] of before.validations) {
     const kept = after.validations.get(key);
-    if (kept === undefined ? !(lifecycle === "STALE" || lifecycle === "POINT_IN_TIME" || lifecycle === "SUPERSEDED") : kept !== lifecycle) return false;
+    if (kept === undefined ? !(lifecycle === "STALE" || lifecycle === "POINT_IN_TIME" || lifecycle === "SUPERSEDED" || lifecycle === "UNCERTAIN") : kept !== lifecycle) return false;
   }
   for (const key of after.validations.keys()) if (!before.validations.has(key)) return false;
   for (const [id, lifecycle] of before.blockers) {
