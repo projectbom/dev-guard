@@ -63,9 +63,9 @@ prepare_task_context `state` · Quality Report · Handoff · Dashboard
 | `USER_DECISION` | agent를 통해 전달된 사용자의 명시적 결정(`record_user_decision`). 전달만 하고 강제하지 않음. |
 | `DERIVED` | 다른 증거에서 결정적으로 계산(stale, superseded, "차단 요인 먼저 해결"). |
 
-작업 결과(`record_task_outcome`)는 `PASS`, `FAIL`, `STOPPED`(설계된 안전 게이트가 의도적으로 실행을 멈춤), `BLOCKED`(외부 의존성·승인 대기), `UNKNOWN`을 구분합니다. 의도된 중단은 실패로 표시되지 않습니다.
+작업 결과(`record_task_outcome`)는 `PASS`, `FAIL`, `STOPPED`(설계된 안전 게이트가 실행을 멈춤, 뒤에 결함이 있을 수 있음), `BLOCKED`(외부 의존성·승인 대기), `UNKNOWN`을 구분합니다. 의도된 중단은 실패로 표시되지 않습니다.
 
-검증 결과는 `CURRENT`, `STALE`(그 검증을 뒷받침하는 파일이 바뀜 — 작업이 실제로 수정한 파일과 명령이 지목한 파일만 보므로, 큰 dirty tree의 무관한 변경은 stale을 만들지 않음), `SUPERSEDED`(같은 검증의 이후 결과, 또는 같은 연속 작업의 이후 결과)입니다. transcript와 모순되는 agent의 PASS는 `MISMATCH`이며 검증됨으로 세지 않습니다.
+검증 결과는 `CURRENT`, `STALE`(그 검증을 뒷받침하는 파일이 바뀜 — 작업이 실제로 수정한 파일과 명령이 지목한 파일만 보므로, 큰 dirty tree의 무관한 변경은 stale을 만들지 않음), `SUPERSEDED`(같은 검증의 이후 결과, 또는 같은 연속 작업의 이후 결과)입니다. transcript와 모순되는 agent의 PASS는 `MISMATCH`이며 검증됨으로 세지 않습니다. 변경된 파일은 해당 검증에 대한 역할로 판단하므로, 검증 후 작성한 증거·산출물은 stale을 만들지 않습니다. `UNCERTAIN`은 검증과의 관계를 확정할 수 없는 변경, `POINT_IN_TIME`은 그 시점에 실제 시스템에서 관측한 결과이며 둘 다 현재 유효로 세지 않습니다. 차단 요인은 안정적인 ID를 갖고 `IN_FORCE`, `PARKED`(보류, 해결 아님), `RESOLVED`, `SUPERSEDED`, `UNKNOWN`으로 구분합니다.
 
 vector DB, embedding, LLM, 네트워크 호출은 없습니다. 상태는 `.devguard/`에만 있습니다. Markdown 보고서는 projection의 view일 뿐 원본이 아닙니다. 자세한 내용: [docs/verified-project-state.md](./docs/verified-project-state.md).
 
@@ -176,6 +176,8 @@ dev-guard watch
 ```
 
 첫 `watch`가 DevGuard를 자동으로 준비합니다 — `.devguard/` 설정 생성, 프로젝트 색인(Code Index), 구조 분석(Project Knowledge), `AGENTS.md` / `CLAUDE.md`에 DevGuard 섹션 추가, Claude Code와 Codex에 DevGuard MCP 서버 등록, completion hook best-effort 설치 — 그 뒤 로컬 대시보드를 열고 감시를 시작합니다. 이후 실행에서는 모두 최신이면 바로 시작하고("Project ready."), 없거나 오래된 부분만 갱신합니다.
+
+필요한 명령은 `dev-guard watch` 하나입니다. **Git Observer**도 기본으로 함께 실행됩니다. main worktree와 모든 linked worktree(프로젝트 밖에 있거나 `.local/`처럼 gitignore된 폴더 아래에 있는 것 포함)를 스스로 찾아, 그곳의 commit, 브랜치 전환, HEAD rewrite를 기록하고, 별도 worktree의 **미커밋 변경**도 기록합니다. 미커밋 변경은 제한된 `git status`로 확인하며, 시작할 때 한 번, 그 뒤에는 변경 가능성이 있을 때만 실행합니다: 그 worktree의 index가 바뀌었거나, (macOS/Windows) worktree당 하나뿐인 재귀 감시가 수정을 봤을 때입니다. Linux에는 이런 단일 핸들 감시가 없어 5분마다 확인합니다. 누가 작업했든(Claude, Codex, 로컬 worktree에서 작업한 ChatGPT 웹, 사람) 똑같이 동작합니다. 이것은 *관측된(Observed)* 활동일 뿐 Task, 완료, QA PASS, 배포가 되지 않습니다. 그런 것은 hook / MCP가 보고한 것(*검증된(Verified)* 활동)에서만 나옵니다. 클라우드에만 있고 로컬 worktree에 반영되지 않은 작업은 `NOT_OBSERVABLE`로 표시합니다. 프로젝트당 watch는 하나만 실행됩니다. 두 번째 `dev-guard watch`는 실행 중인 watch를 알려 주고 종료하며, 실행 중인 watch를 멈추지 않습니다. Observer를 끄려면 `--no-git-observer`, `DEV_GUARD_GIT_OBSERVER=0` 또는 `watch.gitObserver: false`를 쓰세요(`--git-observer` / `DEV_GUARD_GIT_OBSERVER=1`도 계속 받습니다).
 
 Git 저장소에서는 첫 실행이 DevGuard 로컬 상태를 Git에서 제외합니다. Git이 아직 무시하지 않는 경우에만 `.gitignore`에 `.devguard/`와 `devguard.backup-*/`를 덧붙이고(파일이 없으면 생성), 기존 줄은 바꾸거나 순서를 바꾸지 않습니다. 프로젝트 연동 파일(`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.codex/config.toml`)은 제외하지 않으니 필요하면 커밋해 공유하세요. `.devguard/`가 이미 Git에 추적되고 있으면 경고만 하고 Git index는 건드리지 않습니다(추적 해제는 직접 `git rm -r --cached .devguard`). Git 밖에서는 `.gitignore`를 만들지 않습니다.
 
@@ -425,6 +427,18 @@ dev-guard status
 ```
 
 `done` 이후 DevGuard는 `.devguard/reports/quality-report.md`, `.devguard/reports/project-handoff.md`, `.devguard/prompts/next-codex-prompt.md` 같은 품질/인수인계 산출물을 생성합니다. 다음 세션에서는 이 파일들로 레포지토리를 다시 훑지 않고 이어갈 수 있습니다.
+
+### 파일 감시 범위
+
+watch는 DevGuard 자체의 `.devguard/`, 생성물(`node_modules`, `dist`, `build`, `.next`, `coverage` 등), 별도 Git 트리(linked worktree, 중첩 clone — 이들의 commit과 미커밋 변경은 Git observer가 기록하며 submodule은 계속 감시), 그리고 **검증된 도구 캐시**에는 들어가지 않습니다. 캐시는 그 도구가 만들었다는 증거가 있을 때만 제외됩니다: `index-v5`/`content-v2`가 있는 npm `_cacache`, `files/` + `index/`가 있는 pnpm store `v<N>/`, `INSTALLATION_COMPLETE`가 있는 Playwright 브라우저, `CACHEDIR.TAG`. `cache`, `tmp`, `core-source` 같은 이름만으로는 절대 제외하지 않습니다. `.local/`의 메모와 복제된 소스 트리를 포함해 나머지는 모두 감시합니다.
+
+macOS는 프로세스당 디렉터리 감시를 수천 개까지만 허용합니다. 프로젝트 안에 큰 비소스 데이터(복제본, 실행 결과)가 있으면 여전히 이를 넘을 수 있고, 그때 watch는 일부 경로를 감시하지 못하므로 파일 감시 상태를 `READY`가 아닌 `DEGRADED`로 표시합니다(콘솔, `dev-guard status`, 대시보드). 그런 디렉터리는 `.devguard/config.json`에 적습니다.
+
+```json
+{ "watch": { "exclude": [".local/old-copy-20261107", "tmp/run-output"] } }
+```
+
+또는 `dev-guard config set watch.exclude ".local/old-copy-20261107,tmp/run-output"` (`none`이면 해제) 후 `watch`를 재시작합니다. 항목은 프로젝트 상대 경로이며 경로 세그먼트 단위로 일치합니다. 절대 경로, 프로젝트 밖 경로, `.devguard`, 프로젝트 루트, glob은 거부됩니다. watch는 시작할 때 모든 제외 항목을 출력합니다. 대가: watch는 그 안의 수정을 보지 못하므로 pending에 오르지도, auto-finalize되지도 않습니다. 프로젝트 자체의 `git status`에 나오는 파일은 `dev-guard done`이 여전히 나열하고, Git observer는 별도 Git worktree(의 commit과 미커밋 변경)만 다룹니다. 따라서 자체 `.git`이 없는 제외된 복제본은 전혀 관찰되지 않습니다.
 
 ## Context Overflow 복구
 

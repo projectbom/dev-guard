@@ -11,14 +11,16 @@
  *
  * Matching is deliberately strict: a reported command is OBSERVED only when
  * the transcript holds the same normalized command (or the same command as
- * one `&&` step) with an exit code that decides the reported result. A
- * pipeline into `tail`/`head`/`grep` reports the filter's exit code, not the
- * command's, so it can never confirm a result on its own.
+ * one `&&`, `;` or newline step of a script) with an exit code that decides
+ * the reported result. A pipeline into `tail`/`head`/`grep` reports the
+ * filter's exit code, not the command's, so it can never confirm a result on
+ * its own. When runs of the command conflict and the evidence cannot say
+ * which one the report describes, the result is AMBIGUOUS — never MATCHED.
  */
 import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { hashThreadId, type ObservedThreadIdentity } from "./thread-ownership.js";
 
 export interface ObservedCommand {
@@ -34,20 +36,35 @@ export interface ObservedCommand {
   thread: string;
   /** The exit code belongs to an output filter (`| tail`), not the command. */
   filtered?: boolean;
+  /** Steps of a compound command or script (bounded): `command` alone is cut at MAX_COMMAND_CHARS. */
+  steps?: string[];
+  /** Steps are `;`/newline-joined: only the last one decides the exit code. */
+  sequential?: boolean;
+  /** Steps piped into an output filter: their exit code was never seen. */
+  filteredSteps?: string[];
+  /**
+   * Where it ran: the provider's working directory for the command (absolute),
+   * when the transcript records one. Used only to see which working tree a
+   * task's commands touched (never to match a validation).
+   */
+  cwd?: string;
+  /** Other directories the command itself names (`cd X`, `pushd X`, `git -C X`), resolved against `cwd` (bounded). */
+  dirs?: string[];
 }
 
-export type Verification = "MATCHED" | "MISMATCH" | "UNVERIFIED";
+export type Verification = "MATCHED" | "MISMATCH" | "UNVERIFIED" | "AMBIGUOUS";
 export type CommandProvenance = "OBSERVED" | "AGENT_REPORTED";
 
 export interface ValidationMatch {
   provenance: CommandProvenance;
   verification: Verification;
   /** Why it is UNVERIFIED/MISMATCH — a short code, see matchReportedValidation. */
-  note?: "no-command" | "transcript-unavailable" | "not-observed" | "exit-inconclusive" | "status-disagrees" | "exit-code-disagrees" | "unknown-reported" | "fail-judged-from-output";
+  note?: "no-command" | "transcript-unavailable" | "not-observed" | "exit-inconclusive" | "status-disagrees" | "exit-code-disagrees" | "unknown-reported" | "fail-judged-from-output" | "later-run-inconclusive" | "runs-conflict";
   observed?: { key: string; exitCode?: number; at: string };
 }
 
 const MAX_COMMAND_CHARS = 200;
+const MAX_STEPS = 12;
 const FILTER_COMMANDS = /^(?:tail|head|grep|egrep|rg|tee|sed|awk|cut|sort|uniq|wc|less|more|cat|jq|column)\b/;
 
 /**
@@ -74,14 +91,59 @@ interface SplitCommand {
   sequential: boolean;
   /** An output filter was removed: the observed exit code is the filter's. */
   filtered: boolean;
+  /** Steps with their own output filter (`a | tail; b`). */
+  filteredSteps: string[];
+}
+
+/**
+ * A multi-line script as one line of `;`-joined statements: heredoc bodies
+ * are dropped (they are data, not commands) and newlines outside quotes
+ * become statement separators. Agents routinely rerun a check at the end of
+ * such a script; flattened whitespace would hide that step.
+ */
+function flattenScript(raw: string): string {
+  if (!raw.includes("\n")) return raw;
+  const out: string[] = [];
+  let heredoc: string | undefined;
+  let quote: string | undefined;
+  for (const line of raw.replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
+    if (heredoc) {
+      if (line.trim() === heredoc) heredoc = undefined;
+      continue;
+    }
+    let text = line;
+    if (!quote) {
+      const marker = /<<-?\s*["']?([A-Za-z_][A-Za-z0-9_]*)["']?/.exec(line);
+      if (marker) {
+        heredoc = marker[1];
+        text = line.replace(marker[0], " ");
+      }
+    }
+    for (const char of text) {
+      if (quote) {
+        if (char === quote) quote = undefined;
+      } else if (char === "'" || char === '"') {
+        quote = char;
+      }
+    }
+    const previous = out.at(-1);
+    // Still inside a quoted string, or a line that continues an operator.
+    if (previous !== undefined && previous.endsWith("\u0000")) out[out.length - 1] = `${previous.slice(0, -1)} ${text}`;
+    else out.push(text);
+    if (quote) out[out.length - 1] = `${out[out.length - 1]}\u0000`;
+  }
+  return out.map((line) => line.replace(/\u0000$/, "")).filter((line) => line.trim() && !line.trim().startsWith("#")).join(" ; ").replace(/&&\s*;/g, "&&").replace(/\|\|\s*;/g, "||");
 }
 
 function splitCommand(raw: string): SplitCommand {
-  let text = raw.replace(/\\\r?\n/g, " ").replace(/\s+/g, " ").trim();
+  const multiLine = raw.includes("\n");
+  let text = flattenScript(raw).replace(/\\\r?\n/g, " ").replace(/\s+/g, " ").trim();
   const pipefail = /set -o pipefail|pipefail/.test(text);
-  // Trailing exit-code echoes and redirections never change what ran.
-  text = text.replace(/(?:\s*;\s*echo\s+["']?[^;|&]*\$\?["']?)+$/i, "").replace(/\s+2>&1/g, "").replace(/\s+>\s*\/dev\/null/g, "").trim();
-  let filtered = false;
+  // Trailing exit-code echoes and redirections never change what ran, but
+  // after an echo the recorded exit code is the echo's, not the command's.
+  const withoutEcho = text.replace(/(?:\s*;\s*echo\s+["']?[^;|&]*\$\?["']?)+$/i, "");
+  let filtered = withoutEcho !== text;
+  text = withoutEcho.replace(/\s+2>&1/g, "").replace(/\s+>\s*\/dev\/null/g, "").trim();
   // Output filters at the end of a pipeline.
   for (;;) {
     const index = text.lastIndexOf(" | ");
@@ -91,13 +153,24 @@ function splitCommand(raw: string): SplitCommand {
     text = text.slice(0, index).trim();
     if (!pipefail) filtered = true;
   }
-  const sequential = /\s;\s|;\s/.test(text.replace(/set -o pipefail;?/g, ""));
+  // `set -e` stops at the first failure, so exit 0 proves every step passed.
+  const errexit = /(?:^|[;&\s])set -[a-z]*e[a-z]*\b/.test(text);
+  const sequential = !errexit && /\s;\s|;\s/.test(text.replace(/set -o pipefail;?/g, ""));
+  const filteredSteps: string[] = [];
   const steps = text
     .split(/\s*&&\s*|\s*;\s*/)
-    .map((step) => normalizeStep(step))
+    .map((step) => {
+      const pipe = step.lastIndexOf(" | ");
+      if (multiLine && pipe > 0 && FILTER_COMMANDS.test(step.slice(pipe + 3).trim())) {
+        const inner = normalizeStep(step.slice(0, pipe));
+        if (!pipefail) filteredSteps.push(inner);
+        return inner;
+      }
+      return normalizeStep(step);
+    })
     .filter((step) => step && !/^cd\b/.test(step) && !/^set\b/.test(step) && !/^export\b/.test(step));
   const core = steps.join(" && ").slice(0, MAX_COMMAND_CHARS);
-  return { core, steps, sequential, filtered };
+  return { core, steps, sequential, filtered, filteredSteps };
 }
 
 function normalizeStep(step: string): string {
@@ -109,8 +182,8 @@ function normalizeStep(step: string): string {
 }
 
 /**
- * Match one reported validation against observed commands (latest first
- * wins). Cases (the release contract):
+ * Match one reported validation against observed commands. The latest run of
+ * the command decides. Cases (the release contract):
  *   reported PASS + observed exit 0      → OBSERVED / MATCHED
  *   reported FAIL + observed non-zero    → OBSERVED / MATCHED
  *   reported PASS + observed non-zero    → AGENT_REPORTED / MISMATCH
@@ -118,8 +191,13 @@ function normalizeStep(step: string): string {
  *   reported FAIL + observed exit 0      → AGENT_REPORTED / UNVERIFIED (a
  *     script that exits 0 and prints a failing verdict: plausible, not proven)
  *   no observed command / inconclusive   → AGENT_REPORTED / UNVERIFIED
+ *   a later run the exit code cannot judge, over an earlier run that
+ *     contradicts the report             → AGENT_REPORTED / AMBIGUOUS
+ *   the latest run contradicts the report, an earlier decisive run agrees
+ *     (reported FAIL only: a PASS must hold on the latest run)
+ *                                        → AGENT_REPORTED / AMBIGUOUS
  * Nothing is ever invented: without transcript evidence the agent's report
- * stays AGENT_REPORTED.
+ * stays AGENT_REPORTED, and no near-miss command is ever promoted to OBSERVED.
  */
 export function matchReportedValidation(
   reported: { command?: string; status: "PASS" | "FAIL" | "UNKNOWN"; exitCode?: number },
@@ -130,34 +208,70 @@ export function matchReportedValidation(
   if (!observed) return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "transcript-unavailable" };
   const wanted = splitCommand(command);
   if (!wanted.core) return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "no-command" };
-  const candidates = [...observed].sort((a, b) => b.at.localeCompare(a.at));
-  for (const candidate of candidates) {
-    const seen = splitCommand(candidate.command);
+  const runs: Array<{ candidate: ObservedCommand; decisive: boolean; ref: NonNullable<ValidationMatch["observed"]> }> = [];
+  for (const candidate of [...observed].sort((a, b) => b.at.localeCompare(a.at))) {
+    const seen = candidateShape(candidate);
     const exact = seen.core === wanted.core;
     const asStep = !exact && wanted.steps.length === 1 && seen.steps.includes(wanted.core);
     if (!exact && !asStep) continue;
     const ref = { key: candidate.key, ...(candidate.exitCode !== undefined ? { exitCode: candidate.exitCode } : {}), at: candidate.at };
-    if (candidate.exitCode === undefined || candidate.filtered) return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "exit-inconclusive", observed: ref };
-    // One `&&` step of a longer chain: exit 0 proves every step passed; a
+    let decisive = candidate.exitCode !== undefined && !candidate.filtered;
+    // One step of a longer chain: exit 0 proves every `&&` step passed; a
     // failure could be any step (only the first step's failure is decisive).
-    // `;`-joined chains report the last step only.
-    if (asStep) {
+    // `;`/newline-joined scripts report the last step only.
+    if (decisive && asStep) {
       const position = seen.steps.indexOf(wanted.core);
-      const decisive = seen.sequential
-        ? position === seen.steps.length - 1
-        : candidate.exitCode === 0 || position === 0;
-      if (!decisive) return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "exit-inconclusive", observed: ref };
+      decisive = !seen.filteredSteps.includes(wanted.core) && (seen.sequential ? position === seen.steps.length - 1 : candidate.exitCode === 0 || position === 0);
     }
-    if (reported.exitCode !== undefined && reported.exitCode !== candidate.exitCode) {
-      return { provenance: "AGENT_REPORTED", verification: "MISMATCH", note: "exit-code-disagrees", observed: ref };
-    }
-    if (reported.status === "UNKNOWN") return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "unknown-reported", observed: ref };
-    const observedPass = candidate.exitCode === 0;
-    if ((reported.status === "PASS") === observedPass) return { provenance: "OBSERVED", verification: "MATCHED", observed: ref };
-    if (reported.status === "FAIL") return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "fail-judged-from-output", observed: ref };
-    return { provenance: "AGENT_REPORTED", verification: "MISMATCH", note: "status-disagrees", observed: ref };
+    runs.push({ candidate, decisive, ref });
   }
-  return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "not-observed" };
+  const latest = runs[0];
+  if (!latest) return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "not-observed" };
+  const agrees = (run: { candidate: ObservedCommand }) => (reported.status === "PASS") === (run.candidate.exitCode === 0) && (reported.exitCode === undefined || reported.exitCode === run.candidate.exitCode);
+  const earlierDecisive = runs.slice(1).filter((run) => run.decisive);
+  if (!latest.decisive) {
+    // The newest run cannot judge the report. An older run that contradicts
+    // it no longer decides either: the agent may have fixed the failure.
+    const previous = reported.status === "UNKNOWN" ? undefined : earlierDecisive[0];
+    if (previous && !agrees(previous)) return { provenance: "AGENT_REPORTED", verification: "AMBIGUOUS", note: "later-run-inconclusive", observed: latest.ref };
+    // A script that merely contains the command and exited 0 does not undo
+    // the decisive run before it. A filtered or failing newer run might have.
+    if (previous && latest.candidate.exitCode === 0 && !latest.candidate.filtered) return { provenance: "OBSERVED", verification: "MATCHED", observed: previous.ref };
+    return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "exit-inconclusive", observed: latest.ref };
+  }
+  const exitCode = latest.candidate.exitCode;
+  // A FAIL recorded after a fix: an earlier run really did fail like this.
+  const earlierFailureAgrees = reported.status === "FAIL" && earlierDecisive.some(agrees);
+  if (reported.exitCode !== undefined && reported.exitCode !== exitCode) {
+    return earlierFailureAgrees
+      ? { provenance: "AGENT_REPORTED", verification: "AMBIGUOUS", note: "runs-conflict", observed: latest.ref }
+      : { provenance: "AGENT_REPORTED", verification: "MISMATCH", note: "exit-code-disagrees", observed: latest.ref };
+  }
+  if (reported.status === "UNKNOWN") return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "unknown-reported", observed: latest.ref };
+  if ((reported.status === "PASS") === (exitCode === 0)) return { provenance: "OBSERVED", verification: "MATCHED", observed: latest.ref };
+  if (reported.status === "FAIL") {
+    return earlierFailureAgrees
+      ? { provenance: "AGENT_REPORTED", verification: "AMBIGUOUS", note: "runs-conflict", observed: latest.ref }
+      : { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "fail-judged-from-output", observed: latest.ref };
+  }
+  return { provenance: "AGENT_REPORTED", verification: "MISMATCH", note: "status-disagrees", observed: latest.ref };
+}
+
+/** A candidate's steps: recorded ones when present (its `command` text is cut at MAX_COMMAND_CHARS). */
+function candidateShape(candidate: ObservedCommand): SplitCommand {
+  const seen = splitCommand(candidate.command);
+  return candidate.steps ? { ...seen, steps: candidate.steps, sequential: Boolean(candidate.sequential), filteredSteps: candidate.filteredSteps ?? [] } : seen;
+}
+
+/** The step fields worth keeping on an observed command (compound commands only). */
+function stepFields(split: SplitCommand): Pick<ObservedCommand, "steps" | "sequential" | "filteredSteps"> {
+  if (split.steps.length < 2) return {};
+  return {
+    // The tail of a long script is what decides its exit code.
+    steps: split.steps.slice(-MAX_STEPS).map((step) => step.slice(0, MAX_COMMAND_CHARS)),
+    ...(split.sequential ? { sequential: true } : {}),
+    ...(split.filteredSteps.length ? { filteredSteps: split.filteredSteps.slice(-MAX_STEPS).map((step) => step.slice(0, MAX_COMMAND_CHARS)) } : {})
+  };
 }
 
 // --- transcript readers -------------------------------------------------
@@ -206,7 +320,7 @@ interface TranscriptCache {
   owner?: string;
   commands: ObservedCommand[];
   /** Claude only: pending tool_use ids → command. */
-  pending?: Map<string, { command: string; at: string }>;
+  pending?: Map<string, { command: string; at: string; cwd?: string }>;
 }
 
 const transcriptCache = new Map<string, TranscriptCache>();
@@ -316,6 +430,7 @@ export function codexCommandFromItem(item: Record<string, unknown>, at: string, 
   const split = splitCommand(text);
   if (!split.core) return undefined;
   const exitCode = typeof item.exit_code === "number" ? item.exit_code : undefined;
+  const cwd = typeof item.cwd === "string" ? fileUrlPath(item.cwd) : undefined;
   return {
     command: split.core,
     key: commandKey(text),
@@ -323,7 +438,9 @@ export function codexCommandFromItem(item: Record<string, unknown>, at: string, 
     at,
     provider: "codex",
     thread,
-    ...(split.filtered ? { filtered: true } : {})
+    ...(split.filtered ? { filtered: true } : {}),
+    ...stepFields(split),
+    ...placeFields(text, cwd)
   };
 }
 
@@ -356,7 +473,7 @@ function ingestClaudeLine(line: string, state: TranscriptCache, thread: string):
   const isUse = line.includes('"tool_use"') && line.includes('"Bash"');
   const isResult = line.includes('"tool_result"');
   if (!isUse && !isResult) return;
-  let entry: { timestamp?: string; message?: { content?: unknown } };
+  let entry: { timestamp?: string; cwd?: unknown; message?: { content?: unknown } };
   try {
     entry = JSON.parse(line);
   } catch {
@@ -364,15 +481,16 @@ function ingestClaudeLine(line: string, state: TranscriptCache, thread: string):
   }
   const content = Array.isArray(entry.message?.content) ? (entry.message?.content as Array<Record<string, unknown>>) : [];
   state.pending ??= new Map();
+  const lineCwd = typeof entry.cwd === "string" && isAbsolute(entry.cwd) ? entry.cwd : undefined;
   for (const part of content) {
     if (part.type === "tool_use" && part.name === "Bash") {
       const input = (part.input ?? {}) as { command?: unknown };
-      if (typeof input.command === "string" && typeof part.id === "string") state.pending.set(part.id, { command: input.command, at: entry.timestamp ?? "" });
+      if (typeof input.command === "string" && typeof part.id === "string") state.pending.set(part.id, { command: input.command, at: entry.timestamp ?? "", ...(lineCwd ? { cwd: lineCwd } : {}) });
     } else if (part.type === "tool_result" && typeof part.tool_use_id === "string") {
       const use = state.pending.get(part.tool_use_id);
       if (!use) continue;
       state.pending.delete(part.tool_use_id);
-      const command = claudeCommandFromResult(use.command, part, entry.timestamp ?? use.at, thread);
+      const command = claudeCommandFromResult(use.command, part, entry.timestamp ?? use.at, thread, use.cwd);
       if (command) state.commands.push(command);
     }
   }
@@ -381,7 +499,7 @@ function ingestClaudeLine(line: string, state: TranscriptCache, thread: string):
 }
 
 /** A Claude Bash tool_result → observed command. Background starts and interrupted calls carry no exit code. */
-export function claudeCommandFromResult(command: string, result: Record<string, unknown>, at: string, thread: string): ObservedCommand | undefined {
+export function claudeCommandFromResult(command: string, result: Record<string, unknown>, at: string, thread: string, cwd?: string): ObservedCommand | undefined {
   const split = splitCommand(command);
   if (!split.core) return undefined;
   const text = typeof result.content === "string"
@@ -403,8 +521,44 @@ export function claudeCommandFromResult(command: string, result: Record<string, 
     at,
     provider: "claude",
     thread,
-    ...(split.filtered ? { filtered: true } : {})
+    ...(split.filtered ? { filtered: true } : {}),
+    ...stepFields(split),
+    ...placeFields(command, cwd)
   };
+}
+
+const MAX_NAMED_DIRS = 3;
+const NAMED_DIR = /(?:^|&&|\|\||;|\n|\()\s*(?:cd|pushd)\s+("[^"\n]+"|'[^'\n]+'|[^\s;&|()]+)|\bgit\s+-C\s+("[^"\n]+"|'[^'\n]+'|[^\s;&|()]+)/g;
+
+/** `file:///a/b` → `/a/b`; a plain absolute path stays; anything else is unknown. */
+function fileUrlPath(value: string): string | undefined {
+  if (value.startsWith("file://")) {
+    try {
+      return decodeURIComponent(new URL(value).pathname);
+    } catch {
+      return undefined;
+    }
+  }
+  return isAbsolute(value) ? value : undefined;
+}
+
+/**
+ * Where a command ran (`cwd`) and the directories it names itself
+ * (`cd X && …`, `pushd X`, `git -C X …`), resolved against `cwd`. A relative
+ * name without a known `cwd`, `-`, or a variable is skipped: only what the
+ * text says for certain.
+ */
+export function placeFields(text: string, cwd: string | undefined): Pick<ObservedCommand, "cwd" | "dirs"> {
+  const dirs = new Set<string>();
+  for (const match of text.matchAll(NAMED_DIR)) {
+    if (dirs.size >= MAX_NAMED_DIRS) break;
+    const raw = (match[1] ?? match[2] ?? "").replace(/^["']|["']$/g, "");
+    if (!raw || raw === "-" || raw.includes("$") || raw.includes("`")) continue;
+    const expanded = raw === "~" ? homedir() : raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : raw;
+    if (isAbsolute(expanded)) dirs.add(resolve(expanded));
+    else if (cwd) dirs.add(resolve(cwd, expanded));
+  }
+  return { ...(cwd ? { cwd } : {}), ...(dirs.size ? { dirs: [...dirs] } : {}) };
 }
 
 /** Test seam: forget incremental transcript state. */

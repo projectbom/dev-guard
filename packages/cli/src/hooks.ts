@@ -291,7 +291,7 @@ export async function writeHookStatusReport(root: string): Promise<string> {
 // carrying an older (or no) marker are regenerated in place by
 // refreshGeneratedHookScripts on the next `dev-guard watch`/prepare, so a
 // project never keeps running an outdated unbounded-logging hook.
-export const HOOK_SCRIPT_VERSION = 3;
+export const HOOK_SCRIPT_VERSION = 4;
 const hookScriptMarker = `dev-guard-hook-script: v${HOOK_SCRIPT_VERSION}`;
 
 // DEV_GUARD_HOOK_DEBUG=1 only: max raw payload bytes / command output
@@ -386,7 +386,13 @@ byte_count() {
 
 # Runs dev-guard done + status via the local CLI (DevGuard's own repo) or
 # the dev-guard binary; sets done_status / status_status.
+# The CLI resolves its project as \`INIT_CWD || cwd\`. An agent started from a
+# pnpm/npm script elsewhere hands this hook that other directory's INIT_CWD,
+# and a bare \`dev-guard done\` would then finalize the wrong project. Pin it to
+# this hook's own project for these two calls only (pnpm resets it anyway).
 run_done_and_status() {
+  local INIT_CWD="$ROOT"
+  export INIT_CWD
   if [ -f package.json ] && grep -q '"cli"' package.json; then
     if command -v pnpm >/dev/null 2>&1; then
       run_logged pnpm_cli_done pnpm cli done

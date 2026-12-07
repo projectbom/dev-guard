@@ -33,12 +33,18 @@ That's it. The first `watch` prepares the project automatically and starts watch
 DevGuard is not "AI memory". It records small structured events (task started, validation recorded, outcome, user decision, task closed) and projects them into the current verified state that `prepare_task_context`, the Quality Report, the Handoff and the dashboard all read:
 
 - **Provenance** — `OBSERVED` (DevGuard saw the command and exit code in the agent's own transcript), `AGENT_REPORTED` (the agent's word only), `USER_DECISION` (an explicit user decision, carried — not enforced), `DERIVED` (computed from other evidence).
-- **Outcomes** — `PASS`, `FAIL`, `STOPPED` (a safety gate stopped the run on purpose), `BLOCKED` (waiting on approval or an external dependency), `UNKNOWN`. A deliberate stop is never shown as a failure.
+- **Outcomes** — `PASS`, `FAIL`, `STOPPED` (a safety gate stopped the run; a defect may still be behind it), `BLOCKED` (waiting on approval or an external dependency), `UNKNOWN`. A deliberate stop is never shown as a failure.
 - **Freshness** — a validation goes `STALE` only when a file that supports it changes, and `SUPERSEDED` when a later result replaces it. An agent PASS the transcript contradicts is a `MISMATCH`, never "verified".
 
 Agents record outcomes with the MCP tool `record_task_outcome` and explicit user decisions with `record_user_decision` (CLI: `dev-guard record-outcome`, `dev-guard record-decision`). No vector DB, no embeddings, no LLM; everything stays in `.devguard/`, and the Markdown reports are views, not the source of truth.
 
 On first run, `watch` indexes the project (honoring `.gitignore`), builds Project Knowledge, registers the MCP server for Claude Code and Codex, adds a DevGuard section to `AGENTS.md` / `CLAUDE.md` (your own text is kept), and installs completion hooks. In a Git repository it also appends `.devguard/` and `devguard.backup-*/` to `.gitignore` when Git does not already ignore them (existing lines untouched; `AGENTS.md`, `CLAUDE.md` and MCP config are not ignored). An already-tracked `.devguard/` gets a warning — DevGuard never changes the Git index.
+
+The same single command also runs the Git Observer: main + linked worktrees are found automatically, and commits, branch switches, HEAD rewrites and uncommitted changes in separate worktrees are recorded as *observed* activity. That activity is never a task, completion or validation. Cloud-only work that never reached a local worktree is `NOT_OBSERVABLE`. One watch per project: a second `watch` reports the running one and exits without stopping it. Turn the observer off with `--no-git-observer`, `DEV_GUARD_GIT_OBSERVER=0` or `watch.gitObserver: false`.
+
+## Watch scope
+
+The file watcher skips `.devguard/`, build output, separate Git trees and verified tool caches (npm `_cacache`, pnpm store, Playwright browsers, `CACHEDIR.TAG` — never by name alone). If `dev-guard status` shows `File watcher: DEGRADED` (macOS refuses directory watches past a few thousand), list large non-source directories in `watch.exclude` in `.devguard/config.json` (`dev-guard config set watch.exclude ".local/old-copy"`) and restart `watch`. The watch does not see edits in an excluded path; the Git observer covers only separate Git worktrees (commits and uncommitted changes). Details: [README → What the file watcher watches](https://github.com/projectbom/dev-guard#what-the-file-watcher-watches).
 
 ## Optional
 

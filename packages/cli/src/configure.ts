@@ -19,7 +19,8 @@ export async function runConfigure(root: string, args: string[]): Promise<void> 
         "AI keys:    provider  model  temperature  maxTokens  reasoningEffort  baseURL  openaiApiKey\n" +
         "Locale key: locale\n" +
         "Watch keys: watch.dashboard  watch.autoComplete  watch.autoCompleteDelay\n" +
-        "            watch.stableAfter  watch.poll  watch.depth  watch.compact  watch.includeLockfiles"
+        "            watch.stableAfter  watch.poll  watch.depth  watch.compact  watch.includeLockfiles\n" +
+        "            watch.exclude  (comma-separated project-relative paths; none clears)"
       );
     }
     const next = await writeConfigValue(root, key, value);
@@ -38,6 +39,10 @@ export async function runConfigure(root: string, args: string[]): Promise<void> 
       console.log(`- watch.autoCompleteDelay: ${watch.autoCompleteDelay ?? 8}s`);
       console.log(`- watch.stableAfter: ${watch.stableAfter ?? 20}s`);
       console.log(`- watch.dashboard: ${watch.dashboard ?? true}`);
+      if (key === "watch.exclude") {
+        console.log(`- watch.exclude: ${watch.exclude?.length ? watch.exclude.join(", ") : "none"}`);
+        if (watch.exclude?.length) console.log("  The file watcher will not see edits there (restart dev-guard watch to apply). `dev-guard done` still lists those in the project's own git status; the Git observer records only commits of Git worktrees.");
+      }
     } else {
       console.log(`- provider: ${next.ai?.provider ?? defaultConfig.ai.provider}`);
       console.log(`- model: ${next.ai?.model ?? defaultConfig.ai.model}`);

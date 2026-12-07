@@ -64,6 +64,10 @@ export const devguardPaths = {
   projectEvents: `${DEVGUARD_DIR}/events/task-events.jsonl`,
   /** Verified Project State — the deterministic current-state projection (a rebuildable cache). */
   projectStateCurrent: `${DEVGUARD_DIR}/state/current.json`,
+  /** The running watch's own record: pid, build, Git Observer health (single writer: the watch). Never Git state. */
+  watchProcess: `${DEVGUARD_DIR}/state/watch-process.json`,
+  /** One `dev-guard watch` per project: the holder's pid (created exclusively, removed by the holder on exit). */
+  watchLock: `${DEVGUARD_DIR}/state/watch.lock`,
   /** Every file the last `done` finalized (overwritten), so history rows need not carry thousands of paths. */
   finalizedFiles: `${DEVGUARD_DIR}/state/finalized-files.json`,
   changeLog: `${DEVGUARD_DIR}/memory/change-log.jsonl`

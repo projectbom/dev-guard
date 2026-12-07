@@ -1,6 +1,7 @@
 import { defaultConfig, type AIConfig, type AIProviderName, type DevGuardConfig } from "@dev-guard/core";
 import { fromRoot, readJsonFile, readTextFile, writeTextFile } from "./fs.js";
 import { normalizeLocale } from "./locale.js";
+import { compileWatchExclude } from "./watch-scope.js";
 
 interface PackageJsonConfig {
   devGuard?: DevGuardConfig;
@@ -26,6 +27,14 @@ export interface WatchConfig {
   depth?: number;              // default: 8     — chokidar recursive depth
   compact?: boolean;           // default: false — suppress per-event console output
   includeLockfiles?: boolean;  // default: false — include lockfile changes in tracking
+  // default: [] — project-relative directories the file watcher never enters
+  // (large non-source data inside the project: caches, copies). Edits there
+  // are not seen by the watch; see watch-scope.ts for what that means.
+  exclude?: string[];
+  // default: true — the Git Observer: main + linked worktrees, commits,
+  // branch switches, HEAD rewrites, uncommitted changes of separate
+  // worktrees. Observations only. `false` turns it off for every watch.
+  gitObserver?: boolean;
 }
 
 // Defaults for all watch config fields
@@ -37,7 +46,9 @@ export const defaultWatchConfig: Required<WatchConfig> = {
   poll: false,
   depth: 8,
   compact: false,
-  includeLockfiles: false
+  includeLockfiles: false,
+  exclude: [],
+  gitObserver: true
 };
 
 // Internal: config.json may have both DevGuardConfig fields and a `watch` section.
@@ -149,6 +160,10 @@ export function printConfigSummary(label: string, resolved: ResolvedConfig): voi
   console.log(`- depth: ${watch.depth ?? defaultWatchConfig.depth}`);
   console.log(`- compact: ${watch.compact ?? defaultWatchConfig.compact}`);
   console.log(`- includeLockfiles: ${watch.includeLockfiles ?? defaultWatchConfig.includeLockfiles}`);
+  console.log(`- gitObserver: ${watch.gitObserver ?? defaultWatchConfig.gitObserver}`);
+  const exclude = compileWatchExclude(watch.exclude);
+  console.log(`- exclude: ${exclude.paths.length > 0 ? exclude.paths.join(", ") : "none"}${exclude.paths.length > 0 ? " (the file watcher does not see edits there)" : ""}`);
+  for (const rejected of exclude.rejected) console.log(`- warning: watch.exclude entry "${rejected.entry}" ignored: ${rejected.reason}`);
   console.log(`- locale: ${(resolved.config as ConfigFileShape).locale ?? "auto"}`);
   console.log("Source:");
   console.log(`- config source: ${resolved.source}`);
@@ -368,7 +383,7 @@ function applyConfigValue(config: ConfigFileShape, key: string, value: string): 
     throw new Error(
       "지원하는 config key: provider, model, temperature, maxTokens, reasoningEffort, baseURL, openaiApiKey, openai.apiKey, locale, " +
       "watch.dashboard, watch.autoComplete, watch.autoCompleteDelay, watch.stableAfter, " +
-      "watch.poll, watch.depth, watch.compact, watch.includeLockfiles"
+      "watch.poll, watch.depth, watch.compact, watch.includeLockfiles, watch.exclude, watch.gitObserver"
     );
   }
 
@@ -377,7 +392,7 @@ function applyConfigValue(config: ConfigFileShape, key: string, value: string): 
 
 function applyWatchConfigValue(config: ConfigFileShape, key: string, value: string): ConfigFileShape {
   const watch = { ...(config.watch ?? {}) };
-  if (key === "dashboard" || key === "autoComplete" || key === "poll" || key === "compact" || key === "includeLockfiles") {
+  if (key === "dashboard" || key === "autoComplete" || key === "poll" || key === "compact" || key === "includeLockfiles" || key === "gitObserver") {
     if (value !== "true" && value !== "false") {
       throw new Error(`watch.${key} 값은 true 또는 false여야 합니다.`);
     }
@@ -388,9 +403,18 @@ function applyWatchConfigValue(config: ConfigFileShape, key: string, value: stri
       throw new Error(`watch.${key} 값은 양수여야 합니다.`);
     }
     (watch as Record<string, unknown>)[key] = numberValue;
+  } else if (key === "exclude") {
+    // Comma-separated project-relative paths; "none" (or empty) clears the list.
+    const entries = value.trim() === "" || value.trim() === "none" ? [] : value.split(",").map((entry) => entry.trim()).filter(Boolean);
+    const compiled = compileWatchExclude(entries);
+    if (compiled.rejected.length > 0) {
+      throw new Error(`watch.exclude: ${compiled.rejected.map((rejected) => `"${rejected.entry}" — ${rejected.reason}`).join("; ")}`);
+    }
+    if (compiled.paths.length === 0) delete watch.exclude;
+    else watch.exclude = compiled.paths;
   } else {
     throw new Error(
-      "지원하는 watch config key: dashboard, autoComplete, autoCompleteDelay, stableAfter, poll, depth, compact, includeLockfiles"
+      "지원하는 watch config key: dashboard, autoComplete, autoCompleteDelay, stableAfter, poll, depth, compact, includeLockfiles, exclude, gitObserver"
     );
   }
   return { ...config, watch };

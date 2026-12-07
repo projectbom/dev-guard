@@ -157,3 +157,20 @@ test("D: after Task B is prepared, Task A's late Stop from its own thread leaves
   assert.equal(afterState.sessionId, before.sessionId);
   assert.equal(afterState.currentTask.text, "Task B: something else.");
 });
+
+test("past the completion baseline's 5,000-file cap, an unrecorded dirty file counts as changed only when modified after done (PartnerFlow: ~11K false 'changed' per untasked finalization)", { timeout: 120_000 }, async () => {
+  const root = await makeDirtyRepo();
+  // 5,200 more dirty files: the baseline can record 5,000 of the 6,200.
+  await mkdir(join(root, "evidence"), { recursive: true });
+  for (let index = 0; index < 5200; index += 1) await writeFile(join(root, "evidence", `run-${index}.json`), `{"run":${index}}\n`);
+  await taskA(root);
+  const baseline = (await readProjectState(root)).postCompletionBaseline;
+  assert.ok(baseline.unrecorded > 0, `the baseline says some dirty files were not recorded (${baseline.unrecorded})`);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  await mkdir(join(root, "src/billing"), { recursive: true });
+  await writeFile(join(root, "src/billing/z.js"), "export const z = 1;\n");
+  const untasked = await processDoneEvent(root, { completionSource: "hook-codex-stop", sourceThreadId: THREAD_A.threadId });
+  assert.deepEqual(untasked.taskScopedChangedFiles, ["src/billing/z.js"], "only the real change — no unrecorded old file");
+  assert.equal((await events(root, "UNTASKED_FINALIZED")).at(-1).changedFileDeltaCount, 1);
+});

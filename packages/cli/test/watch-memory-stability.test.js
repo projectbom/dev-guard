@@ -21,6 +21,7 @@ import { promisify } from "node:util";
 
 import { ensureDevguardWorkspace } from "../dist/runtime-state.js";
 import { devguardPaths } from "../dist/paths.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -66,7 +67,7 @@ function spawnWatch(root, args = []) {
   const child = spawn(process.execPath, [cliEntry, "watch", "--no-dashboard", ...args], {
     cwd: root,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, DEV_GUARD_MEM_DEBUG: "1" }
+    env: fixtureEnv({ DEV_GUARD_MEM_DEBUG: "1" })
   });
   const samples = [];
   let buf = "";
@@ -282,9 +283,9 @@ test("G: repeated completion signals for unchanged code stay exactly-once AND me
   try {
     await sleep(1500);
     await writeFile(join(root, "a.js"), "export const a = 1;\n");
-    await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root });
+    await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root, env: fixtureEnv() });
     for (let i = 0; i < 5; i++) {
-      await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root });
+      await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root, env: fixtureEnv() });
     }
     await sleep(3000);
     const { readTaskTelemetry } = await import("../dist/task-telemetry.js");

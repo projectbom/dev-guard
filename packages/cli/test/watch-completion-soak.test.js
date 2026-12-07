@@ -19,6 +19,8 @@ import { promisify } from "node:util";
 import { ensureDevguardWorkspace, readProjectState } from "../dist/runtime-state.js";
 import { readTaskTelemetry } from "../dist/task-telemetry.js";
 import { devguardPaths } from "../dist/paths.js";
+import { browserOpenAllowed } from "../dist/dashboard.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -85,11 +87,12 @@ function spawnWatch(root, extraArgs = []) {
   // exact "Completion processed. Quality: X" string this suite reproduces
   // only exists in that code path (see refreshExternalDoneState); the
   // --no-dashboard compact path prints "done: quality=..." instead.
-  // BROWSER=echo prevents the dashboard's real browser-open side effect.
+  // No browser opens: fixtureEnv() sets DEV_GUARD_NO_BROWSER and stdout is a
+  // pipe (BROWSER=echo alone never stopped `open`).
   const child = spawn(process.execPath, [cliEntry, "watch", "--manual", ...extraArgs], {
     cwd: root,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, BROWSER: "echo" }
+    env: fixtureEnv({ BROWSER: "echo" })
   });
   let stdout = "";
   child.stdout.on("data", (chunk) => {
@@ -124,7 +127,7 @@ test("E2E A: one real external completion (hook stand-in) is detected and displa
     // The completion SIGNAL in this model is external (a Stop hook / a
     // human running `dev-guard done`) — watch (--manual here) never
     // triggers this itself.
-    await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root });
+    await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root, env: fixtureEnv() });
 
     await waitFor(async () => (getStdout().includes("Completion processed")), { timeoutMs: 10000 });
     await sleep(1000); // let watch's 1s refresh interval settle
@@ -168,7 +171,7 @@ test("E2E C/D: this IS the reported bug's exact shape — a hook-equivalent call
     // watch (correctly, by its own existing logic) reported each one as
     // "Completion processed" — forever, at idle, exactly as reported.
     for (let i = 0; i < 7; i += 1) {
-      await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root });
+      await execFileAsync(process.execPath, [cliEntry, "done"], { cwd: root, env: fixtureEnv() });
     }
     // Give watch's 1s refresh interval a couple of cycles to observe
     // whatever state these calls may have produced.
@@ -193,6 +196,15 @@ test("E2E C/D: this IS the reported bug's exact shape — a hook-equivalent call
 
 // --- Dashboard mode: same idle-stability guarantee with dashboard=true ---
 
+test("dashboard: a browser opens only for a person at a terminal — never in a test child, CI, a piped/agent/launchd run, or with DEV_GUARD_NO_BROWSER", () => {
+  assert.equal(browserOpenAllowed({}, true), true, "an interactive terminal still opens it (product default kept)");
+  assert.equal(browserOpenAllowed({}, false), false, "no terminal on stdout: URL only");
+  assert.equal(browserOpenAllowed({ DEV_GUARD_NO_BROWSER: "1" }, true), false);
+  assert.equal(browserOpenAllowed({ CI: "true" }, true), false);
+  assert.equal(browserOpenAllowed({ DEV_GUARD_NO_BROWSER: "0", CI: "false" }, true), true, "an explicit off value is not an opt-out");
+  assert.equal(fixtureEnv().DEV_GUARD_NO_BROWSER, "1", "every test child is told not to open a browser");
+});
+
 test("E2E (dashboard mode): idle stability holds with the default dashboard enabled, using watch's own fallback auto-complete", async () => {
   const root = await makeRepo("wsoak-dashboard-");
   // No --manual here: this specifically exercises watch's OWN
@@ -202,7 +214,7 @@ test("E2E (dashboard mode): idle stability holds with the default dashboard enab
   const spawned = spawn(
     process.execPath,
     [cliEntry, "watch", "--stable-after", "1", "--auto-complete-delay", "1"],
-    { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BROWSER: "echo" } }
+    { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: fixtureEnv({ BROWSER: "echo" }) }
   );
   try {
     await sleep(1500);

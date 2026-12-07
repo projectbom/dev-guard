@@ -8,6 +8,7 @@ import type { ContextEfficiencyReport, ContextGroup, ContextIssue, RolloverState
 import type { EvidenceKind } from "./agent-activity.js";
 import { LEGACY_FIX_COMMAND } from "./instruction-authority.js";
 import type { DashboardVerifiedState } from "./verified-state-view.js";
+import type { DashboardGitActivity } from "./git-activity-status.js";
 
 /**
  * System/setup correctness only — never context or work quality, and never
@@ -26,7 +27,7 @@ export type OverviewHealthReason =
   | "legacy-instructions";
 /** User-facing thread levels (the raw rollover enum stays in details). */
 export type OverviewThread = "LOW" | "SOON" | "NEW_THREAD";
-export type OverviewActionId = "FIX_HEALTH" | "FIX_INSTRUCTIONS" | "START_WATCH" | "WAIT_SETUP" | "NEW_THREAD" | "FIX_ISSUE" | "REVIEW_QUALITY" | "FINISH_THEN_NEW_THREAD" | "CONTINUE" | "START_TASK";
+export type OverviewActionId = "FIX_HEALTH" | "FIX_INSTRUCTIONS" | "START_WATCH" | "WAIT_SETUP" | "NEW_THREAD" | "RESOLVE_BLOCKER" | "FIX_ISSUE" | "REVIEW_QUALITY" | "FINISH_THEN_NEW_THREAD" | "CONTINUE" | "START_TASK";
 export type OverviewMetricKey = "context" | "readPlan" | "suggestions" | "validation" | "filesChanged";
 
 export interface OverviewMetric {
@@ -42,6 +43,8 @@ export interface DashboardOverview {
   health: { level: OverviewHealth; reason: OverviewHealthReason; detail?: string };
   /** Verified Project State (the shared projection): outcome, verified checks, blocker, decisions. */
   verified?: DashboardVerifiedState;
+  /** External Git activity + watcher/observer state (read-only; never part of the task). */
+  git?: DashboardGitActivity;
   thread: { level: OverviewThread; raw: RolloverState; reason: string; evidence: EvidenceKind };
   /** One line (the client truncates visually; the full goal is a tooltip). */
   task?: string;
@@ -138,6 +141,9 @@ export function buildDashboardOverview(state: OverviewStateInput, report: Contex
         ? { id: "FIX_INSTRUCTIONS", text: "Remove the obsolete DevGuard instructions:", command: LEGACY_FIX_COMMAND }
       : thread.level === "NEW_THREAD"
         ? { id: "NEW_THREAD", text: "Start the next task in a fresh agent thread." }
+        // What actually stops work comes before tuning advice and heuristics.
+        : verified?.blockedOn
+          ? { id: "RESOLVE_BLOCKER", text: verified.blockedOn }
         : issue && (issue.severity === "strong" || !reviewPending)
           ? { id: "FIX_ISSUE", text: issue.action }
           : reviewPending

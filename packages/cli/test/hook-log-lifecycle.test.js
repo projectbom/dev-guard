@@ -24,6 +24,7 @@ import { getAgentStrategyReport } from "../dist/agent-strategies.js";
 import { startDashboardServer } from "../dist/dashboard.js";
 import { stripDispatcherSelfReference } from "../dist/codex-notify.js";
 import { devguardPaths } from "../dist/paths.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 const execFileAsync = promisify(execFile);
 const cleanupRoots = [];
@@ -66,7 +67,7 @@ exit "\${FAKE_DEVGUARD_EXIT:-0}"
 `
   );
   await chmod(join(bin, "dev-guard"), 0o755);
-  return { root, env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } };
+  return { root, env: fixtureEnv({ PATH: `${bin}:${process.env.PATH}` }) };
 }
 
 function runHook(project, script, { arg, stdin = "", env = {} } = {}) {
@@ -295,7 +296,7 @@ test("outdated generated hook scripts are refreshed in place; current or foreign
   await writeFile(claudePath, "#!/usr/bin/env bash\necho my own hook\n");
   const refreshed = await refreshGeneratedHookScripts(project.root);
   assert.deepEqual(refreshed, [devguardPaths.codexNotifyHook]);
-  assert.match(await readFile(notifyPath, "utf8"), /dev-guard-hook-script: v3/);
+  assert.match(await readFile(notifyPath, "utf8"), /dev-guard-hook-script: v4/);
   assert.equal(await readFile(claudePath, "utf8"), "#!/usr/bin/env bash\necho my own hook\n");
   assert.deepEqual(await refreshGeneratedHookScripts(project.root), []);
 });

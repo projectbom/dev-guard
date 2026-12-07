@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, rm, stat } from "node:fs/promises";
+import { copyFile, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -144,6 +144,12 @@ async function seedFromRealIndex(cwd: string, tempIndexPath: string): Promise<bo
     if (!indexPath) return false;
     // git replaces its index by rename, so a copy is never a torn write.
     await copyFile(indexPath, tempIndexPath);
+    // Keep the index's own timestamp: git judges "racily clean" entries (a
+    // file rewritten in the same second as the index, same size) against
+    // it. A copy stamped "now" made git trust stale stat data and hash the
+    // OLD content of such a file.
+    const info = await stat(indexPath);
+    await utimes(tempIndexPath, info.atime, info.mtime);
     return true;
   } catch {
     return false;

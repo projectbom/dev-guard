@@ -19,6 +19,7 @@ import { detectLegacyGlobalInstructions } from "../dist/instruction-authority.js
 import { applyLegacyInstructionFix, formatLineRanges, planLegacyInstructionFixes, planLegacyRemoval } from "../dist/instruction-fix.js";
 import { runLegacyInstructionFix } from "../dist/doctor.js";
 import { buildDashboardOverview } from "../dist/dashboard-view.js";
+import { fixtureEnv } from "./support/fixture-env.js";
 
 process.env.LC_ALL = "en-US";
 process.env.LC_MESSAGES = "en-US";
@@ -275,7 +276,7 @@ test("9: ambiguous files are refused with the lines to review, and never modifie
 test("13: doctor --agents changes WARN → PASS after the fix (real CLI, scratch HOME, piped confirmation)", async () => {
   const home = await homeWith(`${USER_TOP}${LEGACY_BLOCK}\n`);
   const cwd = await tempDir("devguard-fix-cwd-");
-  const env = { ...process.env, HOME: home, NO_COLOR: "1" };
+  const env = fixtureEnv({ HOME: home, NO_COLOR: "1" });
   const before = await execFileAsync(process.execPath, [CLI, "doctor", "--agents"], { cwd, env });
   assert.match(before.stdout, /WARN Legacy DevGuard instructions detected\nFile: ~\/\.codex\/AGENTS\.md\nLines: 9–11\nFix: dev-guard doctor --agents --fix/);
   // Closed stdin = default NO.

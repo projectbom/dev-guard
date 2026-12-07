@@ -39,9 +39,10 @@ import { perfFlush, perfMark, perfReport, perfSpan } from "./perf-debug.js";
 import { rankShallowCandidates } from "./shallow-index.js";
 import { detectLegacyGlobalInstructions, legacyInstructionWarnings } from "./instruction-authority.js";
 import { isPersistentWriteError, noteWriteFailure, noteWriteSuccess } from "./write-health.js";
-import { matchReportedValidation, observeCommands, type ObservedCommand, type ValidationMatch, type Verification } from "./observed-commands.js";
+import { commandKey, matchReportedValidation, observeCommands, type ObservedCommand, type ValidationMatch, type Verification } from "./observed-commands.js";
 import {
   appendProjectEvents,
+  blockerIdFor,
   bound,
   computeProjectState,
   computeValidationScope,
@@ -61,10 +62,15 @@ import {
   validationIdentity,
   validationLifecycleIndex,
   type DecisionScope,
+  type ExecutionRecord,
+  type FoldedState,
   type Lifecycle,
+  type ObservedWorktree,
   type ProjectStateView,
   type TaskOutcomeStatus
 } from "./project-state.js";
+import { isCodeOrConfig } from "./project-state-rules.js";
+import { executionLabel, linkedWorktreeOf, listLinkedWorktrees, locateExecutionWorktree, sameExecution, type ExecutionWorktree } from "./execution-worktree.js";
 import { compactVerifiedState, verifiedStateMarkdown, withVerifiedStateSection } from "./verified-state-view.js";
 
 const execFileAsync = promisify(execFile);
@@ -111,6 +117,22 @@ export interface BeforeAgentTask {
   /** The workstream gate passed against the previous closed task at prepare (see workstreamPriorFiles). */
   workstreamContinued?: boolean;
   /**
+   * "agent": started through the shell lifecycle adapter (`dev-guard agent
+   * start`) by an agent that has no Stop hook — e.g. a cloud-orchestrated
+   * ChatGPT/Codex session whose commands run on this machine. Only that
+   * agent's explicit finish (or a manual `dev-guard done`, or a hook proven
+   * to come from the owner thread) closes it; watch idle-finalization and
+   * unverified hooks leave it OPEN, so an interrupted session stays
+   * interrupted instead of becoming TASK_DONE. Sticky across continuation.
+   */
+  finishBy?: "agent";
+  /**
+   * The linked Git worktree this task works in (absent = the project's main
+   * working tree). The ledger stays the project's; changed files, the code
+   * state and validation freshness are this worktree's, never main's.
+   */
+  execution?: ExecutionWorktree;
+  /**
    * Task Boundary baseline: the set of files already dirty (changed-but-
    * uncommitted) at the moment THIS task/session lineage began — i.e.
    * "what was already here before this task touched anything." Captured
@@ -150,7 +172,9 @@ export interface BeforeAgentTask {
 export type ValidationEvidenceKind = "BUILD" | "TYPECHECK" | "TEST" | "LINT" | "MANUAL_QA" | "RUNTIME_SMOKE" | "CUSTOM";
 // "external" is kept only as a legacy/generic fallback for old records and callers
 // that don't specify a more precise source; new callers should use "cli" or "mcp-agent".
-export type ValidationEvidenceSource = "self-check" | "external" | "cli" | "mcp-agent";
+// "devguard-run": DevGuard itself executed the command and saw its exit code
+// (`dev-guard agent run`) — OBSERVED like self-check, whoever asked for it.
+export type ValidationEvidenceSource = "self-check" | "external" | "cli" | "mcp-agent" | "devguard-run";
 
 export interface QAExecutionResult {
   name: string;
@@ -209,6 +233,10 @@ export interface QAExecutionResult {
    * a late check.
    */
   bindingScope?: "completed-task";
+  /** Why a check recorded while a task was open is UNBOUND (another working tree, or another task). */
+  bindingNote?: string;
+  /** The linked worktree the check ran in (Git Observer key); absent = main working tree. */
+  worktree?: string;
   /**
    * Verified Project State provenance: OBSERVED only when DevGuard saw the
    * command and its exit code in the agent's own transcript (or ran it
@@ -234,6 +262,9 @@ export interface RecordValidationEvidenceInput {
   exitCode?: number;
   /** Observed calling thread (MCP only) — used to keep follow-up evidence on the thread that closed the task. */
   caller?: ObservedThreadIdentity;
+  /** The linked worktree the check ran in (see ValidationRecordContext). */
+  execution?: ExecutionWorktree;
+  taskId?: string;
 }
 
 export interface SetupStatus {
@@ -321,6 +352,18 @@ export interface PostCompletionBaseline {
    * the task closed: later evidence can no longer be the task's follow-up.
    */
   followUpOpen?: boolean;
+  /** The completed task's linked worktree: its follow-ups are judged there, and only for callers in it. */
+  execution?: Pick<ExecutionWorktree, "key" | "admin" | "path">;
+  /** The completed task was a shell-adapter task (`dev-guard agent`): an MCP call never inherits its tree. */
+  finishBy?: "agent";
+  /**
+   * Dirty files at completion beyond POST_COMPLETION_BASELINE_LIMIT (not in
+   * fileHashes). An unrecorded file is then "changed since completion" only
+   * if it was modified after completion (mtime), never merely for being
+   * unrecorded — a large project's 16K-file dirty tree made every later
+   * finalization report ~11K "changed" files.
+   */
+  unrecorded?: number;
 }
 
 const POST_COMPLETION_BASELINE_LIMIT = 5000;
@@ -346,7 +389,10 @@ export interface DoneProcessingResult {
    * own the current task (e.g. the previous thread's late Stop after a
    * fresh-thread rollover). Nothing was finalized, cleared or regenerated.
    */
-  ignored?: { reason: "foreign_thread"; ownerThreadHash: string; sourceThreadHash: string };
+  ignored?:
+    | { reason: "foreign_thread"; ownerThreadHash: string; sourceThreadHash: string }
+    /** An agent-finished task (BeforeAgentTask.finishBy) stays OPEN for its agent's explicit finish. */
+    | { reason: "awaiting_agent_finish"; completionSource: CompletionSource };
   changedFiles: string[];
   /**
    * Task Boundary split of `changedFiles` against the active task's
@@ -418,6 +464,10 @@ export interface PrepareTaskContextInput {
    * from Codex's own rollout records (Codex gives MCP servers no thread id).
    */
   observeCodexOwner?: boolean;
+  /** Shell lifecycle adapter: the task is closed only by its agent's explicit finish (see BeforeAgentTask.finishBy). */
+  finishBy?: "agent";
+  /** The linked worktree the caller works in (see BeforeAgentTask.execution); absent = main working tree. */
+  execution?: ExecutionWorktree;
 }
 
 export interface PreparedTaskContextResult extends BeforeAgentPreparationResult {
@@ -513,8 +563,9 @@ export function toAgentContextPayload(result: PreparedTaskContextResult): Record
     scope: result.scope,
     validation: {
       freshForThisTask: result.validation.fresh.map((entry) => `${entry.kind} ${entry.name}: ${entry.status}`),
-      staleCount: result.validation.staleCount,
-      unboundCount: result.validation.unboundCount
+      // The projection's counts when it exists: one number per surface.
+      staleCount: result.verifiedState?.validations.counts.stale ?? result.validation.staleCount,
+      unboundCount: result.verifiedState?.validations.counts.unbound ?? result.validation.unboundCount
     },
     openValidation: result.openValidation,
     ...(compactVerifiedState(result.verifiedState) ? { state: compactVerifiedState(result.verifiedState) } : {}),
@@ -1010,6 +1061,45 @@ async function resolveCurrentCodeState(root: string): Promise<{ gitHead: string;
 }
 
 /**
+ * Where code lives for `execution`: the project root (main working tree), or
+ * that linked worktree re-located by Git (it may have moved). `codeRoot` is
+ * undefined when the worktree can no longer be found — its code state is
+ * then UNKNOWN, never silently the main tree's.
+ */
+export async function resolveCodeRoot(root: string, execution: Pick<ExecutionWorktree, "key" | "admin"> | undefined): Promise<{ codeRoot?: string; unavailable?: string }> {
+  if (!execution) return { codeRoot: root };
+  const located = await locateExecutionWorktree(root, execution);
+  return located.ok ? { codeRoot: located.absPath } : { unavailable: `${located.reason}: ${located.detail}` };
+}
+
+/** Code state at a code root; an unavailable root is UNKNOWN (no hash, no HEAD). */
+async function codeStateAt(codeRoot: string | undefined): Promise<{ gitHead: string; codeStateHash?: string }> {
+  return codeRoot ? resolveCurrentCodeState(codeRoot) : { gitHead: "", codeStateHash: undefined };
+}
+
+/**
+ * "What changed right now" for the task's working tree. A linked worktree
+ * reports its own Git changes only: the watch's pending list is the main
+ * tree's and never joins it. An unavailable worktree changed nothing knowable.
+ */
+async function gatherTaskChangeState(root: string, runtime: RuntimeState, code: { codeRoot?: string }): Promise<CurrentChangeState> {
+  if (code.codeRoot === root) return gatherCurrentChangeState(root, runtime);
+  if (!code.codeRoot) return { gitHead: "", changeFiles: [], changedFiles: [], diffText: "", gitChanges: { changedFiles: [], changeFiles: [], diffText: "", workingTreeDiffText: "", stagedDiffText: "" }, rawChangedFiles: [] };
+  return gatherCurrentChangeState(code.codeRoot, { ...runtime, pendingChangedFiles: [] });
+}
+
+/** The ledger form of an execution worktree (no absolute path). */
+function executionRecord(execution: ExecutionWorktree, head?: { gitHead?: string }): ExecutionRecord {
+  return {
+    worktree: execution.key,
+    path: execution.path,
+    ...(head?.gitHead || execution.head ? { head: head?.gitHead || execution.head } : {}),
+    ...(execution.branch ? { branch: execution.branch } : {}),
+    detached: execution.detached
+  };
+}
+
+/**
  * Follow-up evidence for the task closed last: no task is open, but the
  * session is still that task's lineage (no new prepare_task_context since),
  * the task closed within FOLLOW_UP_VALIDATION_WINDOW_MS, and — when both
@@ -1017,21 +1107,34 @@ async function resolveCurrentCodeState(root: string): Promise<{ gitHead: string;
  * agent that skipped prepare_task_context for a NEW task records from a
  * fresh thread or long after, and stays UNBOUND.
  */
-async function isCompletedTaskFollowUp(root: string, runtime: RuntimeState, caller: ObservedThreadIdentity | undefined): Promise<boolean> {
+async function isCompletedTaskFollowUp(root: string, runtime: RuntimeState, caller: ObservedThreadIdentity | undefined, execution?: ExecutionWorktree): Promise<boolean> {
   const baseline = (await readProjectState(root)).postCompletionBaseline;
   if (!baseline || baseline.followUpOpen === false || !runtime.sessionId || baseline.sessionId !== runtime.sessionId) return false;
   const age = Date.now() - Date.parse(baseline.completedAt);
   if (!(age >= 0 && age <= FOLLOW_UP_VALIDATION_WINDOW_MS)) return false;
   if (caller && baseline.ownerThreadHash && toOwner(caller).threadIdHash !== baseline.ownerThreadHash) return false;
+  // A check from another working tree checked other code: never this task's follow-up.
+  if (!sameExecution(baseline.execution, execution)) return false;
+  const codeRoot = execution?.absPath ?? root;
   // Work on anything outside the closed task's own files since its `done`
   // is different work started without prepare_task_context: its evidence
   // must not be credited to the closed task.
-  const { changedFiles } = await gatherCurrentChangeState(root, runtime);
-  const { changed, reverted } = await changedSinceCompletion(root, changedFiles, baseline);
+  const { changedFiles } = await gatherTaskChangeState(root, runtime, { codeRoot });
+  const { changed, reverted } = await changedSinceCompletion(codeRoot, changedFiles, baseline);
   return [...changed, ...reverted].every((file) => ownedByTask(baseline.taskFiles ?? [], file));
 }
 
-export async function recordQAExecutionResult(root: string, result: QAExecutionResult, caller?: ObservedThreadIdentity): Promise<QAExecutionResult> {
+/**
+ * Where a check ran, for binding. `execution` undefined = the project's main
+ * working tree (every pre-worktree caller). `taskId`: the task the caller
+ * believes it is working on (from its start), when it said so.
+ */
+export interface ValidationRecordContext {
+  execution?: ExecutionWorktree;
+  taskId?: string;
+}
+
+export async function recordQAExecutionResult(root: string, result: QAExecutionResult, caller?: ObservedThreadIdentity, context: ValidationRecordContext = {}): Promise<QAExecutionResult> {
   const current = await readRuntimeState(root);
   const sessionId = current.sessionId ?? generateSessionId();
   // Task Binding Contract: evidence is only "BOUND" — eligible to ever be
@@ -1044,16 +1147,31 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   // displayed. See partitionQaResultsByFreshness for how BOUND/UNBOUND is
   // consumed.
   const hasActiveTask = Boolean(current.currentTask?.text?.trim());
-  const followUpOfCompletedTask = !hasActiveTask && !result.taskBinding && (await isCompletedTaskFollowUp(root, current, caller));
-  const { gitHead, codeStateHash } = await resolveCurrentCodeState(root);
+  // Worktree-aware binding: a check is the open task's only when it ran in
+  // the task's own working tree (and, when the caller named its task, for
+  // that task). Otherwise it checked other code — or another agent's task
+  // replaced the caller's — and it stays UNBOUND: it never stands in for
+  // the open task's result.
+  const execution = context.execution;
+  const otherTree = hasActiveTask && !sameExecution(current.currentTask?.execution, execution);
+  const otherTask = hasActiveTask && context.taskId !== undefined && context.taskId !== current.sessionId;
+  const crossBound = otherTree || otherTask;
+  const followUpOfCompletedTask = !hasActiveTask && !result.taskBinding && (context.taskId === undefined || context.taskId === current.sessionId) && (await isCompletedTaskFollowUp(root, current, caller, execution));
+  const { gitHead, codeStateHash } = await resolveCurrentCodeState(execution?.absPath ?? root);
   // Verified Project State: provenance from the agent's own transcript and
   // the files that support this check (see recordValidationFacts).
   await ensureProjectLedger(root, current).catch(() => undefined);
-  const facts = await recordValidationFacts(root, current, result, caller, codeStateHash, followUpOfCompletedTask).catch(() => undefined);
+  const facts = await recordValidationFacts(root, current, result, caller, codeStateHash, followUpOfCompletedTask, execution).catch(() => undefined);
   const stamped: QAExecutionResult = {
     ...result,
     sessionId: result.sessionId ?? sessionId,
-    taskBinding: result.taskBinding ?? (hasActiveTask || followUpOfCompletedTask ? "BOUND" : "UNBOUND"),
+    taskBinding: result.taskBinding ?? ((hasActiveTask && !crossBound) || followUpOfCompletedTask ? "BOUND" : "UNBOUND"),
+    ...(otherTree
+      ? { bindingNote: `ran in ${executionLabel(execution)}, but the open task works in ${executionLabel(current.currentTask?.execution)}` }
+      : otherTask
+        ? { bindingNote: `recorded for task ${context.taskId}, but the open task is ${current.sessionId}` }
+        : {}),
+    ...(execution ? { worktree: execution.key } : {}),
     ...(followUpOfCompletedTask ? { bindingScope: "completed-task" as const } : {}),
     gitHead: result.gitHead ?? (gitHead || undefined),
     codeStateHash: result.codeStateHash ?? codeStateHash,
@@ -1068,7 +1186,9 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   // two agents reporting concurrently) could let an older result clobber a
   // newer one. Only replace when the incoming result is not older than
   // what's already stored for this identity.
-  const key = validationIdentityKey(resolveValidationKind(stamped), stamped.name);
+  // A linked worktree's run is stored apart: it never replaces the main
+  // tree's (or another worktree's) result for the same check.
+  const key = `${validationIdentityKey(resolveValidationKind(stamped), stamped.name)}${execution ? `@${execution.key}` : ""}`;
   const existing = current.qaResults?.[key];
   const shouldReplace = !existing || Date.parse(stamped.completedAt) >= Date.parse(existing.completedAt);
   const qaResults = shouldReplace ? { ...(current.qaResults ?? {}), [key]: stamped } : current.qaResults ?? {};
@@ -1103,10 +1223,13 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
         scope: facts.scope,
         ...(bound(stamped.summary, STATE_LIMITS.summary) ? { summary: bound(stamped.summary, STATE_LIMITS.summary) } : {}),
         binding: stamped.taskBinding === "UNBOUND" ? "UNBOUND" : stamped.bindingScope === "completed-task" ? "COMPLETED_TASK" : "BOUND",
+        ...(execution ? { execution: executionRecord(execution, { gitHead }) } : {}),
         completedAt: stamped.completedAt
       }
     }]).catch(() => undefined);
-    await computeProjectState(root, { codeStateHash, openTask: openTaskForProjection(root, current) }).catch(() => undefined);
+    await computeProjectState(root, execution
+      ? { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [execution.key]: codeStateHash }, openTask: openTaskForProjection(root, current) }
+      : { codeStateHash, openTask: openTaskForProjection(root, current) }).catch(() => undefined);
   }
   return qaResults[key];
 }
@@ -1123,12 +1246,16 @@ async function recordValidationFacts(
   result: QAExecutionResult,
   caller: ObservedThreadIdentity | undefined,
   codeStateHash: string | undefined,
-  followUpOfCompletedTask: boolean
+  followUpOfCompletedTask: boolean,
+  execution?: ExecutionWorktree
 ): Promise<{ match: ValidationMatch; scope: Awaited<ReturnType<typeof computeValidationScope>> }> {
   const baseline = runtime.currentTask ? undefined : (await readProjectState(root)).postCompletionBaseline;
   let match: ValidationMatch;
-  if (result.source === "self-check") {
-    match = { provenance: "OBSERVED", verification: "MATCHED" };
+  if (result.source === "self-check" || (result.source === "devguard-run" && result.exitCode !== undefined)) {
+    // DevGuard ran it itself (`agent run`): the exit code is observed, not reported.
+    match = result.source === "devguard-run"
+      ? { provenance: "OBSERVED", verification: "MATCHED", observed: { key: commandKey(result.command), exitCode: result.exitCode, at: result.completedAt } }
+      : { provenance: "OBSERVED", verification: "MATCHED" };
   } else {
     const since = runtime.currentTask?.createdAt ?? (await taskStartedAt(root, runtime.sessionId)) ?? new Date(Date.now() - 6 * 3_600_000).toISOString();
     const observed = await observeCommands({
@@ -1140,6 +1267,9 @@ async function recordValidationFacts(
     }).catch(() => undefined);
     match = matchReportedValidation({ command: result.command, status: result.status, exitCode: result.exitCode }, observed);
   }
+  // A check run in a linked worktree is bound to that worktree's whole code
+  // state: its files are not the project root's, so no file-level scope.
+  if (execution) return { match, scope: { mode: "WORKTREE", ...(codeStateHash ? { codeStateHash } : {}), worktree: execution.key, worktreePath: execution.path } };
   const taskOwnedFiles = await taskOwnedFilesNow(root, runtime, followUpOfCompletedTask ? baseline : undefined);
   const scope = await computeValidationScope(root, { command: result.command, taskOwnedFiles, codeStateHash, gitAvailable: await gitAvailable(root) });
   return { match, scope };
@@ -1268,7 +1398,7 @@ async function readFinalizedFiles(root: string): Promise<string[] | undefined> {
  * count/hash) and COMMAND_OBSERVED for validation-like commands the task's
  * thread ran but never reported — e.g. a failing test it did not mention.
  */
-async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: string, owned: string[], carried: string[]): Promise<void> {
+async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: string, owned: string[], carried: string[], codeRoot: string = root): Promise<void> {
   const folded = foldEvents(await readProjectEvents(root));
   const reported = new Set(folded.validations.filter((entry) => entry.taskId === taskId && entry.commandKey).map((entry) => entry.commandKey));
   const lineageId = folded.tasks.find((entry) => entry.taskId === taskId)?.lineageId ?? taskId;
@@ -1284,7 +1414,8 @@ async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: str
     if (!previous || previous.at <= command.at) latestByKey.set(command.key, command);
   }
   const commands = [...latestByKey.values()].sort((a, b) => b.at.localeCompare(a.at)).slice(0, STATE_LIMITS.observedCommandsPerTask);
-  const touched = await taskTouchedFiles(root, task, owned);
+  const touched = await taskTouchedFiles(codeRoot, task, owned);
+  const observedWorktrees = observed?.length ? await worktreesTouchedByCommands(root, observed).catch(() => []) : [];
   await appendProjectEvents(root, [
     {
       type: "TASK_CLOSED",
@@ -1296,9 +1427,12 @@ async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: str
         taskOwnedCount: owned.length,
         // Fingerprints only for what the task actually touched (done's
         // task scope also keeps never-finalized pre-task work).
-        ...(touched.length > 0 && touched.length <= STATE_LIMITS.scopeFiles ? { ownedFingerprints: await fingerprintFiles(root, touched) } : {}),
+        ...(touched.length > 0 && touched.length <= STATE_LIMITS.scopeFiles ? { ownedFingerprints: await fingerprintFiles(codeRoot, touched) } : {}),
         carriedDirtyCount: carried.length,
-        ...(carried.length > 0 ? { carriedDirtyHash: listHash(carried) } : {})
+        ...(carried.length > 0 ? { carriedDirtyHash: listHash(carried) } : {}),
+        // [] = the transcript was read and no linked worktree was used;
+        // absent = the task's commands could not be observed.
+        ...(observed !== undefined ? { observedWorktrees } : {})
       }
     },
     ...commands.map((command) => ({
@@ -1311,6 +1445,33 @@ async function recordTaskClosed(root: string, task: BeforeAgentTask, taskId: str
   ]);
 }
 
+const OBSERVED_WORKTREES_LIMIT = 8;
+
+/**
+ * Linked worktrees of this repository that the task's commands ran in or
+ * named (`cd X`, `git -C X`) — by Git's own worktree records, wherever they
+ * live. Commands in the main tree are not listed: it is every task's default.
+ */
+export async function worktreesTouchedByCommands(root: string, commands: readonly ObservedCommand[]): Promise<ObservedWorktree[]> {
+  const linked = await listLinkedWorktrees(root);
+  if (linked.length === 0) return [];
+  const byKey = new Map<string, ObservedWorktree>();
+  for (const command of commands) {
+    const places = new Set<string>();
+    for (const dir of [command.cwd, ...(command.dirs ?? [])]) {
+      const worktree = dir ? linkedWorktreeOf(linked, dir) : undefined;
+      if (worktree) places.add(worktree.key);
+      if (worktree && !byKey.has(worktree.key)) byKey.set(worktree.key, { worktree: worktree.key, path: worktree.path, commands: 0, lastAt: command.at });
+    }
+    for (const key of places) {
+      const entry = byKey.get(key)!;
+      entry.commands += 1;
+      if (command.at > entry.lastAt) entry.lastAt = command.at;
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt)).slice(0, OBSERVED_WORKTREES_LIMIT);
+}
+
 export interface RecordTaskOutcomeInput {
   root: string;
   status: TaskOutcomeStatus;
@@ -1318,6 +1479,8 @@ export interface RecordTaskOutcomeInput {
   blockedOn?: string;
   nextIntent?: string;
   supersedes?: string[];
+  /** Blocker ids (`blk_…`, from the prepare `state`) this task settled. */
+  resolves?: string[];
 }
 
 export interface RecordedStateChange {
@@ -1332,7 +1495,7 @@ export interface RecordedStateChange {
  * or (after `done`, before the next prepare) to the task just closed. Not a
  * report: bounded fields only.
  */
-export async function recordTaskOutcome(input: RecordTaskOutcomeInput): Promise<RecordedStateChange & { status: TaskOutcomeStatus }> {
+export async function recordTaskOutcome(input: RecordTaskOutcomeInput): Promise<RecordedStateChange & { status: TaskOutcomeStatus; unknownReferences?: string[] }> {
   if (!TASK_OUTCOME_STATUSES.includes(input.status)) throw new Error(`status must be one of: ${TASK_OUTCOME_STATUSES.join(", ")}`);
   const runtime = await readRuntimeState(input.root);
   const taskId = runtime.sessionId;
@@ -1340,6 +1503,8 @@ export async function recordTaskOutcome(input: RecordTaskOutcomeInput): Promise<
   await ensureProjectLedger(input.root, runtime);
   const folded = foldEvents(await readProjectEvents(input.root));
   const supersedes = [...new Set((input.supersedes ?? []).map((value) => value.trim()).filter(Boolean))].slice(0, STATE_LIMITS.supersedes);
+  const resolves = [...new Set((input.resolves ?? []).map((value) => value.trim()).filter(Boolean))].slice(0, STATE_LIMITS.supersedes);
+  const unknownReferences = unknownBlockerReferences(folded, [...supersedes, ...resolves]);
   const reason = bound(input.reason, STATE_LIMITS.reason);
   const blockedOn = bound(input.blockedOn, STATE_LIMITS.blockedOn);
   const nextIntent = bound(input.nextIntent, STATE_LIMITS.nextIntent);
@@ -1348,10 +1513,10 @@ export async function recordTaskOutcome(input: RecordTaskOutcomeInput): Promise<
     taskId,
     lineageId: folded.tasks.find((task) => task.taskId === taskId)?.lineageId ?? taskId,
     provenance: "AGENT_REPORTED",
-    payload: { status: input.status, ...(reason ? { reason } : {}), ...(blockedOn ? { blockedOn } : {}), ...(nextIntent ? { nextIntent } : {}), ...(supersedes.length ? { supersedes } : {}) }
+    payload: { status: input.status, ...(reason ? { reason } : {}), ...(blockedOn ? { blockedOn } : {}), ...(nextIntent ? { nextIntent } : {}), ...(supersedes.length ? { supersedes } : {}), ...(resolves.length ? { resolves } : {}) }
   }]);
   const view = await refreshVerifiedState(input.root, runtime);
-  return { taskId, eventId: event.eventId, status: input.status, provenance: "AGENT_REPORTED", state: compactVerifiedState(view) };
+  return { taskId, eventId: event.eventId, status: input.status, provenance: "AGENT_REPORTED", state: compactVerifiedState(view), ...(unknownReferences.length ? { unknownReferences } : {}) };
 }
 
 export interface RecordUserDecisionInput {
@@ -1359,6 +1524,16 @@ export interface RecordUserDecisionInput {
   decision: string;
   scope?: DecisionScope;
   supersedes?: string[];
+  /** Blocker ids (`blk_…`) the user put on hold: parked, not resolved. */
+  parks?: string[];
+  /** True only when `decision` is the user's exact words. */
+  verbatim?: boolean;
+}
+
+/** `blk_…` references that name no known blocker (other kinds of reference are checked where they apply). */
+function unknownBlockerReferences(folded: FoldedState, references: readonly string[]): string[] {
+  const known = new Set(folded.tasks.map((task) => blockerIdFor(task.taskId)));
+  return references.filter((reference) => reference.startsWith("blk_") && !known.has(reference));
 }
 
 /**
@@ -1366,7 +1541,7 @@ export interface RecordUserDecisionInput {
  * not deploy production"). Carried, never enforced. Only for what the user
  * actually said — never inferred from casual wording.
  */
-export async function recordUserDecision(input: RecordUserDecisionInput): Promise<RecordedStateChange & { decisionId: string; scope: DecisionScope }> {
+export async function recordUserDecision(input: RecordUserDecisionInput): Promise<RecordedStateChange & { decisionId: string; scope: DecisionScope; unknownReferences?: string[] }> {
   const decision = bound(input.decision, STATE_LIMITS.decision);
   if (!decision) throw new Error("decision must be a non-empty sentence the user actually stated.");
   const scope = input.scope ?? "LINEAGE";
@@ -1378,15 +1553,17 @@ export async function recordUserDecision(input: RecordUserDecisionInput): Promis
   const folded = foldEvents(await readProjectEvents(input.root));
   const decisionId = `dec_${newEventId().slice(3, 13)}`;
   const supersedes = [...new Set((input.supersedes ?? []).map((value) => value.trim()).filter(Boolean))].slice(0, STATE_LIMITS.supersedes);
+  const parks = [...new Set((input.parks ?? []).map((value) => value.trim()).filter(Boolean))].slice(0, STATE_LIMITS.supersedes);
+  const unknownReferences = unknownBlockerReferences(folded, parks);
   const [event] = await appendProjectEvents(input.root, [{
     type: "USER_DECISION_RECORDED",
     taskId,
     lineageId: folded.tasks.find((task) => task.taskId === taskId)?.lineageId ?? taskId,
     provenance: "USER_DECISION",
-    payload: { decisionId, decision, scope, ...(supersedes.length ? { supersedes } : {}) }
+    payload: { decisionId, decision, scope, ...(supersedes.length ? { supersedes } : {}), ...(parks.length ? { parks } : {}), ...(input.verbatim ? { verbatim: true } : {}) }
   }]);
   const view = await refreshVerifiedState(input.root, runtime);
-  return { taskId, eventId: event.eventId, decisionId, scope, provenance: "USER_DECISION", state: compactVerifiedState(view) };
+  return { taskId, eventId: event.eventId, decisionId, scope, provenance: "USER_DECISION", state: compactVerifiedState(view), ...(unknownReferences.length ? { unknownReferences } : {}) };
 }
 
 /**
@@ -1442,7 +1619,7 @@ export async function recordValidationEvidence(input: RecordValidationEvidenceIn
     source: input.source ?? "external",
     exitCode: input.exitCode
   };
-  return recordQAExecutionResult(input.root, result, input.caller);
+  return recordQAExecutionResult(input.root, result, input.caller, { execution: input.execution, taskId: input.taskId });
 }
 
 function resolveValidationKind(result: QAExecutionResult): ValidationEvidenceKind {
@@ -1568,7 +1745,7 @@ function partitionQaResultsByFreshness(
     } else if (entry.verification === "MISMATCH") {
       // The transcript contradicts the report: never current verification.
       stale[key] = entry;
-    } else if (projected ? projected === "CURRENT" : isEvidenceFresh(entry, current)) {
+    } else if (projected ? projected === "CURRENT" || projected === "POINT_IN_TIME" : isEvidenceFresh(entry, current)) {
       fresh[key] = entry;
     } else {
       stale[key] = entry;
@@ -1895,7 +2072,9 @@ export type CompletionSource =
   | "hook-codex-stop"
   | "hook-codex-notify"
   | "watch-auto-finalize"
-  | "dashboard-review-complete";
+  | "dashboard-review-complete"
+  /** `dev-guard agent finish` — the agent's own explicit end of its task. */
+  | "agent-finish";
 
 /**
  * A crashed/killed process can leave the finalize lock behind forever.
@@ -2066,6 +2245,18 @@ export async function processDoneEvent(root: string, options: { completionSource
       judgments: ["Completion ignored: the hook came from a different agent thread than the one that started the current task. The task stays open for its own thread."]
     };
   }
+  // An agent-finished task (see BeforeAgentTask.finishBy) has no Stop hook of
+  // its own: an idle watch timer or a hook not proven to come from its owner
+  // thread is not its end. It stays OPEN — interrupted, never auto-done.
+  if (runtime.currentTask?.finishBy === "agent" && (completionSource === "watch-auto-finalize" || (hookProvider(completionSource) && ownership.verdict !== "owner"))) {
+    await recordTaskTelemetry(root, { event: "COMPLETION_IGNORED", sessionId: runtime.sessionId, completionSource, reason: "awaiting_agent_finish" });
+    perfFlush();
+    return {
+      ...buildAlreadyProcessedResult(await readProjectState(root)),
+      ignored: { reason: "awaiting_agent_finish", completionSource },
+      judgments: ["Completion ignored: the current task was started through `dev-guard agent start` and is closed only by its agent's `dev-guard agent finish` (or a manual `dev-guard done`). It stays open."]
+    };
+  }
   runtime = await readRuntimeState(root);
   if (!runtime.sessionId) {
     // A completion with no session but no open task either is, if anything,
@@ -2076,9 +2267,14 @@ export async function processDoneEvent(root: string, options: { completionSource
     runtime = { ...runtime, sessionId: lineage ?? generateSessionId() };
     await writeRuntimeState(root, runtime);
   }
+  // Worktree-aware: the task's code is its execution worktree's (a linked
+  // worktree that is gone is UNKNOWN — never the main tree's state).
+  const taskExecution = runtime.currentTask?.execution;
+  const code = await resolveCodeRoot(root, taskExecution);
+  const codeRoot = code.codeRoot ?? root;
   const [currentChangeState, codeStateHash] = await Promise.all([
-    gatherCurrentChangeState(root, runtime),
-    computeWorkingTreeContentHash(root)
+    gatherTaskChangeState(root, runtime, code),
+    code.codeRoot ? computeWorkingTreeContentHash(code.codeRoot) : Promise.resolve(undefined)
   ]);
   perfMark("done:git+hash-complete");
   const { gitHead, changeFiles, changedFiles, diffText, gitChanges, rawChangedFiles } = currentChangeState;
@@ -2125,7 +2321,8 @@ export async function processDoneEvent(root: string, options: { completionSource
     // dirty tree. Nothing moved (e.g. the code state hash changed only
     // through files outside the dirty set) is a no-op, not a follow-up.
     const completed = postLockProjectState.postCompletionBaseline;
-    if (!runtime.currentTask && completed && completed.sessionId === runtime.sessionId) {
+    // A closed linked-worktree task's follow-ups happen in that worktree, not in what this round sees.
+    if (!runtime.currentTask && completed && !completed.execution && completed.sessionId === runtime.sessionId) {
       const delta = await changedSinceCompletion(root, changedFiles, completed);
       followUpDelta = { ...delta, foreign: [...delta.changed, ...delta.reverted].filter((file) => !ownedByTask(completed.taskFiles ?? [], file)), ownerThreadHash: completed.ownerThreadHash, taskFiles: completed.taskFiles };
       if (followUpDelta.changed.length === 0 && followUpDelta.reverted.length === 0) {
@@ -2161,12 +2358,13 @@ export async function processDoneEvent(root: string, options: { completionSource
   const taskBaseline = runtime.currentTask?.changedFilesAtCreation;
   // A baseline file whose content changed since the task began was edited by
   // THIS task (it is task-scoped work, not leftover).
-  const editedBaselineFiles = await baselineFilesEditedSince(root, runtime.currentTask, changedFiles);
+  const editedBaselineFiles = await baselineFilesEditedSince(codeRoot, runtime.currentTask, changedFiles);
   // "Carried over" means EARLIER work: a baseline file an earlier `done`
   // already reported (it is in the previous history record) and this task
   // has not edited since. A file that was dirty at prepare time but never
   // finalized is this task's own pre-prepare work and stays in scope.
-  const previouslyFinalized = new Set((await readFinalizedFiles(root)) ?? (await readHistoryRecords(root, 1)).at(-1)?.changedFiles ?? []);
+  // (The list is the main tree's: a linked worktree's files are never judged by it.)
+  const previouslyFinalized = new Set(taskExecution ? [] : (await readFinalizedFiles(root)) ?? (await readHistoryRecords(root, 1)).at(-1)?.changedFiles ?? []);
   const isCarriedOver = (file: string) => Boolean(taskBaseline?.includes(file)) && previouslyFinalized.has(file) && !editedBaselineFiles.has(file);
   // A follow-up of a closed task is scoped by what changed since that
   // task's finalization (see changedSinceCompletion), not by a task baseline.
@@ -2189,12 +2387,14 @@ export async function processDoneEvent(root: string, options: { completionSource
   // Handoff and validation freshness alike.
   await ensureProjectLedger(root, runtime).catch(() => undefined);
   if (runtime.currentTask && runtime.sessionId) {
-    await recordTaskClosed(root, runtime.currentTask, runtime.sessionId, taskScopedChangedFiles ?? [], carriedOverChangedFiles ?? []).catch(() => undefined);
+    await recordTaskClosed(root, runtime.currentTask, runtime.sessionId, taskScopedChangedFiles ?? [], carriedOverChangedFiles ?? [], codeRoot).catch(() => undefined);
   }
-  const verifiedState = await computeProjectState(root, { codeStateHash }).catch(() => undefined);
+  const verifiedState = await computeProjectState(root, taskExecution
+    ? { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [taskExecution.key]: codeStateHash } }
+    : { codeStateHash }).catch(() => undefined);
   perfMark("done:verifiedState-computed");
   const { fresh: freshQaResults, stale: staleQaResults, unbound: unboundQaResults } = partitionQaResultsByFreshness(runtime.qaResults, currentGitState, validationLifecycleIndex(verifiedState));
-  const diffStat = await getGitDiffStat(root).catch(() => "git diff stat unavailable");
+  const diffStat = code.codeRoot ? await getGitDiffStat(code.codeRoot).catch(() => "git diff stat unavailable") : "git diff stat unavailable";
   const [projectMarkdown, architectureMarkdown, decisionsMarkdown, tasksMarkdown, config, codeGraph] = await Promise.all([
     readTextFile(fromRoot(root, devguardPaths.project)),
     readTextFile(fromRoot(root, devguardPaths.architecture)),
@@ -2225,6 +2425,13 @@ export async function processDoneEvent(root: string, options: { completionSource
   });
   const areas = classifyAreas(documentFiles);
   const judgments = buildJudgments({ areas, clusters, checkFindings: checkReport.findings.map((finding) => finding.message), architectureMarkdown, decisionsMarkdown });
+  if (taskExecution) {
+    judgments.unshift(
+      code.codeRoot
+        ? `This task worked in linked worktree ${taskExecution.path}${taskExecution.detached ? " (detached HEAD)" : taskExecution.branch ? ` (${taskExecution.branch})` : ""}: its changed files and code state are that worktree's; the main working tree's changes are not part of it.`
+        : `This task's linked worktree ${taskExecution.path} could not be found (${code.unavailable}): its changed files and code state are UNKNOWN, and the main working tree's changes were not substituted.`
+    );
+  }
   if (followUpDelta && followUpDelta.foreign.length > 0) {
     judgments.push(
       `No task was open: ${followUpDelta.changed.length} file(s) changed since the last \`done\`, ${followUpDelta.foreign.length} of them outside the closed task's files — finalized as untasked work, not as that task's follow-up. Call prepare_task_context before starting new work. The other ${carriedOverChangedFiles?.length ?? 0} dirty file(s) were already finalized and are excluded.`
@@ -2407,6 +2614,7 @@ export async function processDoneEvent(root: string, options: { completionSource
   });
   const qualityReportMarkdown = withVerifiedStateSection(renderQualityReport(qualityReport, locale), verifiedStateMarkdown(verifiedState, locale));
   const promptMarkdown = renderNextPrompt({
+    verifiedStatus: verifiedCompletionStatus(verifiedState),
     projectContext,
     summary,
     changedFiles: documentFiles,
@@ -2423,7 +2631,9 @@ export async function processDoneEvent(root: string, options: { completionSource
   // Completion baseline for a later follow-up in this lineage (see
   // ProjectState.postCompletionBaseline). Only a task lineage has one.
   const postCompletionBaseline = runtime.currentTask || followUpDelta
-    ? await buildPostCompletionBaseline(root, changedFiles, {
+    ? await buildPostCompletionBaseline(codeRoot, changedFiles, {
+        ...(taskExecution ? { execution: { key: taskExecution.key, admin: taskExecution.admin, path: taskExecution.path } } : {}),
+        ...(runtime.currentTask?.finishBy ? { finishBy: runtime.currentTask.finishBy } : {}),
         sessionId: runtime.sessionId ?? "",
         codeStateHash,
         ownerThreadHash: runtime.currentTask?.owner?.threadIdHash ?? followUpDelta?.ownerThreadHash,
@@ -2434,7 +2644,8 @@ export async function processDoneEvent(root: string, options: { completionSource
     : undefined;
   await Promise.all([
     perfSpan("done:write:history", () => appendBoundedJsonl(fromRoot(root, historyPath), `${JSON.stringify(historyRecord)}\n`, HISTORY_RETENTION)),
-    perfSpan("done:write:finalizedFiles", () => writeTextFile(fromRoot(root, devguardPaths.finalizedFiles), JSON.stringify({ updatedAt: timestamp, files: changedFiles }))),
+    // The main tree's "already finalized" list: a linked worktree's files are not main's.
+    taskExecution ? Promise.resolve() : perfSpan("done:write:finalizedFiles", () => writeTextFile(fromRoot(root, devguardPaths.finalizedFiles), JSON.stringify({ updatedAt: timestamp, files: changedFiles }))),
     perfSpan("done:write:lastRunReport", () => writeTextFile(fromRoot(root, reportPath), reportMarkdown)),
     perfSpan("done:write:historySummary", () => writeTextFile(fromRoot(root, historySummaryPath), historySummaryMarkdown)),
     perfSpan("done:write:decisionCandidates", () => writeTextFile(fromRoot(root, decisionCandidatesPath), decisionCandidatesMarkdown)),
@@ -2557,10 +2768,11 @@ export async function processDoneEvent(root: string, options: { completionSource
   } // end finalizeOnce
 }
 
-async function buildPostCompletionBaseline(root: string, changedFiles: string[], identity: { sessionId: string; codeStateHash?: string; ownerThreadHash?: string; taskFiles: string[]; followUpOpen: boolean }): Promise<PostCompletionBaseline> {
+async function buildPostCompletionBaseline(root: string, changedFiles: string[], identity: { sessionId: string; codeStateHash?: string; ownerThreadHash?: string; taskFiles: string[]; followUpOpen: boolean; execution?: PostCompletionBaseline["execution"]; finishBy?: "agent" }): Promise<PostCompletionBaseline> {
   // Files only: a directory has no content hash, and a watcher-reported
   // directory entry that later disappears is not a change.
-  const files = (await withoutDirectories(root, changedFiles)).slice(0, POST_COMPLETION_BASELINE_LIMIT);
+  const all = await withoutDirectories(root, changedFiles);
+  const files = all.slice(0, POST_COMPLETION_BASELINE_LIMIT);
   const hashes = await hashWorkingFiles(root, files);
   return {
     sessionId: identity.sessionId,
@@ -2569,7 +2781,10 @@ async function buildPostCompletionBaseline(root: string, changedFiles: string[],
     ...(identity.ownerThreadHash ? { ownerThreadHash: identity.ownerThreadHash } : {}),
     fileHashes: Object.fromEntries(files.map((file) => [file, hashes[file] ?? MISSING_FILE_HASH])),
     taskFiles: [...new Set(identity.taskFiles)].slice(0, POST_COMPLETION_BASELINE_LIMIT),
-    ...(identity.followUpOpen ? {} : { followUpOpen: false })
+    ...(identity.followUpOpen ? {} : { followUpOpen: false }),
+    ...(identity.execution ? { execution: identity.execution } : {}),
+    ...(identity.finishBy ? { finishBy: identity.finishBy } : {}),
+    ...(all.length > files.length ? { unrecorded: all.length - files.length } : {})
   };
 }
 
@@ -2584,14 +2799,33 @@ async function changedSinceCompletion(root: string, changedFiles: string[], base
   const known = files.filter((file) => recorded[file] !== undefined);
   const now = await hashWorkingFiles(root, known);
   const current = new Set(files);
+  // Past the baseline's cap a file may simply be unrecorded: changed only if modified after completion.
+  const unrecordedButOld = baseline.unrecorded ? await notModifiedSince(root, files.filter((file) => recorded[file] === undefined), baseline.completedAt) : new Set<string>();
   // Baselines written before directories were excluded can hold a directory
   // entry, and older ones an ephemeral generated file (`__pycache__/*.pyc`)
   // a run created and later deleted; neither "returned to its committed state".
   const reverted = await withoutDirectories(root, Object.keys(recorded).filter((file) => !current.has(file) && !isIgnoredWatchPath(file)));
   return {
-    changed: files.filter((file) => recorded[file] === undefined || recorded[file] !== (now[file] ?? MISSING_FILE_HASH)),
+    changed: files.filter((file) => (recorded[file] === undefined ? !unrecordedButOld.has(file) : recorded[file] !== (now[file] ?? MISSING_FILE_HASH))),
     reverted
   };
+}
+
+/** Files (relative to root) whose mtime is not after `sinceIso`: they were already there, unchanged since then. */
+async function notModifiedSince(root: string, files: string[], sinceIso: string): Promise<Set<string>> {
+  const since = Date.parse(sinceIso);
+  const old = new Set<string>();
+  if (!Number.isFinite(since)) return old;
+  const BATCH = 256;
+  for (let index = 0; index < files.length; index += BATCH) {
+    const batch = files.slice(index, index + BATCH);
+    const stats = await Promise.all(batch.map((file) => stat(join(root, file)).catch(() => undefined)));
+    batch.forEach((file, position) => {
+      const info = stats[position];
+      if (info && info.mtimeMs <= since) old.add(file);
+    });
+  }
+  return old;
 }
 
 /**
@@ -2776,11 +3010,17 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
   const requestedText = task.trim();
   if (!requestedText) throw new Error("--task requires a non-empty task description.");
   const current = await readRuntimeState(root);
+  // Closed-task invariant (resolveCurrentTaskState): a continue of a task
+  // that was already closed never reopens its id — it starts a NEW task
+  // linked to it (continues / continue-request). Checked whenever the
+  // runtime still names a task or a continue was asked for.
+  const sessionState = current.sessionId && (continueCurrentTask || current.currentTask) ? await resolveCurrentTaskState(root, current) : {};
+  const continuesClosed = continueCurrentTask ? sessionState.closed : undefined;
   // A bare "continue the current work" names nothing to route by. It is
   // expanded (DERIVED, deterministic) with the goal of the task it
   // continues, so routing, the workstream gate and the ledger lineage all
   // follow that task instead of starting from nothing.
-  const previousGoal = !continueCurrentTask && current.sessionId && isContinueRequest(requestedText)
+  const previousGoal = (!continueCurrentTask || continuesClosed) && current.sessionId && isContinueRequest(requestedText)
     ? current.currentTask?.text ?? (await readProjectState(root)).lastClosedTaskGoal
     : undefined;
   const continuedGoal = previousGoal?.includes(" — continuing: ") ? previousGoal.slice(previousGoal.lastIndexOf(" — continuing: ") + 15) : previousGoal;
@@ -2797,11 +3037,11 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
   // equality is neither necessary (the same task's wording can legitimately
   // change between calls) nor sufficient (two unrelated tasks can share
   // wording, e.g. "Run milestone verification") to prove task identity.
-  const isContinuing = continueCurrentTask && Boolean(current.sessionId);
+  const isContinuing = continueCurrentTask && Boolean(current.sessionId) && !continuesClosed;
   // Explicit user inputs: validated paths only (never the prompt). A
   // continuing call without new ones keeps the lineage's own.
-  // A bare continuation inherits the continued task's user-named inputs.
-  const inheritedInputs = continuedGoal && !input.explicitInputs?.length ? await taskExplicitInputs(root, current.sessionId) : [];
+  // A bare continuation (or one of a closed task) inherits the continued task's user-named inputs.
+  const inheritedInputs = (continuedGoal || continuesClosed) && !input.explicitInputs?.length ? await taskExplicitInputs(root, current.sessionId) : [];
   const explicitResolution = await resolveExplicitInputs(root, input.explicitInputs?.length ? input.explicitInputs : inheritedInputs, isExcludedContextPath);
   const explicitInputs = explicitResolution.accepted.length > 0 || input.explicitInputs?.length
     ? explicitResolution.accepted
@@ -2819,8 +3059,13 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
   // validation summary. Nothing this call writes is part of it (.devguard is
   // excluded), so it is resolved at most once per call — never cached across
   // calls.
+  // Worktree-aware: a task in a linked worktree takes its baseline and code
+  // state from that worktree (the caller resolved it just now); main's
+  // dirty files and the watch's pending list are not its work.
+  const execution = input.execution ?? (isContinuing ? current.currentTask?.execution : undefined);
+  const code = input.execution ? { codeRoot: input.execution.absPath } : await resolveCodeRoot(root, execution);
   let codeStatePromise: Promise<{ gitHead: string; codeStateHash?: string }> | undefined;
-  const codeStateOnce = () => (codeStatePromise ??= resolveCurrentCodeState(root));
+  const codeStateOnce = () => (codeStatePromise ??= codeStateAt(code.codeRoot));
   const baseline = isContinuing && current.currentTask
     ? {
         changedFilesAtCreation: current.currentTask.changedFilesAtCreation,
@@ -2829,10 +3074,10 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
       }
     : await (async () => {
         const [{ changedFiles: baselineChangedFiles }, { codeStateHash: baselineCodeStateHash }] = await Promise.all([
-          gatherCurrentChangeState(root, current),
+          gatherTaskChangeState(root, current, code),
           codeStateOnce()
         ]);
-        const baselineHashes = await hashWorkingFiles(root, baselineChangedFiles);
+        const baselineHashes = code.codeRoot ? await hashWorkingFiles(code.codeRoot, baselineChangedFiles) : {};
         return { changedFilesAtCreation: baselineChangedFiles, codeStateHashAtCreation: baselineCodeStateHash, changedFileHashesAtCreation: baselineHashes };
       })();
   const currentTask: BeforeAgentTask = {
@@ -2844,10 +3089,12 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
     changedFileHashesAtCreation: baseline.changedFileHashesAtCreation,
     ...(explicitInputs.length > 0 ? { explicitInputs } : {}),
     ...(isContinuing && current.currentTask?.workstreamContinued ? { workstreamContinued: true } : {}),
+    ...(input.finishBy === "agent" || (isContinuing && current.currentTask?.finishBy === "agent") ? { finishBy: "agent" as const } : {}),
+    ...(execution ? { execution } : {}),
     ...(caller ? { owner: toOwner(caller) } : isContinuing && current.currentTask?.owner ? { owner: current.currentTask.owner } : {})
   };
   perfMark("prepare:baseline-computed");
-  const taskTransition: "new" | "continued" | "replaced" = isContinuing ? "continued" : current.currentTask ? "replaced" : "new";
+  const taskTransition: "new" | "continued" | "replaced" = isContinuing ? "continued" : current.currentTask && !sessionState.closed ? "replaced" : "new";
   const sessionId = isContinuing && current.sessionId ? current.sessionId : generateSessionId();
   const runtimeWithTask = { ...current, currentTask, sessionId };
   await writeRuntimeState(root, runtimeWithTask);
@@ -2991,11 +3238,13 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
     if (persistTask) {
       await ensureProjectLedger(root, current).catch(() => undefined);
       if (!isContinuing) {
-        const continuesBy = current.sessionId ? (continuedGoal ? "continue-request" as const : sameWorkstream ? "workstream" as const : undefined) : undefined;
-        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs }).catch(() => undefined);
+        const continuesBy = current.sessionId ? (continuedGoal || continuesClosed ? "continue-request" as const : sameWorkstream ? "workstream" as const : undefined) : undefined;
+        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs, ownerThread: owner?.threadIdHash, ...(execution ? { execution: executionRecord(execution) } : {}) }).catch(() => undefined);
       }
     }
-    const verifiedState = await computeProjectState(root, { write: persistTask, resolveCodeStateHash: async () => (await codeStateOnce()).codeStateHash, openTask: openTaskForProjection(root, runtimeWithTask) }).catch(() => undefined);
+    const verifiedState = await computeProjectState(root, execution
+      ? { write: persistTask, resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [execution.key]: (await codeStateOnce()).codeStateHash }, openTask: openTaskForProjection(root, runtimeWithTask) }
+      : { write: persistTask, resolveCodeStateHash: async () => (await codeStateOnce()).codeStateHash, openTask: openTaskForProjection(root, runtimeWithTask) }).catch(() => undefined);
     perfMark("prepare:verifiedState-done");
     const lifecycle = validationLifecycleIndex(verifiedState);
     const validation = await buildPreparedTaskValidationSummary(root, runtimeWithTask, codeStateOnce(), lifecycle);
@@ -3116,6 +3365,8 @@ async function withShallowCandidates(root: string, index: CodeIndex, task: strin
 
 /** Ranked (non-explicit) suggestions per call — the long-standing 8-file budget. */
 const SUGGESTED_FILE_LIMIT = 8;
+/** Routed (Code Index) code CANDIDATEs kept per plan; routed documents are never CANDIDATEs. */
+const ROUTED_CANDIDATE_LIMIT = 3;
 /** From this many explicit inputs on, the user's list is the reading list: ranked files become CANDIDATEs. */
 const EXPLICIT_READING_LIST = 3;
 
@@ -3150,6 +3401,18 @@ function selectPlannedFiles(input: { firstPass: PreparedTaskContextFile[]; refer
     ? [...namedReferences, ...ranked.filter((file) => prior.has(file.path)), ...otherReferences, ...ranked.filter((file) => !prior.has(file.path))]
     : [...namedReferences, ...ranked.filter((file) => file.role === "TARGET"), ...otherReferences, ...ranked.filter((file) => file.role !== "TARGET")];
   const slots = readingList ? Math.max(3, SUGGESTED_FILE_LIMIT - input.explicitInputs.length) : Math.max(0, SUGGESTED_FILE_LIMIT - tierA.length);
+  // Routed (Code Index) CANDIDATEs are the weakest tier. On a large
+  // project, 2026-11-24→12-06: 397 routed code candidates were read 4 times, 318
+  // routed document candidates never. Keep a few code ones; a document only
+  // when it is a TARGET (those were read: 24 of 120).
+  let routedCandidates = 0;
+  const kept = order.filter((file) => {
+    if (file.role !== "CANDIDATE" || file.source) return true;
+    if (!isCodeOrConfig(file.path)) return false;
+    routedCandidates += 1;
+    return routedCandidates <= ROUTED_CANDIDATE_LIMIT;
+  });
+  order.splice(0, order.length, ...kept);
   // Execution lineage (tier C) has its own bounded slots: it never pushes
   // out user inputs, direct previous artifacts or references, and generic
   // suggestions never push it out.
@@ -3236,23 +3499,73 @@ function preparedNextAction(files: PreparedTaskContextFile[], openValidation: st
     : files.some((file) => file.role === "CANDIDATE")
       ? "No high-confidence target: open only the CANDIDATE that best matches the task, or search one specific area."
       : "No routed file — read the task's explicitly named files, then search only for the concrete gap.";
-  // A previous task's deliberate STOP/BLOCK (in force, not superseded) is
-  // stated as such — never as an unresolved failure.
+  // A previous task's STOP/BLOCK still in force is stated as what it is: a
+  // stop, not an unresolved failure — and not a promise that nothing is wrong
+  // behind it. A parked one is not this task's action at all.
   const previous = view?.outcome && !view.outcome.isCurrentTask ? view.outcome : undefined;
-  if (previous && (previous.status === "STOPPED" || previous.status === "BLOCKED")) {
+  if (previous && (previous.status === "STOPPED" || previous.status === "BLOCKED") && view?.activeBlockers.some((blocker) => blocker.taskId === previous.taskId)) {
     const detail = previous.blockedOn ? ` on ${previous.blockedOn}` : previous.reason ? `: ${previous.reason}` : "";
-    return `Previous task ${previous.status}${truncateLine(detail, 160)} (a deliberate stop, not a defect — see state). ${start}`;
+    return `Previous task ${previous.status}${truncateLine(detail, 160)} (a recorded stop; see state). ${start}`;
   }
   return openValidation.length > 0 ? `Previous task left unresolved: ${openValidation[0].replace(/[.\s]+$/, "")}. Check whether it affects this task. ${start}` : start;
 }
 
 /** TASK_STARTED: a new task joins its predecessor's lineage only when it continues it (workstream gate or a bare "continue" request). */
+/** The task the runtime's session last held, once it was closed (see resolveCurrentTaskState). */
+export interface ClosedTaskRef {
+  taskId: string;
+  closedAt?: string;
+  /** Its latest outcome status, when one was recorded. */
+  outcome?: TaskOutcomeStatus;
+  /** Execution worktree key ("" = the project's main working tree), as the ledger keeps it. */
+  worktreeKey: string;
+  /** Project-relative worktree path, for messages. */
+  worktreePath?: string;
+  explicitInputs?: string[];
+}
+
+/**
+ * Closed-task invariant: whether the runtime's task is really open. A task
+ * the ledger closed (TASK_CLOSED), or the session the last finalization
+ * closed (ProjectState.lastFinalizedSessionId), is closed for good — a
+ * `runtime.currentTask` still left for it is not an open task, so it is
+ * never continued in place, retried, reported unfinished or finished again.
+ * Whatever outcome it closed with (PASS, FAIL, STOPPED, BLOCKED, UNKNOWN).
+ */
+export async function resolveCurrentTaskState(root: string, runtime: RuntimeState): Promise<{ open?: BeforeAgentTask; closed?: ClosedTaskRef }> {
+  const taskId = runtime.sessionId;
+  const current = runtime.currentTask?.text?.trim() ? runtime.currentTask : undefined;
+  if (!taskId) return {};
+  const [folded, project] = await Promise.all([
+    readProjectEvents(root).then((events) => foldEvents(events)).catch(() => undefined),
+    readProjectState(root).catch(() => undefined)
+  ]);
+  const task = folded?.tasks.find((entry) => entry.taskId === taskId);
+  const baseline = project?.postCompletionBaseline?.sessionId === taskId ? project.postCompletionBaseline : undefined;
+  const closed = Boolean(task?.closedAt) || project?.lastFinalizedSessionId === taskId;
+  if (!closed) return current ? { open: current } : {};
+  // The ledger's own record of where the task worked; the completion
+  // baseline or the left-over runtime task only when the ledger lacks it.
+  const worktreeKey = task ? task.worktree ?? "" : baseline ? baseline.execution?.key ?? "" : current?.execution?.key ?? "";
+  const worktreePath = [baseline?.execution, current?.execution].find((execution) => execution && execution.key === worktreeKey)?.path;
+  return {
+    closed: {
+      taskId,
+      ...(task?.closedAt ? { closedAt: task.closedAt } : baseline ? { closedAt: baseline.completedAt } : {}),
+      ...(task?.outcomes.at(-1) ? { outcome: task.outcomes.at(-1)!.status } : {}),
+      worktreeKey,
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(task?.explicitInputs?.length ? { explicitInputs: task.explicitInputs } : {})
+    }
+  };
+}
+
 async function taskExplicitInputs(root: string, taskId: string | undefined): Promise<string[]> {
   if (!taskId) return [];
   return foldEvents(await readProjectEvents(root)).tasks.find((task) => task.taskId === taskId)?.explicitInputs ?? [];
 }
 
-async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[] }): Promise<void> {
+async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[]; ownerThread?: string; execution?: ExecutionRecord }): Promise<void> {
   const folded = input.previousTaskId ? foldEvents(await readProjectEvents(root)) : undefined;
   const lineageId = input.previousTaskId ? folded?.tasks.find((task) => task.taskId === input.previousTaskId)?.lineageId ?? input.previousTaskId : input.taskId;
   await appendProjectEvents(root, [{
@@ -3264,7 +3577,9 @@ async function recordTaskStarted(root: string, input: { taskId: string; text: st
     payload: {
       task: bound(input.text, STATE_LIMITS.taskText) ?? "",
       ...(input.previousTaskId ? { continues: input.previousTaskId, continuesBy: input.continuesBy } : {}),
-      ...(input.explicitInputs?.length ? { explicitInputs: input.explicitInputs.slice(0, 30) } : {})
+      ...(input.ownerThread ? { ownerThread: input.ownerThread } : {}),
+      ...(input.explicitInputs?.length ? { explicitInputs: input.explicitInputs.slice(0, 30) } : {}),
+      ...(input.execution ? { execution: input.execution } : {})
     }
   }]);
 }
@@ -3535,7 +3850,11 @@ export async function generateProjectHandoff(root: string, options: { completion
     readRuntimeState(root)
   ]);
   perfMark("generateProjectHandoff:reads-done");
+  // The same projection Quality Report/prepare/dashboard read: handed in by
+  // `done`, otherwise recomputed (and cached) from the ledger.
+  const verifiedState = options.verifiedState ?? (await computeProjectState(root, { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), openTask: openTaskForProjection(root, runtime) }).catch(() => undefined));
   const handoff = renderProjectHandoff({
+    verifiedStatus: verifiedCompletionStatus(verifiedState),
     project,
     architecture,
     decisions,
@@ -3555,9 +3874,6 @@ export async function generateProjectHandoff(root: string, options: { completion
     completionSource: options.completionSource
   });
   perfMark("generateProjectHandoff:render-done");
-  // The same projection Quality Report/prepare/dashboard read: handed in by
-  // `done`, otherwise recomputed (and cached) from the ledger.
-  const verifiedState = options.verifiedState ?? (await computeProjectState(root, { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), openTask: openTaskForProjection(root, runtime) }).catch(() => undefined));
   await writeTextFile(fromRoot(root, projectHandoffPath), withVerifiedStateSection(handoff, verifiedStateMarkdown(verifiedState, locale)));
   perfMark("generateProjectHandoff:write-done");
   return projectHandoffPath;
@@ -7370,6 +7686,7 @@ function renderNextPrompt(input: {
   riskDetails: RiskDetail[];
   nextTask: NextTaskPlan;
   qualityReport: QualityReport;
+  verifiedStatus?: string;
 }): string {
   const firstFiles = input.changedFiles.slice(0, 3);
   const needsQualityReview = input.qualityReport.verdict !== "PASS";
@@ -7390,7 +7707,7 @@ function renderNextPrompt(input: {
     ...(needsQualityReview ? [`- Review \`${devguardPaths.qualityReport}\` before marking the session complete.`] : ["- Continue implementation; no extra QA review is required by the current verdict."]),
     "",
     "## State",
-    `- status: ${completionStatus(input.qualityReport.verdict, input.drift)}`,
+    `- status: ${input.verifiedStatus ?? completionStatus(input.qualityReport.verdict, input.drift)}`,
     `- quality: ${input.qualityReport.verdict}`,
     `- resumed-work source: ${devguardPaths.projectHandoff}`,
     `- verification source: ${devguardPaths.qualityReport}`,
@@ -7428,6 +7745,19 @@ function reliableNextAction(report: QualityReport): string {
 
 function formatBullets(items: string[]): string[] {
   return items.length > 0 ? items.map((item) => `- ${item}`) : ["- none"];
+}
+
+/**
+ * The task's status as the projection knows it: the recorded outcome of the
+ * latest task. The quality verdict is a change-review heuristic and only
+ * speaks when the task recorded no outcome.
+ */
+function verifiedCompletionStatus(view: ProjectStateView | undefined): "completed" | "blocked" | "failed" | "unknown" | undefined {
+  const outcome = view?.outcome;
+  if (!outcome || outcome.taskId !== view?.task?.taskId) return undefined;
+  if (outcome.status === "PASS") return "completed";
+  if (outcome.status === "FAIL") return "failed";
+  return outcome.status === "UNKNOWN" ? "unknown" : "blocked";
 }
 
 function completionStatus(verdict: string, drift?: string): string {
@@ -8594,6 +8924,7 @@ function formatAIQualitySection(report: QualityReport, locale: DevGuardLocale): 
 }
 
 function formatQASnapshot(report: QualityReport, locale: DevGuardLocale): string[] {
+  // `Overall` reviews the change set; it is not the task's outcome.
   const overall = report.verdict === "PASS" ? "🟢 PASS" : report.verdict === "BLOCKED" ? "🔴 BLOCKED" : "🟡 NEEDS_REVIEW";
   const labels = locale === "ko-KR"
     ? { overall: "Overall", build: "Build", typecheck: "Typecheck", tests: "Targeted Tests", self: "Self Check", manual: "Manual QA", regression: "Regression Risk", item: "항목", status: "상태" }
@@ -9408,6 +9739,7 @@ interface RequiredText {
 }
 
 function renderProjectHandoff(input: {
+  verifiedStatus?: string;
   project: RequiredText;
   architecture: RequiredText;
   decisions: RequiredText;
@@ -9464,7 +9796,7 @@ function renderProjectHandoff(input: {
     previousGoal: state.lastTaskGoal,
     previousGoalSessionId: state.lastTaskGoalSessionId
   });
-  const goal = handoffGoal(nextTask, changedFiles, quality, input.locale, documentationSummary, resolvedGoal.goal);
+  const goal = handoffGoal(nextTask, changedFiles, quality, input.locale, documentationSummary, resolvedGoal.goal, input.verifiedStatus);
   const fileChanges = handoffFileChanges(changedFiles, quality, input.locale, documentationSummary);
   const qualityLines = handoffQualityLines(quality, changedFiles, input.locale, documentationSummary);
   const outstanding = handoffOutstandingItems(quality, changedFiles, input.locale, documentationSummary);
@@ -9561,7 +9893,7 @@ function renderHandoffUnavailable(report: QualityReport, locale: DevGuardLocale)
   ].join("\n") + "\n";
 }
 
-function handoffGoal(nextTask: string, changedFiles: string[], quality: ParsedQuality, locale: DevGuardLocale, documentationSummary?: DocumentationSummary, canonicalTaskGoal?: string): string[] {
+function handoffGoal(nextTask: string, changedFiles: string[], quality: ParsedQuality, locale: DevGuardLocale, documentationSummary?: DocumentationSummary, canonicalTaskGoal?: string, verifiedStatus?: string): string[] {
   const cleanTask = sanitizeHandoffText(nextTask);
   const inferred = inferGoalFromFiles(changedFiles, locale);
   const canonicalGoal = canonicalTaskGoal?.trim();
@@ -9574,7 +9906,7 @@ function handoffGoal(nextTask: string, changedFiles: string[], quality: ParsedQu
       : isUsefulHandoffText(cleanTask) && !looksStaleHandoffTask(cleanTask, changedFiles)
         ? cleanTask
         : inferred;
-  const status = completionStatus(quality.verdict);
+  const status = verifiedStatus ?? completionStatus(quality.verdict);
   // Confidence Contract: only a canonicalGoal (an explicit prepare_task_context
   // task, or a same-session carryover that already passed the codeStateHash
   // freshness check in resolveSessionTaskGoal) is presented as settled fact.
@@ -9601,14 +9933,14 @@ function handoffGoal(nextTask: string, changedFiles: string[], quality: ParsedQu
   if (locale === "ko-KR") {
     return [
       `- ${goal}`,
-      `- 현재 상태: ${status === "completed" ? "완료" : status === "blocked" ? "차단됨" : "일부 완료"}`,
+      `- 현재 상태: ${status === "completed" ? "완료" : status === "blocked" ? "차단됨" : status === "failed" ? "실패" : status === "unknown" ? "알 수 없음" : "일부 완료"}`,
       ...basisLine,
       ...(constraintLines.length > 0 ? [`- 제약: ${constraintLines.join(", ")}`] : [])
     ];
   }
   return [
     `- ${goal}`,
-    `- Current status: ${status === "completed" ? "completed" : status === "blocked" ? "blocked" : "partially completed"}`,
+    `- Current status: ${status}`,
     ...basisLine,
     ...(constraintLines.length > 0 ? [`- Constraints: ${constraintLines.join(", ")}`] : [])
   ];
@@ -9866,6 +10198,10 @@ function handoffVerificationLines(
       ? locale === "ko-KR"
         ? "- `dev-guard done`: pass. 현재 인수인계 파일이 생성되었습니다."
         : "- `dev-guard done`: pass. The current Handoff file was generated."
+      : completionSource === "agent-finish"
+      ? locale === "ko-KR"
+        ? "- `dev-guard agent finish`: 에이전트가 작업 종료를 명시적으로 기록했습니다. 현재 인수인계 파일이 생성되었습니다."
+        : "- `dev-guard agent finish`: the agent explicitly ended its task. The current Handoff file was generated."
       : completionSource === "hook-claude-stop" || completionSource === "hook-codex-stop" || completionSource === "hook-codex-notify"
         ? locale === "ko-KR"
           ? `- \`dev-guard done\`: pass (${hookTriggerLabel(completionSource, locale)}가 자동으로 실행함). 현재 인수인계 파일이 생성되었습니다.`
