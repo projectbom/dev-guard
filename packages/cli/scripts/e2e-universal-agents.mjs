@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // End-to-end check of universal agent integration on a throwaway project.
 //
-//   node packages/cli/scripts/e2e-universal-agents.mjs [--dc <desktop-commander dist/index.js>] [--no-claude] [--no-codex] [--keep]
+//   node packages/cli/scripts/e2e-universal-agents.mjs [--dc <desktop-commander dist/index.js>] [--codex-model <model>] [--no-claude] [--no-codex] [--keep]
 //
 // Real pieces: the built DevGuard CLI, `dev-guard watch`, Desktop Commander's
 // own MCP server (its start_process → `zsh -l -c` path and its write_file
@@ -32,11 +32,11 @@ const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
 const option = (name) => (args.indexOf(name) !== -1 ? args[args.indexOf(name) + 1] : undefined);
 // Unknown options stop the run: a full run starts real Claude Code / Codex sessions.
-const KNOWN = new Set(["--dc", "--no-claude", "--no-codex", "--keep", "--help", "-h"]);
-const unknown = args.filter((arg, index) => arg.startsWith("-") && !KNOWN.has(arg) && args[index - 1] !== "--dc");
+const KNOWN = new Set(["--dc", "--codex-model", "--no-claude", "--no-codex", "--keep", "--help", "-h"]);
+const unknown = args.filter((arg, index) => arg.startsWith("-") && !KNOWN.has(arg) && args[index - 1] !== "--dc" && args[index - 1] !== "--codex-model");
 if (flag("--help") || flag("-h") || unknown.length > 0) {
   if (unknown.length > 0) process.stderr.write(`unknown option: ${unknown.join(" ")}\n`);
-  process.stderr.write("usage: node packages/cli/scripts/e2e-universal-agents.mjs [--dc <desktop-commander dist/index.js>] [--no-claude] [--no-codex] [--keep]\n");
+  process.stderr.write("usage: node packages/cli/scripts/e2e-universal-agents.mjs [--dc <desktop-commander dist/index.js>] [--codex-model <model>] [--no-claude] [--no-codex] [--keep]\n");
   process.exit(unknown.length > 0 ? 2 : 0);
 }
 const AGENT_MARKERS = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CODEX_THREAD_ID", "CODEX_SANDBOX", "DC_REMOTE_DEVICE", "DEV_GUARD_DC_GUARD", "INIT_CWD", "NODE_TEST_CONTEXT", "ZDOTDIR"];
@@ -265,7 +265,12 @@ try {
   if (codexAvailable && dcTaskId) {
     report.versions.codex = (await run("codex", ["--version"], { env: cleanEnv() })).stdout.trim();
     const prompt = "Use the devguard MCP tool prepare_task_context with task \"Document greet(name) in README.md\". Do not edit files and do not run shell commands. Reply with only the JSON value of the `state.outcome` field from its result.";
-    const codex = await runNoStdin("codex", ["exec", "--skip-git-repo-check", "-C", root, "-c", `mcp_servers.devguard.command=${JSON.stringify(process.execPath)}`, "-c", `mcp_servers.devguard.args=${JSON.stringify([CLI, "mcp"])}`, "-c", `mcp_servers.devguard.env={HOME=${JSON.stringify(home)},PATH=${JSON.stringify(PATH)}}`, prompt], { cwd: root, env: cleanEnv({ PATH }), timeout: 300_000 });
+    // `codex exec` runs with approval policy never, and an MCP tool call that needs
+    // approval then fails (Codex 0.157): this run pre-approves the throwaway server's tools.
+    // --codex-model: a model the account supports, for this run only (the user's ~/.codex/config.toml is not changed).
+    const codexModel = option("--codex-model");
+    if (codexModel) report.versions.codexModel = codexModel;
+    const codex = await runNoStdin("codex", ["exec", "--skip-git-repo-check", ...(codexModel ? ["-m", codexModel] : []), "-C", root, "-c", `mcp_servers.devguard.command=${JSON.stringify(process.execPath)}`, "-c", `mcp_servers.devguard.args=${JSON.stringify([CLI, "mcp"])}`, "-c", `mcp_servers.devguard.env={HOME=${JSON.stringify(home)},PATH=${JSON.stringify(PATH)}}`, "-c", 'mcp_servers.devguard.default_tools_approval_mode="approve"', prompt], { cwd: root, env: cleanEnv({ PATH }), timeout: 300_000 });
     const events = await ledger();
     const resumed = events.filter((event) => event.type === "TASK_STARTED").at(-1);
     const ok = resumed && resumed.taskId !== dcTaskId && /greet/.test(codex.stdout + JSON.stringify(resumed));

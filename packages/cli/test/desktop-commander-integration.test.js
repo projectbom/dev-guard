@@ -119,6 +119,14 @@ test("install/uninstall of the shell guard: marked block, idempotent, backup, ot
   const state = await dcShellGuardState(envFor);
   assert.equal(state.installed, true);
   assert.equal(state.cliExists, false, "a guard pointing at a missing CLI is reported as stale");
+  // An existing CLI behind a node path that is gone (a node upgrade) is off as well.
+  const realCli = fileURLToPath(new URL("../dist/dc-shell-hook.js", import.meta.url));
+  await installDcShellGuard({ env: envFor, node: join(repo.home, "gone", "node"), cli: realCli });
+  const noNode = await dcShellGuardState(envFor);
+  assert.equal(noNode.node, join(repo.home, "gone", "node"));
+  assert.equal(noNode.cliExists, false, "a guard whose node is missing never runs: stale");
+  await installDcShellGuard({ env: envFor, node: process.execPath, cli: realCli });
+  assert.equal((await dcShellGuardState(envFor)).cliExists, true);
   assert.equal((await installDcShellGuard({ env: envFor, uninstall: true })).action, "removed");
   assert.equal(await readFile(file, "utf8"), "export FOO=1\n");
   assert.equal((await installDcShellGuard({ env: envFor, uninstall: true })).action, "absent");
@@ -288,7 +296,8 @@ test("agent flags: an unknown option or stray word is refused before anything is
 
 test("remote stdio (relay / Secure MCP Tunnel): remote tool set over stdio, tasks attributed mcp-tunnel, finish only by the same relay label", { timeout: 60_000 }, async () => {
   const repo = await fixture();
-  const transport = new StdioClientTransport({ command: process.execPath, args: [CLI, "remote", "stdio", "--label", "openai-tunnel"], cwd: repo.root, env: env(repo), stderr: "pipe" });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [CLI, "remote", "stdio", "--project", repo.root, "--label", "openai-tunnel"], cwd: repo.home, env: env(repo), stderr: "pipe" });
+  // Started from elsewhere (as tunnel-client starts it), --project names the project.
   const client = new Client({ name: "openai-mcp", version: "1.0.0" });
   await client.connect(transport);
   try {

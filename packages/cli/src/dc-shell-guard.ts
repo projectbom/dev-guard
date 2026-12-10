@@ -395,11 +395,18 @@ export async function installDcShellGuard(options: { env?: NodeJS.ProcessEnv; un
   return { file, action: hasBlock ? "updated" : "installed", ...(saved ? { backup: saved } : {}), node, cli };
 }
 
-/** Installed state for doctor/status: the block present, and pointing at a CLI that exists. */
-export async function dcShellGuardState(env: NodeJS.ProcessEnv = process.env): Promise<{ installed: boolean; file: string; cli?: string; cliExists?: boolean }> {
+/**
+ * Installed state for doctor/status: the block present, and pointing at a node
+ * and a CLI that exist. The block's own `-x node && -f cli` test skips the guard
+ * (commands run unguarded) when either is gone, e.g. after a node upgrade
+ * removed a versioned Homebrew path: `cliExists` is false then too.
+ */
+export async function dcShellGuardState(env: NodeJS.ProcessEnv = process.env): Promise<{ installed: boolean; file: string; cli?: string; node?: string; cliExists?: boolean }> {
   const file = zshenvPath(env);
   const text = await readFile(file, "utf8").catch(() => "");
   if (!text.includes(DC_GUARD_BEGIN)) return { installed: false, file };
   const cli = /'([^']+)'(?: hook dc-shell)? start\)/.exec(text)?.[1];
-  return { installed: true, file, ...(cli ? { cli, cliExists: existsSync(cli) } : {}) };
+  const node = /-x '([^']+)'/.exec(text)?.[1];
+  const runnable = (cli ? existsSync(cli) : true) && (node ? existsSync(node) : true);
+  return { installed: true, file, ...(cli ? { cli } : {}), ...(node ? { node } : {}), ...(cli || node ? { cliExists: runnable } : {}) };
 }

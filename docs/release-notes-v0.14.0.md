@@ -28,12 +28,18 @@ On the paths it manages, it applies an execution policy with user approvals. Det
   - **Duplicates.** A near-duplicate request gets a warning.
 - **ChatGPT without a public server.**
   - **`remote stdio`.** `dev-guard remote stdio` serves DevGuard's remote tool set over stdio for OpenAI's Secure MCP Tunnel (`tunnel-client --mcp-command`), which connects outbound only.
-  - **OAuth.** ChatGPT's OAuth 2.1 requirements are documented; OAuth itself is not implemented.
+  - **`--project <dir>`.** `tunnel-client` starts the command from its own directory, so `remote stdio` names the project explicitly.
+  - **Setup.** Documented against OpenAI's tunnel-client README and Secure MCP Tunnels guide (2026-12-10): `tunnel-client init … --mcp-command`, then `run --profile`, with the runtime key in `CONTROL_PLANE_API_KEY`. The earlier `tunnel-client run --mcp-command` line was wrong.
+  - **Authentication.** ChatGPT offers "OAuth", "No authentication" or both. Behind the tunnel, DevGuard is used without authentication: the tunnel's RBAC and the workspace decide who can reach it, and its tools touch only `.devguard`. DevGuard never serves unauthenticated on a public URL.
+  - **OAuth.** OAuth itself is not implemented.
 - **Dashboard.** The Agents panel now shows:
   - Desktop Commander sessions, with file-change detection, task link and execution control as separate facts;
   - the shell guard's state;
   - a **Control scope** list: per path, whether DevGuard records, enforces or does not control it.
-- **Doctor.** `doctor --governance` reports the shell guard (installed / not / stale) and the relay path.
+- **Doctor.** `doctor --governance` reports the shell guard (installed / not / stale) and the relay path. Stale now also covers a node path that no longer exists (e.g. after a node upgrade), which silently switched the guard off.
+- **Strict mode fixes (found by the control-path measurement).**
+  - **Wrapper shells.** Strict mode used to check only the first program against `policy.allow`. Behind the Desktop Commander guard every command arrives as `zsh -l -c '…'`, so strict held even `git status`. A shell's inline script is now judged by the programs inside it.
+  - **Package scripts.** A package script that does not exist when the command is evaluated, or that an earlier command of the same line rewrites (`npm pkg set scripts.x=… && npm run x`), is now `UNVERIFIABLE` instead of assumed safe.
 - **Also in this release** (from the earlier RC draft):
   - agent sessions derived from the ledger;
   - the `observe` / `guard` / `strict` policy with deterministic classification;
@@ -46,13 +52,14 @@ On the paths it manages, it applies an execution policy with user approvals. Det
 
 | Kind | Result |
 | --- | --- |
-| Unit + integration tests | **579 / 579 PASS**: the 566 earlier tests, plus 5 for argument dispatch and 8 for Desktop Commander, conflicts and relay |
+| Unit + integration tests | **580 / 580 PASS**: the 566 earlier tests, plus 5 for argument dispatch, 8 for Desktop Commander, conflicts and relay, and 1 for strict-mode shell wrappers and package scripts |
 | MCP SDK tests | PASS: stdio, Streamable HTTP and `remote stdio` exercised with the MCP SDK client inside the suite |
-| End-to-end run on a throwaway project (`packages/cli/scripts/e2e-universal-agents.mjs`) | Full run: 16 of 17 steps PASS, 1 BLOCKED (Codex), detailed below. After the shell-guard speed-up, rerun without the Claude Code steps (`--no-claude`): 13 PASS, 1 BLOCKED (Codex), 1 NOT TESTED (Claude Code, skipped on purpose) |
+| End-to-end run on a throwaway project (`packages/cli/scripts/e2e-universal-agents.mjs`) | 2026-12-11 full run: 16 of 17 PASS, with step 11 (real Codex) FAIL: `codex exec` refuses MCP tool calls that need approval. With the throwaway server's tools pre-approved (`--codex-model gpt-6-sol`, `--no-claude`): 13 PASS, the real Codex step included |
 | Real ChatGPT (web/mobile) through Desktop Commander's cloud relay | **NOT TESTED**: needs the user's ChatGPT session |
-| Real ChatGPT through Secure MCP Tunnel | **NOT TESTED**: needs an OpenAI Platform tunnel and runtime key |
+| Real ChatGPT through Secure MCP Tunnel | **NOT TESTED**: needs an OpenAI Platform tunnel, a runtime key and workspace association. `tunnel-client` is not installed here |
+| Desktop Commander guard: execution-path matrix | Measured in guard and strict mode, from zsh, sh/bash/nested shells, inline code, `eval`, npm scripts and a non-zsh shell: [universal-agents.md](./universal-agents.md#which-execution-paths-are-controlled-measured) |
 | Real Claude web/desktop custom connector | **NOT TESTED**: needs a public HTTPS URL |
-| Real Codex CLI | **BLOCKED**: `codex exec` refused the account's configured model (`gpt-6.1-sol … not supported when using Codex with a ChatGPT account`); an MCP SDK stand-in passed the same step |
+| Real Codex CLI | **PASS** (Codex CLI 0.157.0, `gpt-6-sol` for the run only). The configured `gpt-6.1-sol` is not in this account's model catalog (`codex debug models`); the user's config was not changed. `codex exec` needs `mcp_servers.<name>.default_tools_approval_mode="approve"` (or an interactive approval) for DevGuard's tools |
 
 End-to-end steps:
 
@@ -63,7 +70,7 @@ End-to-end steps:
   - the tests, run as a plain command, were recorded as `OBSERVED` PASS on that task;
   - a production deploy and a force push were held for approval and did not run;
   - `agent finish` and the Handoff carried the next intent.
-- **Resume.** The MCP SDK stand-in for Codex resumed with that outcome and next intent.
+- **Resume.** Real Codex (`codex exec`, stdio MCP) resumed with that outcome and next intent.
 - **Real Claude Code (remote MCP).** Claude Code called `dev-guard remote serve` over Streamable HTTP with a bearer credential. **Real client: PASS.**
 - **Dashboard.** `/api/overview` showed both sessions, the Desktop Commander session (`PARTIAL`, linked, `ENFORCED_SHELL_ONLY`) and the control scope.
 
@@ -82,6 +89,9 @@ End-to-end steps:
   - Use the Desktop Commander bridge, or `remote stdio` behind Secure MCP Tunnel.
 - **Execution control is partial, never complete.** Not covered:
   - Desktop Commander's file tools, a non-zsh `shell`, and `interact_with_process` input;
+  - in guard mode: inline code (`node -e`), `eval`, variables as commands and package scripts defined in the same line. These are recorded as `UNVERIFIABLE`; only strict holds them;
+  - subprocesses a program starts on its own;
+  - agent-marker and TTY checks against a process that removes the markers or allocates a pseudo-terminal: they stop ordinary tool use, not a hostile process;
   - agents' own shell tools without a hook (Codex);
   - editor writes, service consoles and other MCP servers.
 - **Concurrent agents are refused or reported, not tracked in parallel.** MCP `prepare_task_context` is not refused (its schema is unchanged), and files are not attributed per agent.
@@ -110,6 +120,10 @@ A global `dev-guard` that runs a checkout's `dist/` picks up a rebuild for every
 
 1. User-side tests:
    - ChatGPT web/mobile through Desktop Commander, with the prompt in the final report;
-   - optionally, Secure MCP Tunnel with the user's OpenAI Platform tunnel;
-   - Codex CLI with a model the account supports.
-2. Tag `v0.14.0` and `npm publish`, only with explicit approval. npm publishing needs a valid npm login (E401 at the 0.13 release).
+   - optionally, Secure MCP Tunnel with the user's OpenAI Platform tunnel.
+2. Tag and publish, only with explicit approval:
+   - npm `latest` is 0.13.0. A release candidate goes out under a prerelease dist-tag, so `npm i -g @dev-guard/cli` keeps installing 0.13.0:
+     `cd packages/cli && pnpm publish --tag next --access public` (pnpm rewrites `workspace:*` to core 0.11.0; npm 10 also refuses a prerelease without `--tag`).
+   - Check afterwards: `npm dist-tag ls @dev-guard/cli` shows `latest: 0.13.0` and `next: 0.14.0-rc.0`. A tester installs it with `npm i -g @dev-guard/cli@next`.
+   - `latest` moves only with the final 0.14.0: `npm dist-tag add @dev-guard/cli@0.14.0 latest`.
+   - Publishing needs a valid npm login (`npm whoami` answered E401 on the release machine on 2026-12-11).

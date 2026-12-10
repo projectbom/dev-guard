@@ -135,6 +135,39 @@ It does **not** cover:
 
 It is a guard rail for an agent's ordinary tool use, not a sandbox. On the dogfood project, every one of 357 Desktop Commander `start_process` calls in its history used the default zsh shell; 9 calls were `write_file`.
 
+**Setup facts.**
+
+- **Scope.** The block is per user, not per project: it lives in `~/.zshenv` and covers every DevGuard project on the machine. A project whose policy is `observe` (the default) is never stopped. Each risky command there is recorded and gets a warning line.
+- **Who can install it.** Installing and removing it are refused in a shell that carries an agent marker, like `policy.*`.
+- **Backup.** Install, update and uninstall each back up the previous `.zshenv` as `.zshenv.devguard-backup-<time>` before writing.
+- **What it changes.** Only its marked block is added, replaced or removed. Every other line stays as it was.
+- **Node path.** The block calls node by the absolute path it was installed with, for example `/opt/homebrew/Cellar/node/22.10.0/bin/node`. If an upgrade removes that path, the block's own `-x` test skips it and commands run unguarded. `doctor --governance` then reports the guard `STALE`. Running `install-hooks --agent desktop-commander` again repairs it.
+
+### Which execution paths are controlled (measured)
+
+Measured on 2026-12-10 against a throwaway project in `guard`, then `strict`, mode. Commands were run as Desktop Commander's remote device runs them (`DC_REMOTE_DEVICE=true <shell> -l -c '<command>'`), with the guard installed in a temporary `ZDOTDIR`. The risky command was a fake `vercel deploy --prod` that only writes a marker file.
+
+| Path | guard | strict | Status |
+| --- | --- | --- | --- |
+| zsh `start_process` (the default shell) | held | held | **CONTROLLED** (pattern-based) |
+| `sh -c` / `bash -c` / a nested `zsh -c` inside a zsh command | held | held | CONTROLLED: inline scripts are parsed |
+| a shell script file run from a zsh command (`sh deploy.sh`) | held | held | CONTROLLED if the file exists when the command is evaluated |
+| `unset DC_REMOTE_DEVICE` inside the command | held | held | CONTROLLED: the guard has already run |
+| `node -e` / `python -c` child processes, `eval`, a variable as the command | **ran** (UNVERIFIABLE is only recorded) | held | **PARTIAL**: strict only |
+| `npm pkg set scripts.x=… && npm run x` (script defined in the same line) | **ran** (UNVERIFIABLE) | held | **PARTIAL**: strict only |
+| `start_process` with `shell: bash` (or any non-zsh shell), and other non-interactive shells that do not read `~/.zshenv` | ran | ran | **UNCONTROLLED** |
+| subprocesses a program starts on its own (a Node script, a Makefile target, a package's install script) | not seen | not seen | **UNCONTROLLED**: only the command line is classified |
+| `interact_with_process` input to a running shell or REPL | not seen | not seen | **UNCONTROLLED** |
+| Desktop Commander `write_file` / `edit_block` / `move_file` | not seen | not seen | **UNCONTROLLED** (the watch still records the edit) |
+| direct API calls (`curl` to a service API, SDK scripts) | `curl` runs | held by the allowlist (`curl` is not on `policy.allow`) | PARTIAL: strict only, and only on the command line |
+| other MCP servers the agent has, service consoles, tokens used elsewhere | — | — | **UNCONTROLLED** |
+
+Approvals and policy changes:
+
+- **What is refused.** From a shell with an agent marker, `dev-guard approval grant`, `config set policy.*` and `install-hooks --agent desktop-commander|claude-policy` are refused. The approval grant also needs an interactive terminal.
+- **Why these checks are not a security boundary.** They read environment variables and check for a TTY. A process running as the same OS user can remove the variables (`env -u …`), allocate a pseudo-terminal, or edit `.devguard/config.json` directly. They stop an agent's ordinary tool use, not a hostile process.
+- **How this was measured.** The throwaway project's own guard and strict settings were written from a marker-stripped environment: that is the measurement of this limit. Where an agent must not be able to do this, run it in a sandbox, or as a different OS user.
+
 ## Execution policy
 
 `.devguard/config.json` → `policy`. Change it only from your own terminal. `config set policy.*` is refused in a shell that carries an agent marker.
@@ -221,7 +254,7 @@ dev-guard remote token revoke phone
 | Claude Code, Codex, MCP SDK clients | Can send a bearer header to a reachable URL. Tested here with the MCP SDK client only. |
 | Claude web, desktop or mobile custom connectors | Support static `Authorization` headers, but the server must be reachable from Anthropic's network over HTTPS ([Claude connector authentication](https://claude.com/docs/connectors/building/authentication)). That means your own TLS tunnel plus `--allow-non-loopback --public-host <name>`. Not tested with a real Claude client. |
 | ChatGPT (web) custom MCP server | Supports SSE and Streamable HTTP. Authentication: "OAuth", "No authentication", or "OAuth or no authentication". It cannot present custom API keys or bearer tokens, and has no client-credentials grant ([custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server), [auth](https://developers.openai.com/plugins/build/auth)). DevGuard's bearer-protected endpoint is therefore **not usable from ChatGPT**, and DevGuard will not run an unauthenticated public endpoint. Use the Desktop Commander bridge, or the tunnel below. |
-| ChatGPT / Codex / Responses API through **OpenAI Secure MCP Tunnel** | OpenAI's `tunnel-client` runs on your machine and connects outbound only to `api.openai.com`; no inbound port and no public URL ([Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)). It can start a local stdio server: `tunnel-client run --mcp-command "dev-guard remote stdio"`. It needs an OpenAI Platform organization tunnel (Tunnels Read + Manage to create, Read + Use to run), a runtime key for `tunnel-client`, and the tunnel associated with your ChatGPT workspace. The pages read on 2026-12-10 state no plan list, regions or price. Public plugins are not supported through a tunnel. **Implemented on DevGuard's side (`remote stdio`), tested with an MCP SDK client only; not tested through a real tunnel.** |
+| ChatGPT / Codex / Responses API through **OpenAI Secure MCP Tunnel** | OpenAI's `tunnel-client` runs on your machine and connects outbound only to `api.openai.com`; no inbound port and no public URL ([Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)). It can start a local stdio server (`tunnel-client init … --mcp-command`, then `tunnel-client run --profile …`; see below). It needs an OpenAI Platform organization tunnel (Tunnels Read + Manage to create, Read + Use to run), a runtime key for `tunnel-client` (`CONTROL_PLANE_API_KEY`), and the tunnel associated with your ChatGPT workspace. The pages read on 2026-12-10 state no plan list, regions or price. Public plugins are not supported through a tunnel. **Implemented on DevGuard's side (`remote stdio`), tested with an MCP SDK client only; not tested through a real tunnel.** |
 
 ### Connecting ChatGPT: the three ways
 
@@ -232,7 +265,7 @@ dev-guard remote token revoke phone
 | Account setup | Desktop Commander account | an identity provider, client registration (CIMD or DCR), and the ChatGPT redirect URI | OpenAI Platform org tunnel + RBAC roles + a runtime key + workspace association |
 | DevGuard tools | via `dev-guard agent …` in the shell | DevGuard MCP tools | DevGuard MCP tools (no execution tool) |
 | Execution control | policy on `agent exec|run`, and on every zsh command with the shell guard | none: no execution tool | none: no execution tool |
-| Status in 0.14.0-rc.0 | works; DC server path tested end to end | **not implemented** | DevGuard side implemented; real tunnel **not tested** |
+| Status in 0.14.0-rc.0 | works; DC server path tested end to end | **not implemented** | DevGuard side implemented (`remote stdio --project`); real tunnel **not tested** |
 
 Recommendation:
 
@@ -264,12 +297,38 @@ The authorization server should be an existing, maintained identity provider, no
 
 ### `dev-guard remote stdio` (for a relay)
 
+With OpenAI's `tunnel-client`, checked against its README and the Secure MCP Tunnels guide on 2026-12-10. `--mcp-command` is an `init` option. `run` takes `--profile`, or `--mcp.command` with `--control-plane.tunnel-id`. The runtime key is read from `CONTROL_PLANE_API_KEY` or from a `file:` reference in the profile, never from argv.
+
 ```bash
-tunnel-client run --mcp-command "dev-guard remote stdio --label openai-tunnel [--scope read]"
+brew install openai/tools/tunnel-client            # the supported macOS install (the tap is not added by default)
+export CONTROL_PLANE_API_KEY="$(cat ~/.config/tunnel-client/runtime.key)"   # key with Tunnels Read + Use; file mode 0600
+tunnel-client init --sample sample_mcp_stdio_local --profile devguard \
+  --tunnel-id tunnel_… \
+  --mcp-command "/opt/homebrew/bin/dev-guard remote stdio --project /abs/path/to/project --label openai-tunnel --scope read"
+tunnel-client doctor --profile devguard --explain
+tunnel-client run --profile devguard               # keep running while ChatGPT uses it; Ctrl+C stops access
 ```
+
+- `--project` names the project: `tunnel-client` starts the command from its own working directory. Use absolute paths, because a Homebrew service has a minimal `PATH`.
+- Start with `--scope read` (only `session_status`), and widen to the default `agent` scope only when ChatGPT should start and finish tasks.
+- Run one `tunnel-client` per tunnel ID for a stdio server (the README's rule).
 
 - **Tools.** It serves the remote tool set (the four DevGuard tools plus `session_status` and `finish_task`; `read` scope: `session_status` only) on stdin/stdout.
 - **Access.** It opens no port and checks no token: **who can reach it is decided by the relay** (the tunnel's runtime key, its workspace association and that workspace's permissions).
+- **Authentication, two separate layers.**
+  - **The tunnel.** It decides who can reach the server. Only callers in the associated workspace can, through the Platform org's RBAC: Read + Use to run it or to select it for an app.
+  - **The MCP application.** ChatGPT's custom MCP setup offers "OAuth", "No authentication" or "OAuth or no authentication". DevGuard's stdio server implements no OAuth, so it is used as "No authentication" behind the tunnel. That is acceptable only because the server stays off the internet (the tunnel connects outbound) and its tools touch nothing but `.devguard`.
+  - **What DevGuard does not do.** It never offers "No authentication" on a public URL: `remote serve` always requires a bearer credential.
+- **Who else can use it.** Tunnel roles are granted per Platform organization, not per project. In a shared workspace, anyone with Tunnels Read + Use, and permission to add custom MCP servers, could select the tunnel. Use a dedicated tunnel for a personal setup, and check who holds those roles.
+- **ChatGPT's own controls.** Write actions ask for confirmation by default, because tools without `readOnlyHint` count as writes. Individual tools can be switched off in the app's settings.
+- **Disconnect and revoke.**
+  - Stop `tunnel-client` (Ctrl+C; `brew services stop openai/tools/tunnel-client` or `tunnel-client runtimes stop <alias>` for a background one). Calls then fail.
+  - Revoke the runtime key, or delete the tunnel in Platform settings (Tunnels Manage; logged as `tunnel.deleted`).
+  - Remove the app in ChatGPT.
+- **Limits and cost.**
+  - Defaults: 600 MCP requests per minute per tunnel and calling application, 10 MiB per message, a 120 s deadline.
+  - The guide states no price, plan list or regions.
+  - Not verified here: whether a personal (non-Enterprise) ChatGPT workspace can be associated. The guide notes that a tunnel linked only to a personal Platform org does not appear in an Enterprise/Edu workspace.
 - **Attribution.** Tasks are recorded with transport `mcp-tunnel`, the client's self-reported name, and the label as their credential. Only `finish_task` over the same label closes them. A closed relay session is recorded as `DISCONNECTED`.
 - **Terminal use.** It refuses to start from an interactive terminal.
 

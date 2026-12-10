@@ -183,7 +183,7 @@ Remote MCP over Streamable HTTP (off unless running; 127.0.0.1 by default):
 - `dev-guard remote token list | revoke <id|label>`.
 - `dev-guard remote serve [--port <n>] [--allow-non-loopback --public-host <name>]`.
 - `dev-guard remote status`.
-- `dev-guard remote stdio [--scope agent|read] [--label <name>]`: the same tools over stdio for a relay that starts a local command, such as OpenAI's Secure MCP Tunnel (`tunnel-client run --mcp-command "dev-guard remote stdio"`). No port, no token: access is the relay's.
+- `dev-guard remote stdio [--project <dir>] [--scope agent|read] [--label <name>]`: the same tools over stdio for a relay that starts a local command, such as OpenAI's Secure MCP Tunnel (`tunnel-client init … --mcp-command "dev-guard remote stdio --project <dir>"`, then `tunnel-client run --profile <name>`). No port, no token: access is the relay's. Setup: [universal-agents.md](./universal-agents.md#dev-guard-remote-stdio-for-a-relay).
 
 External service records:
 

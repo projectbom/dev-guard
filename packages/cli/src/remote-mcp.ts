@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { chmod, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { isIP } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -390,7 +390,10 @@ export async function runRemote(root: string, args: string[]): Promise<void> {
     return index !== -1 ? rest[index + 1] : rest.find((arg) => arg.startsWith(`${flag}=`))?.slice(flag.length + 1);
   };
   try {
-    const project = (await resolveMcpProject(root)).root;
+    // `--project <dir>`: a relay such as tunnel-client starts `remote stdio` from
+    // its own working directory, so the project is named explicitly.
+    const projectOption = value("--project");
+    const project = (await resolveMcpProject(projectOption ? resolve(root, projectOption) : root)).root;
     if (sub === "stdio") {
       await serveRemoteStdio(project, { scope: value("--scope"), label: value("--label") });
       return;
@@ -474,10 +477,10 @@ export async function remoteTaskCount(root: string): Promise<number> {
 }
 
 /**
- * `dev-guard remote stdio [--scope agent|read] [--label <name>]` — the remote
+ * `dev-guard remote stdio [--project <dir>] [--scope agent|read] [--label <name>]` — the remote
  * tool set (the DevGuard tools plus session_status / finish_task, no command
  * execution) over stdio, for a relay that starts it as a local command: OpenAI's
- * Secure MCP Tunnel (`tunnel-client run --mcp-command "dev-guard remote stdio"`).
+ * Secure MCP Tunnel (`tunnel-client init … --mcp-command "dev-guard remote stdio --project <dir>"`, then `tunnel-client run --profile …`).
  *
  * No TCP port is opened and no bearer token is checked here: who may reach
  * this server is decided by the relay (the tunnel's runtime key, its workspace
@@ -488,7 +491,7 @@ export async function remoteTaskCount(root: string): Promise<number> {
 export async function serveRemoteStdio(project: string, input: { scope?: string; label?: string }): Promise<void> {
   if (input.scope && input.scope !== "agent" && input.scope !== "read") throw new Error("--scope must be agent or read.");
   if (process.stdin.isTTY) {
-    throw new Error("dev-guard remote stdio speaks MCP on stdin/stdout for a relay such as `tunnel-client --mcp-command`; it is not for an interactive terminal.");
+    throw new Error("dev-guard remote stdio speaks MCP on stdin/stdout for a relay such as OpenAI's tunnel-client; it is not for an interactive terminal.");
   }
   const scope = (input.scope ?? "agent") as TokenScope;
   const label = (input.label ?? "tunnel").replace(/[^\w.-]/g, "").slice(0, 40) || "tunnel";

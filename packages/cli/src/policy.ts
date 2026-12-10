@@ -355,8 +355,15 @@ export async function classifyScript(script: string, context: ClassifyContext, o
   const parsed = parseShell(script);
   if (parsed.dynamic.length) out.actions.push({ action: "UNVERIFIABLE", because: `${label}: ${parsed.dynamic.slice(0, 3).join(", ")}` });
   let workingDir = cwd;
+  let editsScripts = false;
   for (const command of parsed.commands) {
     if (command.words.length === 0) continue;
+    // Package scripts are read now; once an earlier command of this script
+    // rewrites them, what a later `npm run …` executes is decided at run time.
+    if (editsScripts && PACKAGE_MANAGERS.has(basename(command.words[0]))) {
+      out.actions.push({ action: "UNVERIFIABLE", because: `${label}: package scripts are changed earlier in the same command` });
+    }
+    if (rewritesPackageScripts(command)) editsScripts = true;
     // A literal `cd dir` changes where later commands run.
     if (command.words[0] === "cd") {
       const target = command.words[1];
@@ -366,6 +373,14 @@ export async function classifyScript(script: string, context: ClassifyContext, o
     await classifyArgv(command.words, context, out, depth, workingDir, production);
     for (const redirect of command.writes) await checkPaths([redirect], context, out, workingDir, "redirect");
   }
+}
+
+/** `npm pkg set|delete`, `npm set-script`, or a write into a package.json. */
+function rewritesPackageScripts(command: { words: string[]; writes: string[] }): boolean {
+  if (command.writes.some((target) => basename(target) === "package.json")) return true;
+  const program = basename(command.words[0] ?? "");
+  if (PACKAGE_MANAGERS.has(program)) return command.words.includes("set-script") || (command.words.includes("pkg") && /\b(?:set|delete)\b/.test(command.words.join(" ")));
+  return command.words.slice(1).some((word) => basename(word) === "package.json") && /^(?:sed|perl|tee|cp|mv|node|python3?|jq)$/.test(program);
 }
 
 // --- shell parsing --------------------------------------------------------------
@@ -564,7 +579,13 @@ async function classifyPackageManager(program: string, args: string[], context: 
   const pkg = await readFile(pkgPath, "utf8").then((text) => JSON.parse(text) as { scripts?: Record<string, string> }).catch(() => undefined);
   const scripts = pkg?.scripts ?? {};
   const bodies = [`pre${script}`, script, `post${script}`].filter((name) => typeof scripts[name] === "string");
-  if (bodies.length === 0) return;
+  if (bodies.length === 0) {
+    // Not defined now: what runs is decided later (an earlier command of the
+    // same line can define it, `npm start` falls back to server.js), so it is
+    // not assumed safe.
+    out.actions.push({ action: "UNVERIFIABLE", target: script, because: `${program} script "${script}" is not in ${relative(context.treeRoot, pkgPath) || "package.json"} at decision time` });
+    return;
+  }
   for (const name of bodies) {
     out.resolved.push(`script:${relative(context.treeRoot, pkgPath)}#${name}:${hash(scripts[name])}`);
     await classifyScript(scripts[name], context, out, depth + 1, dir, `${program} script "${name}"`, productionContext);
@@ -963,8 +984,9 @@ export async function evaluateCommand(input: EvaluateInput): Promise<PolicyEvalu
   const actions = [...classification.actions];
   const { policy } = input;
   if (policy.mode === "strict") {
-    const entry = entryProgram(input.argv);
-    if (entry && !policy.allow.includes(entry)) actions.push({ action: "NOT_ALLOWLISTED", target: entry, because: `${entry} is not on policy.allow` });
+    for (const entry of entryPrograms(input.argv)) {
+      if (!policy.allow.includes(entry)) actions.push({ action: "NOT_ALLOWLISTED", target: entry, because: `${entry} is not on policy.allow` });
+    }
   }
   const kinds = [...new Set(actions.map((entry) => entry.action))];
   const blocked = policy.mode === "observe" ? [] : kinds.filter((action) => policy.block.includes(action));
@@ -985,6 +1007,27 @@ function entryProgram(argv: readonly string[]): string | undefined {
   let index = 0;
   while (index < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[index])) index += 1;
   return argv[index] ? basename(argv[index]) : undefined;
+}
+
+/**
+ * The programs strict mode checks against `policy.allow`. A shell with an
+ * inline script (`zsh -l -c '<script>'`, which is how the Desktop Commander
+ * shell guard and `agent exec -- bash -c …` arrive) is a wrapper, not the
+ * program: every top-level command of the script is checked instead, so the
+ * wrapper alone neither holds `git status` nor lets `curl …` through. A literal
+ * `cd` only moves the working directory. What the script builds at run time is
+ * UNVERIFIABLE, which strict holds anyway.
+ */
+function entryPrograms(argv: readonly string[], depth = 0): string[] {
+  const entry = entryProgram(argv);
+  if (!entry) return [];
+  const index = argv.findIndex((arg) => basename(arg) === entry);
+  const inline = SHELLS.has(entry) && depth < MAX_DEPTH ? shellInlineScript(argv.slice(index + 1)) : undefined;
+  if (inline === undefined) return [entry];
+  const programs = parseShell(inline).commands
+    .filter((command) => command.words.length > 0 && command.words[0] !== "cd")
+    .flatMap((command) => entryPrograms(command.words, depth + 1));
+  return [...new Set(programs)];
 }
 
 /** What an approval is bound to: project, tree, working directory, the exact argv, the task, and every script body / branch the decision read. */

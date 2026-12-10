@@ -447,7 +447,7 @@ All commands:
                                       opt-in: Claude Code's Bash tool asks the execution policy first
   dev-guard remote serve [--port <n>] [--host <addr>] [--allow-non-loopback]
   dev-guard remote token create --label <name> [--scope agent|read] [--ttl-days <n>] | list | revoke <id>
-  dev-guard remote stdio [--scope agent|read] [--label <name>]      (for a relay: tunnel-client --mcp-command)
+  dev-guard remote stdio [--project <dir>] [--scope agent|read] [--label <name>]   (for a relay: OpenAI tunnel-client's MCP command)
   dev-guard remote status [--json]
   dev-guard external record --service <s> --action <a> --status <SUCCEEDED|FAILED|UNKNOWN> [--target <t>] [--ref <id>] [--detail <text>]
   dev-guard external observe --adapter fixture --file <path> | dev-guard external adapters

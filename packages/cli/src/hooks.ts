@@ -67,7 +67,8 @@ export async function runInstallHooks(root: string, args: string[]): Promise<voi
     console.log(`${result.action}: ${result.file}`);
     if (result.backup) console.log(`backup: ${result.backup}`);
     if (result.action !== "removed" && result.action !== "absent") {
-      console.log(`runs: ${result.node} ${result.cli} hook dc-shell start`);
+      console.log(`runs: ${result.node} ${result.cli} start`);
+      console.log("note: the guard is off while that node path is missing (for example after a node upgrade); `dev-guard doctor --governance` then reports it STALE, and running this command again repairs it.");
       console.log("scope: only `zsh -c` shells started by Desktop Commander's remote device (DC_REMOTE_DEVICE=true), only inside DevGuard projects.");
       console.log("not covered: Desktop Commander write_file/edit_block/move_file, a non-zsh `shell`, interact_with_process input, edits to ~/.zshenv.");
       console.log("Desktop Commander's own installation and configuration were not changed.");

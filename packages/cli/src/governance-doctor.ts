@@ -45,7 +45,7 @@ export async function collectGovernanceDiagnostics(root: string, env: NodeJS.Pro
   if (pendingApprovals) next.push(`${pendingApprovals} approval request(s) wait for you: \`dev-guard approval list\` (answer from your own terminal).`);
   if (overview.policy.mode === "observe") next.push("Policy is observe: nothing is stopped. To hold risky commands run through `dev-guard agent exec`, set `dev-guard config set policy.mode guard` (from your own terminal).");
   const dcHistory = existsSync(desktopCommanderHistoryPath(env));
-  if (dcHistory && shellGuard !== "INSTALLED") next.push(shellGuard === "STALE" ? "The Desktop Commander shell guard points at a dev-guard that no longer exists: re-run `dev-guard install-hooks --agent desktop-commander` from your own terminal." : "Desktop Commander is used on this machine but its shell commands bypass DevGuard: `dev-guard install-hooks --agent desktop-commander` (opt-in, from your own terminal) puts them through the policy and records them on the remote agent's task.");
+  if (dcHistory && shellGuard !== "INSTALLED") next.push(shellGuard === "STALE" ? "The Desktop Commander shell guard points at a node or dev-guard that no longer exists (so it is off): re-run `dev-guard install-hooks --agent desktop-commander` from your own terminal." : "Desktop Commander is used on this machine but its shell commands bypass DevGuard: `dev-guard install-hooks --agent desktop-commander` (opt-in, from your own terminal) puts them through the policy and records them on the remote agent's task.");
   if (overview.policy.mode !== "observe" && !policyHook) next.push("Claude Code's own Bash tool is not checked by the policy: `dev-guard install-hooks --agent claude-policy` (opt-in).");
   return {
     watch: overview.watchRunning ? "RUNNING" : "NOT_RUNNING",
@@ -83,7 +83,7 @@ export function printGovernanceDiagnostics(diag: GovernanceDiagnostics): void {
   console.log(`- watch: ${diag.watch}`);
   console.log(`- local MCP (stdio): Claude ${diag.localMcp.claude}, Codex ${diag.localMcp.codex}`);
   console.log(`- remote MCP (HTTP): ${diag.remoteMcp.server}, ${diag.remoteMcp.credentials} active credential(s), OAuth ${diag.remoteMcp.oauth}`);
-  console.log("- remote MCP (relay): `dev-guard remote stdio` for OpenAI Secure MCP Tunnel (`tunnel-client --mcp-command`); access is decided by the tunnel and workspace, not DevGuard");
+  console.log("- remote MCP (relay): `dev-guard remote stdio` for OpenAI Secure MCP Tunnel (as tunnel-client's stdio MCP command, with `--project <dir>`); access is decided by the tunnel and workspace, not DevGuard");
   console.log(`- Desktop Commander: history ${diag.desktopCommander.history}, remote device ${diag.desktopCommander.remoteProcess}${diag.desktopCommander.thisShell ? ", this shell was started by it" : ""}, shell guard ${diag.desktopCommander.shellGuard} (${diag.desktopCommander.shellGuardFile})`);
   console.log(`- sessions: ${diag.sessions.total} recent, ${diag.sessions.open} open, ${diag.sessions.waitingApproval} waiting for approval${diag.sessions.concurrent ? ", CONCURRENT activity" : ""}`);
   console.log(`- policy: ${diag.policy.mode}${diag.policy.mode !== "observe" ? ` (enforced on dev-guard agent exec/run${diag.policy.claudePolicyHook ? ", Claude Code Bash" : ""}${diag.desktopCommander.shellGuard === "INSTALLED" ? ", Desktop Commander zsh commands" : ""})` : " (records only)"}, ${diag.policy.pendingApprovals} pending approval(s)`);

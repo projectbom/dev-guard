@@ -22,7 +22,7 @@ export type AgentTransport =
   | "mcp-stdio"
   /** DevGuard's Streamable HTTP MCP endpoint (`dev-guard remote serve`). */
   | "mcp-http"
-  /** `dev-guard remote stdio` behind a relay such as OpenAI's Secure MCP Tunnel (`tunnel-client --mcp-command`). */
+  /** `dev-guard remote stdio` behind a relay such as OpenAI's Secure MCP Tunnel (as tunnel-client's stdio MCP command). */
   | "mcp-tunnel"
   /** `dev-guard agent …` run in a local shell. */
   | "cli"

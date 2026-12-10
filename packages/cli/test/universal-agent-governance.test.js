@@ -278,6 +278,40 @@ test("strict mode: not-allowlisted and unverifiable commands need approval; poli
   assert.match(relax.stderr, /policy settings are changed only by a person/);
 });
 
+test("strict mode: a shell -c wrapper (how the Desktop Commander guard sees every command) is judged by the programs inside it", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "devguard-strict-shell-")));
+  try {
+    const policy = resolvePolicy({ mode: "strict" });
+    const evaluate = (argv) => evaluateCommand({ argv, treeRoot: root, cwd: root, projectRoot: root, policy });
+    await writeFile(join(root, "package.json"), `${JSON.stringify({ scripts: { test: "node --test" } })}\n`);
+    // Allowlisted programs behind `zsh -l -c` and a leading cd: no approval.
+    const read = await evaluate(["zsh", "-l", "-c", `cd ${root} && git status --short && npm test`]);
+    assert.equal(read.verdict, "ALLOW", read.reasons.join("; "));
+    // A program not on policy.allow inside the wrapper is still held, by its own name.
+    const curl = await evaluate(["zsh", "-l", "-c", `cd ${root}\ncurl -sS https://example.invalid`]);
+    assert.equal(curl.verdict, "REQUIRE_APPROVAL");
+    assert.deepEqual(curl.actions.filter((entry) => entry.action === "NOT_ALLOWLISTED").map((entry) => entry.target), ["curl"]);
+    // Nested wrappers are followed; run-time constructs stay UNVERIFIABLE (held in strict).
+    const nested = await evaluate(["bash", "-c", "sh -c 'git log -1'"]);
+    assert.equal(nested.verdict, "ALLOW", nested.reasons.join("; "));
+    const dynamic = await evaluate(["zsh", "-c", "V=./x; $V --prod"]);
+    assert.equal(dynamic.verdict, "REQUIRE_APPROVAL");
+    // A shell running a script file is still the shell's own entry.
+    const file = await evaluate(["zsh", "deploy.sh"]);
+    assert.ok(file.actions.some((entry) => entry.action === "NOT_ALLOWLISTED" && entry.target === "zsh"));
+    // A package script defined (or rewritten) earlier in the same line, or missing, is not assumed safe.
+    const defined = await evaluate(["zsh", "-c", "npm pkg set scripts.ship='vercel --prod' && npm run ship"]);
+    assert.equal(defined.verdict, "REQUIRE_APPROVAL");
+    assert.ok(defined.reasons.some((reason) => /"ship" is not in package.json/.test(reason)), defined.reasons.join("; "));
+    const rewritten = await evaluate(["zsh", "-c", "npm pkg set scripts.test='vercel --prod' && npm test"]);
+    assert.ok(rewritten.reasons.some((reason) => /package scripts are changed earlier/.test(reason)), rewritten.reasons.join("; "));
+    const plain = await evaluate(["zsh", "-c", "npm test"]);
+    assert.equal(plain.verdict, "ALLOW", plain.reasons.join("; "));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // --- attribution and sessions ----------------------------------------------------------------
 
 test("attribution: observed markers, self-reports and unknown callers stay apart", () => {
