@@ -154,11 +154,52 @@ dev-guard handoff
 
 Use it when a Claude/Codex context window overflows and you need a compact resume file for a new thread. The file is organized around `Goal`, `Outstanding`, `Quality`, `Next`, `Changed`, `History`, and `Project`, with the most important section ordered first by quality state.
 
+## Agent Sessions And Execution Governance
+
+Details, limits and the capability matrix: [universal-agents.md](./universal-agents.md).
+
+Agents without an MCP connection to DevGuard (for example ChatGPT or Claude through Desktop Commander) use the shell bridge:
+
+- `dev-guard agent start --task "<request>" [--agent-provider <name>] [--client <name>] [--continue | --takeover]`: open a task; the agent finishes it. Refused (`active_session_conflict`, nothing recorded) while another agent's task is active: `--continue` takes that task over, `--takeover` starts new work and leaves it unfinished. A near-duplicate of a recent request gets a `duplicateWarning`.
+- `dev-guard agent run --task-id <id> [--kind BUILD|TYPECHECK|TEST|LINT|MANUAL_QA|RUNTIME_SMOKE|CUSTOM] -- <command>`: run a check through the policy and record its exit code as OBSERVED.
+- `dev-guard agent exec --task-id <id> [--approval <apr_id>] -- <command>`: run any other command through the policy (push, deploy, migration, …). Exit code 3 with a JSON `refused` reason when it is blocked or waits for approval.
+- `dev-guard agent heartbeat --task-id <id>`: mark the session alive (rate-limited to one per minute).
+- `dev-guard agent finish --task-id <id> --status PASS|FAIL|STOPPED|BLOCKED|UNKNOWN --reason "<text>"`: close the task.
+- `dev-guard agent status [--json]`: sessions, concurrent activity, approvals waiting, policy mode, uncontrolled paths.
+
+Policy and approvals (change policy only from your own terminal: agent shells are refused):
+
+- `dev-guard policy show`: mode, approval and block lists, and what the policy does not control.
+- `dev-guard policy check -- <command>`: dry-run the classification of a command.
+- `dev-guard approval list | show <id>`: approval requests and their state.
+- `dev-guard approval grant <id> [--ttl <minutes>] [--uses <n>]`: approve one request. Needs an interactive terminal without agent markers and the answer `yes`.
+- `dev-guard approval deny <id> [--reason "<text>"]`.
+- `dev-guard install-hooks --agent claude-policy`: opt-in Claude Code `PreToolUse` hook for the Bash tool.
+- `dev-guard install-hooks --agent desktop-commander [--uninstall]`: opt-in Desktop Commander shell guard: a marked block in `${ZDOTDIR:-$HOME}/.zshenv` that puts every zsh command Desktop Commander's remote device runs inside a DevGuard project through the policy, and records it on the remote agent's open task (checks with their exit code). Its file tools are not covered.
+
+Remote MCP over Streamable HTTP (off unless running; 127.0.0.1 by default):
+
+- `dev-guard remote token create --label <name> [--scope agent|read] [--ttl-days <n>]`: shown once; only its hash is stored.
+- `dev-guard remote token list | revoke <id|label>`.
+- `dev-guard remote serve [--port <n>] [--allow-non-loopback --public-host <name>]`.
+- `dev-guard remote status`.
+- `dev-guard remote stdio [--scope agent|read] [--label <name>]`: the same tools over stdio for a relay that starts a local command, such as OpenAI's Secure MCP Tunnel (`tunnel-client run --mcp-command "dev-guard remote stdio"`). No port, no token: access is the relay's.
+
+External service records:
+
+- `dev-guard external adapters`: available and planned adapters.
+- `dev-guard external record --service <name> --action <what> --status SUCCEEDED|FAILED|UNKNOWN [--target] [--ref] [--detail] [--task-id]`: AGENT_REPORTED.
+- `dev-guard external observe --adapter fixture --file <observations.json>`: API_OBSERVED (test adapter).
+
+Diagnostics: `dev-guard doctor --governance [--json]` (also included in plain `dev-guard doctor`), including the shell guard state.
+
+Argument safety: an unknown or mistyped command, an unknown option, a whole command line passed as one argument (`dev-guard "$c"`, or zsh's unsplit `$c`), or a stray argument after a fixed-argument command exits 2 and writes nothing. `dev-guard --version` prints the CLI version.
+
 ## Advanced / Legacy Commands
 
 These commands remain available but are no longer the main onboarding path:
 
-- `dev-guard "<requirement>"`: generate a task and compact prompt through the older task flow.
+- `dev-guard "<requirement>"`: generate a task and compact prompt through the older task flow. Only text that reads as a request runs it; text that starts with a command word or contains a flag is refused. `dev-guard self "<requirement>"` always runs it.
 - `dev-guard task-ai "<requirement>"`: AI-backed task generation.
 - `dev-guard prompt`: generate a prompt from current project context.
 - `dev-guard check --local`: run local scope checks directly.

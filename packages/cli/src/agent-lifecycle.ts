@@ -23,6 +23,9 @@ import {
 } from "./runtime-state.js";
 import { identityFromShellEnv, toOwner, type ObservedThreadIdentity } from "./thread-ownership.js";
 import { ExecutionContextError, executionLabel, locateExecutionWorktree, resolveExecutionContext, sameExecution, type ExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
+import type { AgentAttribution } from "./agent-governance.js";
+import { shellAttribution } from "./agent-sessions.js";
+import { gateCommand, runAgentHeartbeat, runAgentStatus, serviceActionsOf, recordManagedRunEnd, recordManagedRunStart } from "./agent-gateway.js";
 
 /**
  * One task lifecycle for every agent, whatever reaches DevGuard:
@@ -69,6 +72,10 @@ export interface StartAgentTaskInput {
   observeCodexOwner?: boolean;
   /** The linked worktree the caller works in (undefined = the project's main working tree). */
   execution?: ExecutionWorktree;
+  /** Who is starting the task and how that is known (agent-sessions.ts). */
+  agent?: AgentAttribution;
+  /** Remote MCP: no Stop hook — closed only by the agent's explicit finish. */
+  finishByAgent?: boolean;
   /** Test seam. */
   now?: number;
 }
@@ -117,14 +124,15 @@ export async function startAgentTask(input: StartAgentTaskInput): Promise<StartA
     persistTask: true,
     caller: input.caller,
     observeCodexOwner: input.observeCodexOwner ?? false,
-    ...(input.channel === "cli-adapter" ? { finishBy: "agent" as const } : {}),
-    ...(input.execution ? { execution: input.execution } : {})
+    ...(input.channel === "cli-adapter" || input.finishByAgent ? { finishBy: "agent" as const } : {}),
+    ...(input.execution ? { execution: input.execution } : {}),
+    ...(input.agent ? { agent: input.agent } : {})
   });
   // The user explicitly asked to continue an open task from here: this agent
   // now carries it. An identifiable caller already became the owner
   // (prepareTaskContext); an unidentifiable one must not inherit an owner it
   // can never prove, or it could never finish the work it was asked to resume.
-  if (decision.transition === "resumed-open" && !input.caller && input.channel === "cli-adapter") {
+  if (decision.transition === "resumed-open" && !input.caller && (input.channel === "cli-adapter" || input.finishByAgent)) {
     const resumed = await readRuntimeState(input.root);
     if (resumed.currentTask?.owner) {
       const { owner: _previousOwner, ...task } = resumed.currentTask;
@@ -340,10 +348,14 @@ export async function resolveAdapterProjectRoot(start: string): Promise<string> 
 export async function runAgentCommand(root: string, args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   try {
+    if (sub && AGENT_FLAGS[sub]) assertAgentFlags(sub, rest);
     if (sub === "start") return await runAgentStart(root, rest);
     if (sub === "run") return await runAgentRun(root, rest);
     if (sub === "finish") return await runAgentFinish(root, rest);
-    throw new AdapterError(`Unknown subcommand: ${sub ?? "(none)"}`, "Use `dev-guard agent start|run|finish` (see `dev-guard --help-advanced`).");
+    if (sub === "exec") return await runAgentExec(root, rest);
+    if (sub === "status") return await runAgentStatus(root, rest);
+    if (sub === "heartbeat") return await runAgentHeartbeat(root, rest);
+    throw new AdapterError(`Unknown subcommand: ${sub ?? "(none)"}`, "Use `dev-guard agent start|run|exec|finish|status|heartbeat` (see `dev-guard --help-advanced`).");
   } catch (error) {
     const adapterError = error instanceof AdapterError || error instanceof LifecycleRefusal ? error : undefined;
     printJson({
@@ -361,6 +373,19 @@ async function runAgentStart(root: string, args: string[]): Promise<void> {
   if (!task) throw new AdapterError("--task \"<the user's concrete request>\" is required.", "Pass the user's request verbatim, and each file the user named with --input <repo-relative path>.");
   const { projectRoot: project, execution } = await resolveAdapterContext(flags.values.get("project")?.at(-1) ?? root);
   const caller = identityFromShellEnv(process.env);
+  const agent = shellAttribution(process.env, { provider: flags.values.get("agent-provider")?.at(-1), client: flags.values.get("client")?.at(-1) });
+  // Only a start that would REPLACE another agent's active task is a
+  // conflict: a retry or an explicit continuation keeps that same task.
+  const planned = await decideAgentStart(project, await readRuntimeState(project), { task, explicitInputs: flags.values.get("input"), continueCurrentTask: flags.booleans.has("continue"), caller, ...(execution ? { execution } : {}) }).catch(() => undefined);
+  const continuing = !planned || planned.transition !== "replaced-open";
+  const conflict = await activeSessionConflict(project, agent, task);
+  if (conflict.other && !continuing && !flags.booleans.has("takeover")) {
+    throw new LifecycleRefusal(
+      `Another agent's task is still active in this project: ${conflict.other.taskId} (${conflict.other.who}, last activity ${conflict.other.lastActivityAt}). Starting here would leave it unfinished and make yours the current task. Nothing was recorded.`,
+      "Tell the user another agent is working here. To continue that same task (a handoff), run `dev-guard agent start --continue --task \"<request>\"`. To start new work anyway and leave the other task unfinished, the user can ask you to re-run with --takeover.",
+      { refused: "active_session_conflict", activeTask: conflict.other }
+    );
+  }
   const started = await startAgentTask({
     root: project,
     task,
@@ -368,14 +393,23 @@ async function runAgentStart(root: string, args: string[]): Promise<void> {
     continueCurrentTask: flags.booleans.has("continue"),
     caller,
     channel: "cli-adapter",
+    agent,
     ...(execution ? { execution } : {})
   });
+  if (conflict.other && flags.booleans.has("takeover") && !continuing) {
+    started.payload.takeover = { previousTask: conflict.other, note: "Started with --takeover: the other agent's task was left open and unfinished; its later checks do not bind to this task." };
+  }
+  if (conflict.duplicateOf) {
+    started.payload.duplicateWarning = { ...conflict.duplicateOf, note: "A recent task has almost the same request. Check that you are not repeating work another agent already did or is doing." };
+  }
   started.payload.adapter = {
     channel: "cli-adapter",
     projectRoot: project,
     ...(execution ? { executionRoot: execution.absPath, worktree: execution.path } : {}),
     taskId: started.taskId,
     caller: caller ? `${caller.provider} (observed)` : "unknown — no provider thread id in this shell",
+    agent: `${agent.provider} (${agent.providerSource.toLowerCase()})${agent.client ? `, client ${agent.client} (${(agent.clientSource ?? "UNKNOWN").toLowerCase()})` : ""}, transport ${agent.transport}`,
+    exec: `Run deploys, migrations, pushes and other actions through \`dev-guard agent exec --task-id ${started.taskId} -- <command>\`: the project's execution policy is applied there and the result is recorded.`,
     finish: `This task is closed only by \`dev-guard agent finish --task-id ${started.taskId}\` run from this working tree; an interrupted session leaves it open.`,
     validate: `Run each check here through \`dev-guard agent run --task-id ${started.taskId} --kind <TEST|BUILD|TYPECHECK|LINT> -- <command>\` so its real exit code is recorded (OBSERVED). Checks you did not run stay NOT_RECORDED.`
   };
@@ -412,9 +446,13 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
   const taskId = flags.values.get("task-id")?.at(-1)?.trim() || undefined;
   const caller = identityFromShellEnv(process.env);
 
+  const gate = await gateCommand({ project, execution, cwd, tree, argv, display, taskId, path: "agent-run", approvalId: flags.values.get("approval")?.at(-1) });
+  if (!gate.proceed) return;
+  const runId = await recordManagedRunStart(project, gate.taskId, "check", gate.command);
   const startedAt = new Date();
   const outcome = await runChild(argv, cwd);
   const completedAt = new Date();
+  await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode);
   const status = outcome.exitCode === 0 ? "PASS" : outcome.exitCode !== undefined ? "FAIL" : "UNKNOWN";
   const recorded = await recordQAExecutionResult(
     project,
@@ -443,6 +481,35 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
   process.stderr.write(
     `dev-guard agent run: recorded ${kind} "${name}" ${recorded.status}${outcome.exitCode !== undefined ? ` (exit ${outcome.exitCode})` : ""} — ${recorded.provenance ?? "AGENT_REPORTED"}${execution ? ` in ${execution.path}` : ""}, task ${binding}\n`
   );
+  process.exitCode = outcome.exitCode ?? 1;
+}
+
+/**
+ * `dev-guard agent exec [--task-id <id>] [--approval <apr_id>] -- <command>`:
+ * DevGuard's managed execution path for actions that are not checks
+ * (pushes, deploys, migrations…). The execution policy decides first
+ * (policy.ts); the command, its exit code and any external-service action
+ * are recorded. Nothing here makes the command a validation.
+ */
+async function runAgentExec(root: string, args: string[]): Promise<void> {
+  const separator = args.indexOf("--");
+  if (separator === -1 || separator === args.length - 1) {
+    throw new AdapterError("No command given.", "Usage: dev-guard agent exec [--task-id <id>] [--approval <apr_id>] -- <command> [args...]");
+  }
+  const flags = parseAgentFlags(args.slice(0, separator));
+  const argv = args.slice(separator + 1);
+  const cwd = await realpath(resolve(root)).catch(() => resolve(root));
+  const { projectRoot: project, execution } = await resolveAdapterContext(flags.values.get("project")?.at(-1) ?? cwd);
+  const tree = execution?.absPath ?? project;
+  if (!isInside(tree, cwd)) throw new AdapterError(`${cwd} is outside ${executionLabel(execution)} (${tree}).`, `Run the command from inside ${tree}.`);
+  const display = argv.map(shellQuote).join(" ");
+  const taskId = flags.values.get("task-id")?.at(-1)?.trim() || undefined;
+  const gate = await gateCommand({ project, execution, cwd, tree, argv, display, taskId, path: "agent-exec", approvalId: flags.values.get("approval")?.at(-1) });
+  if (!gate.proceed) return;
+  const runId = await recordManagedRunStart(project, gate.taskId, "action", gate.command);
+  const outcome = await runChild(argv, cwd);
+  await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode, serviceActionsOf(gate.evaluation), gate.command);
+  process.stderr.write(`dev-guard agent exec: ${outcome.exitCode !== undefined ? `exit ${outcome.exitCode}` : outcome.reason} — recorded${gate.taskId ? ` for task ${gate.taskId}` : " (no open task)"}${gate.approvalUsed ? `, approval ${gate.approvalUsed} used` : ""}\n`);
   process.exitCode = outcome.exitCode ?? 1;
 }
 
@@ -590,7 +657,46 @@ interface AgentFlags {
   booleans: Set<string>;
 }
 
-const BOOLEAN_FLAGS = new Set(["continue"]);
+const BOOLEAN_FLAGS = new Set(["continue", "takeover", "json", "no-desktop-commander"]);
+
+/**
+ * Flags each `dev-guard agent` subcommand accepts (before `--`). Anything
+ * else — a misspelt flag, a stray word — is refused before anything is
+ * recorded, instead of being silently ignored.
+ */
+const AGENT_FLAGS: Record<string, { values: string[]; booleans: string[] }> = {
+  start: { values: ["task", "input", "project", "agent-provider", "client"], booleans: ["continue", "takeover"] },
+  run: { values: ["task-id", "kind", "name", "project", "approval"], booleans: [] },
+  exec: { values: ["task-id", "project", "approval"], booleans: [] },
+  finish: { values: ["task-id", "status", "reason", "blocked-on", "next-intent", "project", "resolves", "supersedes"], booleans: [] },
+  heartbeat: { values: ["task-id", "project"], booleans: [] },
+  status: { values: ["project"], booleans: ["json", "no-desktop-commander"] }
+};
+
+function assertAgentFlags(sub: string, args: string[]): void {
+  const allowed = AGENT_FLAGS[sub]!;
+  const separator = args.indexOf("--");
+  const own = separator === -1 ? args : args.slice(0, separator);
+  for (let index = 0; index < own.length; index += 1) {
+    const arg = own[index]!;
+    if (!arg.startsWith("--")) {
+      throw new AdapterError(`Unexpected argument ${JSON.stringify(arg)} for \`dev-guard agent ${sub}\`. Nothing was recorded.`, agentUsage(sub));
+    }
+    const eq = arg.indexOf("=");
+    const key = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
+    if (allowed.booleans.includes(key)) continue;
+    if (!allowed.values.includes(key)) {
+      throw new AdapterError(`Unknown option --${key} for \`dev-guard agent ${sub}\`. Nothing was recorded.`, agentUsage(sub));
+    }
+    if (eq === -1) index += 1;
+  }
+}
+
+function agentUsage(sub: string): string {
+  const allowed = AGENT_FLAGS[sub]!;
+  const flags = [...allowed.values.map((key) => `--${key} <value>`), ...allowed.booleans.map((key) => `--${key}`)].join(" ");
+  return `Usage: dev-guard agent ${sub} ${flags}${sub === "run" || sub === "exec" ? " -- <command> [args...]" : ""}`;
+}
 
 function parseAgentFlags(args: string[]): AgentFlags {
   const values = new Map<string, string[]>();
@@ -649,4 +755,51 @@ export function untaskedLine(entry: UntaskedWorktreeWork): string {
   ].filter(Boolean);
   const span = entry.firstAt === entry.lastAt ? entry.lastAt : `${entry.firstAt} → ${entry.lastAt}`;
   return `${entry.path}${entry.branch ? ` (${entry.branch})` : ""}: ${parts.join(", ")} — ${span}`;
+}
+
+/**
+ * Another agent's task that is still active (by the ledger's activity window),
+ * and a recent task with almost the same request. Read-only.
+ */
+async function activeSessionConflict(project: string, agent: AgentAttribution, request: string): Promise<{ other?: { taskId: string; who: string; transport: string; lastActivityAt: string; task: string }; duplicateOf?: { taskId: string; task: string; status: string } }> {
+  const { buildAgentOverview } = await import("./agent-gateway.js");
+  const overview = await buildAgentOverview(project, { includeDesktopCommander: false }).catch(() => undefined);
+  if (!overview) return {};
+  // The agent last active on a task (its `agent run|exec|heartbeat`) counts as
+  // working on it, whatever channel started it: an MCP-prepared task this
+  // shell has been running checks on is this agent's own.
+  const { readFolded } = await import("./governance.js");
+  const lastTransport = new Map(((await readFolded(project).catch(() => undefined))?.agents?.activity ?? []).map((entry) => [entry.taskId, entry.transport]));
+  const active = overview.sessions.find((session) =>
+    ["RUNNING", "VALIDATING", "WAITING_APPROVAL"].includes(session.status) &&
+    !sameAgent(session.agent, agent) &&
+    !(agent.transport !== "unknown" && lastTransport.get(session.taskId) === agent.transport)
+  );
+  const words = requestWords(request);
+  const duplicate = words.size >= 3
+    ? overview.sessions.slice(0, 8).find((session) => similarity(words, requestWords(session.task)) >= 0.8)
+    : undefined;
+  return {
+    ...(active
+      ? { other: { taskId: active.taskId, who: `${active.agent.provider}${active.agent.providerSource === "OBSERVED" ? "" : ` (${active.agent.providerSource.toLowerCase()})`}`, transport: active.agent.transport, lastActivityAt: active.lastActivityAt, task: truncate(active.task, 120) } }
+      : {}),
+    ...(duplicate ? { duplicateOf: { taskId: duplicate.taskId, task: truncate(duplicate.task, 120), status: duplicate.status } } : {})
+  };
+}
+
+/** Same agent when transport and provider agree; an unknown side is never "the same". */
+function sameAgent(a: AgentAttribution, b: AgentAttribution): boolean {
+  if (a.transport === "unknown" || b.transport === "unknown") return false;
+  return a.transport === b.transport && a.provider === b.provider;
+}
+
+function requestWords(text: string): Set<string> {
+  return new Set(text.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter((word) => word.length > 1));
+}
+
+function similarity(a: Set<string>, b: Set<string>): number {
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const word of a) if (b.has(word)) shared += 1;
+  return shared / Math.max(a.size, b.size);
 }

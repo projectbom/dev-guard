@@ -2,6 +2,7 @@ import { defaultConfig, type AIConfig, type AIProviderName, type DevGuardConfig 
 import { fromRoot, readJsonFile, readTextFile, writeTextFile } from "./fs.js";
 import { normalizeLocale } from "./locale.js";
 import { compileWatchExclude } from "./watch-scope.js";
+import { RISK_ACTIONS, type PolicyConfig, type RiskAction } from "./policy.js";
 
 interface PackageJsonConfig {
   devGuard?: DevGuardConfig;
@@ -52,7 +53,16 @@ export const defaultWatchConfig: Required<WatchConfig> = {
 };
 
 // Internal: config.json may have both DevGuardConfig fields and a `watch` section.
-type ConfigFileShape = DevGuardConfig & { watch?: WatchConfig; locale?: string };
+type ConfigFileShape = DevGuardConfig & { watch?: WatchConfig; locale?: string; policy?: PolicyConfig; remote?: RemoteConfig };
+
+/** `.devguard/config.json` → `remote` (remote-mcp.ts). Off unless set. */
+export interface RemoteConfig {
+  /** Loopback by default; anything else needs --allow-non-loopback at start. */
+  host?: string;
+  port?: number;
+  /** Extra Origin values a browser-based client may send (DNS-rebinding protection). */
+  allowedOrigins?: string[];
+}
 export type OpenAIKeySource = "config" | "DEV_GUARD_OPENAI_API_KEY" | "OPENAI_API_KEY" | "none";
 
 export interface ResolvedConfig {
@@ -337,6 +347,8 @@ function applyConfigValue(config: ConfigFileShape, key: string, value: string): 
     const watchKey = key.slice("watch.".length);
     return applyWatchConfigValue(config, watchKey, value);
   }
+  if (key.startsWith("policy.")) return applyPolicyConfigValue(config, key.slice("policy.".length), value);
+  if (key.startsWith("remote.")) return applyRemoteConfigValue(config, key.slice("remote.".length), value);
 
   if (key === "locale") {
     const locale = normalizeLocale(value);
@@ -383,11 +395,66 @@ function applyConfigValue(config: ConfigFileShape, key: string, value: string): 
     throw new Error(
       "지원하는 config key: provider, model, temperature, maxTokens, reasoningEffort, baseURL, openaiApiKey, openai.apiKey, locale, " +
       "watch.dashboard, watch.autoComplete, watch.autoCompleteDelay, watch.stableAfter, " +
-      "watch.poll, watch.depth, watch.compact, watch.includeLockfiles, watch.exclude, watch.gitObserver"
+      "watch.poll, watch.depth, watch.compact, watch.includeLockfiles, watch.exclude, watch.gitObserver, " +
+      "policy.mode, policy.protectedBranches, policy.requireApproval, policy.block, policy.massDeleteThreshold, policy.allow, policy.writableOutside, policy.approvalTtlMinutes, policy.approvalMaxUses, " +
+      "remote.host, remote.port, remote.allowedOrigins"
     );
   }
 
   return { ...config, ai };
+}
+
+function listValue(value: string): string[] {
+  return value.trim() === "" || value.trim() === "none" ? [] : value.split(",").map((entry) => entry.trim()).filter(Boolean);
+}
+
+function applyPolicyConfigValue(config: ConfigFileShape, key: string, value: string): ConfigFileShape {
+  const policy: PolicyConfig = { ...(config.policy ?? {}) };
+  if (key === "mode") {
+    if (value !== "observe" && value !== "guard" && value !== "strict") throw new Error("policy.mode must be observe, guard or strict.");
+    policy.mode = value;
+  } else if (key === "protectedBranches" || key === "allow") {
+    const list = listValue(value);
+    if (list.length) policy[key] = list;
+    else delete policy[key];
+  } else if (key === "requireApproval" || key === "block") {
+    const list = listValue(value);
+    const unknown = list.filter((entry) => !RISK_ACTIONS.includes(entry as RiskAction));
+    if (unknown.length) throw new Error(`policy.${key}: unknown action ${unknown.join(", ")}. Known: ${RISK_ACTIONS.join(", ")}`);
+    policy[key] = list as RiskAction[];
+  } else if (key === "writableOutside") {
+    const list = listValue(value);
+    const relativeEntries = list.filter((entry) => !entry.startsWith("/"));
+    if (relativeEntries.length) throw new Error(`policy.writableOutside needs absolute paths: ${relativeEntries.join(", ")}`);
+    if (list.length) policy.writableOutside = list;
+    else delete policy.writableOutside;
+  } else if (key === "massDeleteThreshold" || key === "approvalTtlMinutes" || key === "approvalMaxUses") {
+    const numberValue = Number(value);
+    if (!Number.isFinite(numberValue) || numberValue <= 0) throw new Error(`policy.${key} must be a positive number.`);
+    policy[key] = Math.floor(numberValue);
+  } else {
+    throw new Error("Supported policy keys: mode, protectedBranches, requireApproval, block, massDeleteThreshold, allow, writableOutside, approvalTtlMinutes, approvalMaxUses");
+  }
+  return { ...config, policy };
+}
+
+function applyRemoteConfigValue(config: ConfigFileShape, key: string, value: string): ConfigFileShape {
+  const remote: RemoteConfig = { ...(config.remote ?? {}) };
+  if (key === "host") remote.host = value.trim();
+  else if (key === "port") {
+    const port = Number(value);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new Error("remote.port must be 1-65535.");
+    remote.port = port;
+  } else if (key === "allowedOrigins") {
+    const list = listValue(value);
+    const bad = list.filter((entry) => !/^https?:\/\/[^/\s]+$/.test(entry));
+    if (bad.length) throw new Error(`remote.allowedOrigins needs origins like https://example.com: ${bad.join(", ")}`);
+    if (list.length) remote.allowedOrigins = list;
+    else delete remote.allowedOrigins;
+  } else {
+    throw new Error("Supported remote keys: host, port, allowedOrigins");
+  }
+  return { ...config, remote };
 }
 
 function applyWatchConfigValue(config: ConfigFileShape, key: string, value: string): ConfigFileShape {

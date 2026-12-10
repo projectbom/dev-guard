@@ -552,6 +552,7 @@ Verdict:
 
 - [npm 설치/업데이트 사용 가이드](./docs/npm-setup.ko.md)
 - [Command reference](./docs/commands.md)
+- [Universal agents and execution governance](./docs/universal-agents.md)
 - [Architecture](./docs/architecture.md)
 - [Handoff prompt](./docs/handoff.md)
 - [Quality verdicts](./docs/quality.md)

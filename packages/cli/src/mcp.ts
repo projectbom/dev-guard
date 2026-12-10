@@ -13,6 +13,8 @@ import { isContinueRequest, LIMITS } from "./project-state.js";
 import { identityFromMcpContext, toOwner, type ObservedThreadIdentity } from "./thread-ownership.js";
 import { LifecycleRefusal, startAgentTask } from "./agent-lifecycle.js";
 import { executionByKey, resolveExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
+import { mcpAttribution } from "./agent-sessions.js";
+import { registerRemoteTools } from "./remote-tools.js";
 
 /**
  * DevGuard's own installed version — read from the CLI package's own
@@ -100,11 +102,48 @@ const recordUserDecisionInputSchema = {
   projectRoot: z.string().optional().describe("Optional project root. Defaults to the MCP server working directory.")
 };
 
+export interface DevGuardMcpOptions {
+  transport: "mcp-stdio" | "mcp-http" | "mcp-tunnel";
+  /**
+   * stdio: the client started this process, so its environment
+   * (CLAUDE_CODE_SESSION_ID) identifies the caller. Remote: never — the
+   * server's own environment says nothing about who is calling.
+   */
+  trustProcessEnv: boolean;
+  /** Remote: the credential this session authenticated with. */
+  credential?: { id: string; label: string; scope: "agent" | "read" };
+  /** Remote: no Stop hook exists for the caller; its tasks close only by finish_task. */
+  finishByAgent?: boolean;
+  /** Called with the task id each prepare started or continued. */
+  onTask?: (taskId: string) => void;
+}
+
 export async function runMcpServer(root: string): Promise<void> {
+  const server = buildDevGuardMcpServer(root, await readOwnPackageVersion(), { transport: "mcp-stdio", trustProcessEnv: true });
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+export { readOwnPackageVersion };
+
+/**
+ * The DevGuard MCP tool set. The four stdio tools keep their names, schemas
+ * and response shapes for every transport; a remote server adds only
+ * `session_status` and `finish_task` (it has no Stop hook), and a read-only
+ * credential gets `session_status` alone. No tool runs a shell command.
+ */
+export function buildDevGuardMcpServer(root: string, version: string, options: DevGuardMcpOptions): McpServer {
   const server = new McpServer({
     name: "dev-guard",
-    version: await readOwnPackageVersion()
+    version
   });
+  const callerOf = (extra: { _meta?: unknown } | undefined): ObservedThreadIdentity | undefined => (options.trustProcessEnv ? identityFromMcpContext(process.env, extra?._meta) : undefined);
+  const attributionOf = (caller: ObservedThreadIdentity | undefined) =>
+    mcpAttribution({ transport: options.transport, ...(caller ? { identity: caller } : {}), ...(server.server.getClientVersion() ? { clientInfo: server.server.getClientVersion() } : {}), ...(options.credential ? { credential: options.credential.label } : {}) });
+  if (options.credential?.scope === "read") {
+    registerRemoteTools(server, root, options);
+    return server;
+  }
 
   server.registerTool(
     "prepare_task_context",
@@ -118,11 +157,12 @@ export async function runMcpServer(root: string): Promise<void> {
       try {
         const resolved = await resolveMcpProject(root, projectRoot);
         const project = resolved.root;
+        const caller = callerOf(extra);
         const execution = await mcpExecution(project, resolved.execution, {
           projectRoot,
           workingDirectory,
           inherit: Boolean(continueCurrentTask) || isContinueRequest(task) ? "continuing" : "never",
-          caller: identityFromMcpContext(process.env, extra?._meta)
+          caller
         });
         // The shared agent lifecycle (agent-lifecycle.ts): the same start
         // rules and payload as the shell adapter (`dev-guard agent start`).
@@ -132,16 +172,25 @@ export async function runMcpServer(root: string): Promise<void> {
         // not require structuredContent, and every client (Claude Code,
         // Codex) reads `content`; sending both made clients that surface
         // the whole result (Codex) receive the payload twice.
-        const { payload } = await startAgentTask({
+        const { payload, taskId } = await startAgentTask({
           root: project,
           task,
           explicitInputs,
           continueCurrentTask,
-          caller: identityFromMcpContext(process.env, extra?._meta),
+          caller,
           channel: "mcp",
-          observeCodexOwner: true,
+          observeCodexOwner: options.trustProcessEnv,
+          agent: attributionOf(caller),
+          ...(options.finishByAgent ? { finishByAgent: true } : {}),
           ...(execution ? { execution } : {})
         });
+        if (taskId) options.onTask?.(taskId);
+        if (options.finishByAgent && taskId) {
+          payload.remote = {
+            taskId,
+            finish: `This task has no Stop hook: close it with finish_task (taskId ${taskId}) when the work ends. A dropped connection leaves it open, never completed.`
+          };
+        }
         return {
           content: [
             {
@@ -171,7 +220,7 @@ export async function runMcpServer(root: string): Promise<void> {
       try {
         const resolved = await resolveMcpProject(root, projectRoot);
         const project = resolved.root;
-        const caller = identityFromMcpContext(process.env, extra?._meta);
+        const caller = callerOf(extra);
         const execution = await mcpExecution(project, resolved.execution, { projectRoot, inherit: "task", caller });
         const result = await recordValidationEvidence({
           root: project,
@@ -248,8 +297,8 @@ export async function runMcpServer(root: string): Promise<void> {
     }
   );
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  if (options.transport === "mcp-http" || options.transport === "mcp-tunnel") registerRemoteTools(server, root, options);
+  return server;
 }
 
 export interface McpRootDiagnostics {

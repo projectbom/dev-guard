@@ -20,6 +20,10 @@ import { formatWatchDashboard } from "./watch-format.js";
 import { dashboardTranslations } from "./dashboard-i18n.js";
 import { resolveOpenAIApiKey, writeConfigValue, writeOpenAIApiKey, type OpenAIKeySource } from "./config.js";
 import { getContextEfficiencyReport } from "./context-efficiency.js";
+import { buildAgentOverview, claudePolicyHookInstalled, type AgentOverview } from "./agent-gateway.js";
+import { dcShellGuardState } from "./dc-shell-guard.js";
+import { readFolded } from "./governance.js";
+import { linkDesktopCommanderSessions, readDesktopCommanderActivity, type DesktopCommanderActivity } from "./agent-sessions.js";
 
 const DEFAULT_PORT = 3737;
 const HOST = "127.0.0.1";
@@ -217,6 +221,92 @@ export async function startDashboardServer(root: string, options: { port?: numbe
   };
 }
 
+/**
+ * Agents block of the overview (read-only). The ledger fold is cached a few
+ * seconds and Desktop Commander's history a minute, so the 2-second poll
+ * never re-reads either each time. No approval can be granted from the
+ * dashboard: anything on this machine can POST to localhost, including an agent.
+ */
+const agentCache = new Map<string, { at: number; value: Record<string, unknown> }>();
+const dcCache = new Map<string, { at: number; value: DesktopCommanderActivity | undefined; guard: boolean; claudeHook: boolean }>();
+export async function dashboardAgents(root: string, now = Date.now()): Promise<Record<string, unknown> | undefined> {
+  const cached = agentCache.get(root);
+  if (cached && now - cached.at < 5_000) return cached.value;
+  const overview: AgentOverview = await buildAgentOverview(root, { includeDesktopCommander: false, now });
+  let dc = dcCache.get(root);
+  if (!dc || now - dc.at > 60_000) {
+    const [raw, guard, claudeHook, folded] = await Promise.all([
+      readDesktopCommanderActivity([root], { sinceMs: now - 7 * 86_400_000 }).catch(() => undefined),
+      dcShellGuardState().then((state) => state.installed && state.cliExists !== false).catch(() => false),
+      claudePolicyHookInstalled(root).catch(() => false),
+      readFolded(root).catch(() => undefined)
+    ]);
+    dc = { at: now, value: raw && folded ? linkDesktopCommanderSessions(raw, folded, guard) : raw, guard, claudeHook };
+    dcCache.set(root, dc);
+  }
+  const value: Record<string, unknown> = {
+    policyMode: overview.policy.mode,
+    uncontrolled: overview.policy.uncontrolled,
+    watchRunning: overview.watchRunning,
+    concurrent: overview.concurrent ?? null,
+    sessions: overview.sessions.slice(0, 6).map((session) => ({
+      taskId: session.taskId,
+      task: session.task,
+      status: session.status,
+      statusNote: session.statusNote ?? null,
+      provider: session.agent.provider,
+      providerSource: session.agent.providerSource,
+      client: session.agent.client ?? null,
+      transport: session.agent.transport,
+      credential: session.agent.credential ?? null,
+      location: session.location,
+      worktree: session.worktree ?? null,
+      lastActivityAt: session.lastActivityAt,
+      outcome: session.outcome ?? null,
+      validations: session.validations,
+      capability: session.capability
+    })),
+    approvals: overview.approvals.filter((approval) => approval.state === "PENDING" || approval.state === "GRANTED").slice(0, 5),
+    policyEvents: overview.recentPolicy.slice(0, 5),
+    external: overview.external.slice(0, 5),
+    desktopCommander: dc.value?.available
+      ? {
+          projectCalls: dc.value.projectCalls,
+          viaDevGuard: dc.value.viaDevGuard,
+          writes: dc.value.writes,
+          lastAt: dc.value.lastAt ?? null,
+          guard: dc.guard,
+          // Detection, session link and execution control are separate facts per session.
+          sessions: (dc.value.sessions ?? []).slice(0, 3).map((session) => ({
+            startedAt: session.startedAt,
+            lastAt: session.lastAt,
+            calls: session.calls,
+            commands: session.commands,
+            checks: session.checks,
+            writes: session.writes,
+            files: session.files.slice(0, 5),
+            managed: session.managed ?? "UNKNOWN",
+            linkedTaskIds: session.linkedTaskIds ?? [],
+            detection: overview.watchRunning ? "SEEN_BY_WATCH" : "NOT_WATCHED",
+            execution: !dc.guard ? "NOT_CONTROLLED" : overview.policy.mode === "observe" ? "RECORDED" : "ENFORCED_SHELL_ONLY"
+          }))
+        }
+      : null,
+    // Which paths DevGuard can control here, by what it actually has installed.
+    control: [
+      { path: "local-mcp", state: "CONTEXT_AND_SESSION" },
+      { path: "claude-bash-hook", state: dc.claudeHook ? (overview.policy.mode === "observe" ? "INSTALLED_OBSERVE" : "ENFORCED") : "NOT_INSTALLED" },
+      { path: "dc-shell-guard", state: dc.guard ? (overview.policy.mode === "observe" ? "INSTALLED_OBSERVE" : "ENFORCED") : "NOT_INSTALLED" },
+      { path: "dc-file-tools", state: "NOT_CONTROLLED" },
+      { path: "agent-exec", state: overview.policy.mode === "observe" ? "INSTALLED_OBSERVE" : "ENFORCED" },
+      { path: "remote-mcp", state: "NO_EXECUTION_TOOL" }
+    ]
+  };
+  if (agentCache.size >= 8) agentCache.clear();
+  agentCache.set(root, { at: now, value });
+  return value;
+}
+
 /** One incremental ledger tail per project: a dashboard poll reads only appended bytes, never Git itself. */
 const gitTails = new Map<string, GitLedgerTail>();
 function gitTailFor(root: string): GitLedgerTail {
@@ -329,7 +419,8 @@ async function handleRequest(root: string, request: IncomingMessage, response: S
         dashboardVerifiedState(projected)
       );
       if (gitAssessment) overview.git = dashboardGitActivity(gitActivity, gitAssessment);
-      sendJson(response, { state, efficiency: efficiency ?? null, overview });
+      const agents = await dashboardAgents(root).catch(() => undefined);
+      sendJson(response, { state, efficiency: efficiency ?? null, overview, ...(agents ? { agents } : {}) });
     } catch (error) {
       sendJson(response, { error: errorMessage(error) }, 500);
     }
@@ -880,6 +971,9 @@ function renderPage(): string {
     .eff-recs li { padding: 7px 0; border-top: 1px solid var(--line); font-size: 12.5px; }
     .eff-recs li:first-child { border-top: 0; }
     .eff-recs .why { color: var(--muted); font-size: 11.5px; }
+    .eff-kv .why { color: var(--muted); font-size: 11.5px; }
+    .cap { display: inline-block; padding: 0 5px; margin: 2px 2px 0 0; border-radius: 4px; border: 1px solid var(--line); font-size: 11px; }
+    .cap-FULL { color: var(--ok); } .cap-PARTIAL { color: var(--warn); } .cap-UNAVAILABLE { color: var(--muted); } .cap-UNKNOWN { color: var(--muted); font-style: italic; }
     .roll-CONTINUE { color: var(--ok); } .roll-NEW_THREAD_SOON { color: var(--warn); } .roll-NEW_THREAD_RECOMMENDED { color: var(--bad); }
     .tl svg { width: 100%; height: 130px; display: block; }
     .eff-legend-line { font-size: 10.5px; color: var(--muted); }
@@ -1426,6 +1520,32 @@ function renderOverview(data) {
       '</dl>' + (g.notices && g.notices.length ? g.notices.map(n => '<div class="ov-line ov-health-note" data-testid="ov-git-notice">' + esc(n) + '</div>').join('') : '') + '</section>';
   }
 
+  /* AGENTS — sessions, capability, approvals, policy (read-only) */
+  const ag = data.agents;
+  let agents = '';
+  if (ag && (ag.sessions.length || ag.approvals.length || ag.policyEvents.length || ag.policyMode !== 'observe' || (ag.desktopCommander && ag.desktopCommander.projectCalls))) {
+    const loc = (l) => t('ovAgentsLoc_' + l);
+    const src = (x) => x === 'OBSERVED' || x === 'AUTHENTICATED' ? '' : ' (' + t('ovAgentsSrc_' + x) + ')';
+    const capChips = (c) => ['DETECTION','CONTEXT_INTEGRATION','SESSION_TRACKING','EXECUTION_CONTROL','EXTERNAL_VERIFICATION'].map(k => '<span class="cap cap-' + esc(c[k]) + '" title="' + esc(t('cap_' + k) + ': ' + c[k]) + '">' + esc(t('capShort_' + k)) + ' ' + esc(c[k]) + '</span>').join(' ');
+    agents = '<section class="ov-block" data-testid="ov-agents"><div class="section-label">' + esc(t('ovAgents')) + ' · ' + esc(t('ovAgentsPolicy')) + ' <span data-testid="ov-agents-mode">' + esc(ag.policyMode) + '</span></div>' +
+      (ag.concurrent ? '<div class="ov-line ov-health-note" data-testid="ov-agents-concurrent">' + esc(t('ovAgentsConcurrent')) + ' ' + esc(ag.concurrent.taskIds.join(', ')) + '</div>' : '') +
+      '<dl class="eff-kv">' +
+      ag.sessions.map(x => kv(x.status, '<span data-testid="ov-agent-session" data-status="' + esc(x.status) + '"></span>' + esc(x.provider + src(x.providerSource) + (x.client ? ' · ' + x.client + src(x.clientSource || 'OBSERVED') : '') + ' · ' + x.transport + ' · ' + loc(x.location) + (x.credential ? ' · ' + x.credential : '') + (x.worktree ? ' · ' + x.worktree : '')) +
+        '<div class="why">' + esc(x.task) + '</div><div class="why">' + esc(t('ovAgentsLast') + ' ' + relativeTime(x.lastActivityAt) + (x.statusNote ? ' — ' + x.statusNote : '') + ' · ' + t('ovAgentsChecks') + ' ' + x.validations.observed + ' ' + t('ovVerifiedObserved') + ' / ' + x.validations.reported + ' ' + t('ovVerifiedReported')) + '</div>' +
+        '<div class="why" data-testid="ov-agent-capability">' + capChips(x.capability) + '</div>')).join('') +
+      (ag.approvals.length ? kv(t('ovAgentsApprovals'), ag.approvals.map(a => '<div data-testid="ov-agent-approval">' + esc(a.state + ' · ' + a.actions.join(', ') + ' · ' + a.command) + (a.state === 'PENDING' ? '<div class="why">' + esc(t('ovAgentsApproveHint')) + ' <code>dev-guard approval grant ' + esc(a.approvalId) + '</code></div>' : '') + '</div>').join('')) : '') +
+      (ag.policyEvents.length ? kv(t('ovAgentsPolicyEvents'), ag.policyEvents.map(p => '<div>' + esc(relativeTime(p.at) + ' · ' + p.verdict + (p.enforced ? '' : ' (' + t('ovAgentsNotEnforced') + ')') + ' · ' + p.actions.join(', ') + ' · ' + p.command) + '</div>').join('')) : '') +
+      (ag.external.length ? kv(t('ovAgentsExternal'), ag.external.map(e => '<div>' + esc(relativeTime(e.at) + ' · ' + e.service + ' · ' + e.action + ' · ' + e.status + ' (' + e.evidence + ')') + '</div>').join('')) : '') +
+      (ag.desktopCommander ? kv('Desktop Commander', '<span data-testid="ov-agents-dc">' + esc(ag.desktopCommander.projectCalls + ' ' + t('ovAgentsDcCalls') + ' · ' + ag.desktopCommander.viaDevGuard + ' ' + t('ovAgentsDcVia') + ' · ' + ag.desktopCommander.writes + ' ' + t('ovAgentsDcWrites')) + '</span>' +
+        '<div class="why" data-testid="ov-agents-dc-guard">' + esc(t('ovAgentsDcGuard') + ' ' + (ag.desktopCommander.guard ? t('ovAgentsDcGuardOn') : t('ovAgentsDcGuardOff'))) + (ag.desktopCommander.guard ? '' : ' <code>dev-guard install-hooks --agent desktop-commander</code>') + '</div>' +
+        (ag.desktopCommander.sessions || []).map(s => '<div class="why" data-testid="ov-agents-dc-session" data-managed="' + esc(s.managed) + '">' + esc(s.managed + ' · ' + relativeTime(s.lastAt) + ' · ' + s.calls + ' ' + t('ovAgentsDcSessCalls') + ' · ' + s.checks + ' ' + t('ovAgentsChecks') + ' · ' + s.writes + ' ' + t('ovAgentsDcWrites')) +
+          '<br>' + esc(t('ovAgentsDcDetect') + ' ' + t('ovAgentsState_' + s.detection) + ' · ' + t('ovAgentsDcSession') + ' ' + (s.linkedTaskIds.length ? s.linkedTaskIds.join(', ') : t('ovAgentsDcNoTask')) + ' · ' + t('ovAgentsDcExec') + ' ' + t('ovAgentsState_' + s.execution)) +
+          (s.files.length ? '<br>' + esc(s.files.join(', ')) : '') + '</div>').join('') +
+        '<div class="why">' + esc(t('ovAgentsDcNote')) + '</div>') : '') +
+      (ag.control ? kv(t('ovAgentsControl'), '<span data-testid="ov-agents-control">' + ag.control.map(c => esc(t('ovAgentsPath_' + c.path) + ': ' + t('ovAgentsState_' + c.state))).join('<br>') + '</span>') : '') +
+      '</dl><div class="eff-legend-line" data-testid="ov-agents-uncontrolled">' + esc(t('ovAgentsUncontrolled')) + ' ' + esc(ag.uncontrolled.join(' · ')) + '</div></section>';
+  }
+
   /* CONTEXT FLOW — the one chart */
   let flow = '';
   if (o.flow) {
@@ -1515,7 +1635,7 @@ function renderOverview(data) {
   }
   const details = '<details class="ov-details" data-testid="ov-details" data-key="details"' + (detailsOpen.details ? ' open' : '') + ' ontoggle="toggleDetails(this)"><summary>' + esc(t('ovDetails')) + '</summary><div class="ov-details-body">' + sections.join('') + '</div></details>';
 
-  root.innerHTML = now + metrics + git + flow + details;
+  root.innerHTML = now + metrics + agents + git + flow + details;
 }
 
 async function tick() {

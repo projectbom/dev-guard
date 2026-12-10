@@ -1,3 +1,4 @@
+import type { AgentAttribution } from "./agent-governance.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { dirname, join, relative } from "node:path";
@@ -466,6 +467,8 @@ export interface PrepareTaskContextInput {
   observeCodexOwner?: boolean;
   /** Shell lifecycle adapter: the task is closed only by its agent's explicit finish (see BeforeAgentTask.finishBy). */
   finishBy?: "agent";
+  /** Who is starting the task and how DevGuard knows it (agent-governance.ts); recorded on TASK_STARTED. */
+  agent?: AgentAttribution;
   /** The linked worktree the caller works in (see BeforeAgentTask.execution); absent = main working tree. */
   execution?: ExecutionWorktree;
 }
@@ -3239,7 +3242,7 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
       await ensureProjectLedger(root, current).catch(() => undefined);
       if (!isContinuing) {
         const continuesBy = current.sessionId ? (continuedGoal || continuesClosed ? "continue-request" as const : sameWorkstream ? "workstream" as const : undefined) : undefined;
-        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs, ownerThread: owner?.threadIdHash, ...(execution ? { execution: executionRecord(execution) } : {}) }).catch(() => undefined);
+        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs, ownerThread: owner?.threadIdHash, ...(execution ? { execution: executionRecord(execution) } : {}), ...(input.agent ? { agent: input.agent } : {}), ...(currentTask.finishBy ? { finishBy: currentTask.finishBy } : {}) }).catch(() => undefined);
       }
     }
     const verifiedState = await computeProjectState(root, execution
@@ -3565,7 +3568,7 @@ async function taskExplicitInputs(root: string, taskId: string | undefined): Pro
   return foldEvents(await readProjectEvents(root)).tasks.find((task) => task.taskId === taskId)?.explicitInputs ?? [];
 }
 
-async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[]; ownerThread?: string; execution?: ExecutionRecord }): Promise<void> {
+async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[]; ownerThread?: string; execution?: ExecutionRecord; agent?: AgentAttribution; finishBy?: "agent" }): Promise<void> {
   const folded = input.previousTaskId ? foldEvents(await readProjectEvents(root)) : undefined;
   const lineageId = input.previousTaskId ? folded?.tasks.find((task) => task.taskId === input.previousTaskId)?.lineageId ?? input.previousTaskId : input.taskId;
   await appendProjectEvents(root, [{
@@ -3579,7 +3582,9 @@ async function recordTaskStarted(root: string, input: { taskId: string; text: st
       ...(input.previousTaskId ? { continues: input.previousTaskId, continuesBy: input.continuesBy } : {}),
       ...(input.ownerThread ? { ownerThread: input.ownerThread } : {}),
       ...(input.explicitInputs?.length ? { explicitInputs: input.explicitInputs.slice(0, 30) } : {}),
-      ...(input.execution ? { execution: input.execution } : {})
+      ...(input.execution ? { execution: input.execution } : {}),
+      ...(input.agent ? { agent: input.agent } : {}),
+      ...(input.finishBy ? { finishBy: input.finishBy } : {})
     }
   }]);
 }

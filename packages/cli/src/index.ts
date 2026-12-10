@@ -22,7 +22,13 @@ import { runSetup } from "./setup.js";
 import { runSelf, runSelfCheck, runRecordDecision, runRecordOutcome, runRecordValidation } from "./self.js";
 import { runMcpServer } from "./mcp.js";
 import { runAgentCommand } from "./agent-lifecycle.js";
+import { runApproval, runPolicy } from "./governance-cli.js";
+import { runHook } from "./policy-hook.js";
+import { runRemote } from "./remote-mcp.js";
+import { runExternal } from "./external-adapters.js";
 import { runTaskAI } from "./task-ai.js";
+import { classifyTopLevel } from "./cli-dispatch.js";
+import { readOwnPackageVersion } from "./mcp.js";
 import { runTelemetry } from "./telemetry.js";
 import { runUpdate } from "./update.js";
 import { runWatch } from "./watch.js";
@@ -46,6 +52,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "--version" || command === "-v") {
+    console.log(await readOwnPackageVersion());
+    return;
+  }
+
   if (command === "--help-advanced") {
     printAdvancedHelp();
     return;
@@ -57,6 +68,15 @@ async function main(): Promise<void> {
     } else {
       printHelp();
     }
+    return;
+  }
+
+  // Decided before any I/O: a typo, a stray flag or a command line passed as
+  // one argument is a usage error that writes nothing, never a legacy task.
+  const decision = classifyTopLevel(process.argv.slice(2));
+  if (decision.kind === "error") {
+    process.stderr.write(`${decision.message}\n`);
+    process.exitCode = decision.exitCode;
     return;
   }
 
@@ -234,6 +254,31 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "approval") {
+    await runApproval(root, process.argv.slice(3));
+    return;
+  }
+
+  if (command === "policy") {
+    await runPolicy(root, process.argv.slice(3));
+    return;
+  }
+
+  if (command === "hook") {
+    await runHook(process.argv.slice(3));
+    return;
+  }
+
+  if (command === "remote") {
+    await runRemote(root, process.argv.slice(3));
+    return;
+  }
+
+  if (command === "external") {
+    await runExternal(root, process.argv.slice(3));
+    return;
+  }
+
   if (command === "record-validation") {
     await runRecordValidation(root, process.argv.slice(3));
     return;
@@ -249,13 +294,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (!command.startsWith("-")) {
-    await runSelf(root, process.argv.slice(2));
+  if (decision.kind === "legacy-task") {
+    await runSelf(root, decision.args);
     return;
   }
 
-  printHelp();
-  process.exitCode = 1;
+  // A command in TOP_LEVEL_COMMANDS without a branch above: a dispatch bug.
+  process.stderr.write(`dev-guard: ${command} is not dispatched. Nothing was run or written.\n`);
+  process.exitCode = 2;
 }
 
 function printHelp(): void {
@@ -358,7 +404,7 @@ All commands:
                   [--poll] [--include-lockfiles] [--compact|--ultra]
                   [--no-git-observer] [--git-poll-interval <s>]
   dev-guard dashboard [--port <port>] [--no-open]
-  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run]
+  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run] [--governance [--json]]
   dev-guard telemetry                 task event counts + drift telemetry summary
   dev-guard ledger [repair [--apply]] [--json]
                                       ledger generations, last rotation, read-only repair dry run
@@ -384,10 +430,27 @@ All commands:
                            [--blocked-on <text>] [--next-intent <text>] [--supersedes <id,...>] [--resolves <blk_id,...>]
   dev-guard record-decision --decision "<the user's decision>" [--scope <TASK|LINEAGE|PROJECT>]
                             [--supersedes <decisionId,...>] [--parks <blk_id,...>] [--verbatim]
-  dev-guard agent start --task "<request>" [--input <path>]... [--continue]
+  dev-guard agent start --task "<request>" [--input <path>]... [--continue | --takeover] [--agent-provider <name>] [--client <name>]
   dev-guard agent run [--task-id <id>] [--kind <TEST|BUILD|TYPECHECK|LINT|...>] [--name <name>] -- <command> [args...]
   dev-guard agent finish --status <PASS|FAIL|STOPPED|BLOCKED|UNKNOWN> [--task-id <id>] [--reason <text>]
                          [--blocked-on <text>] [--next-intent <text>] [--resolves <blk_id,...>]
+  dev-guard agent exec [--task-id <id>] [--approval <apr_id>] -- <command> [args...]
+                                      managed execution path: policy first, result recorded
+  dev-guard agent status [--json] [--no-desktop-commander]
+                                      agent sessions, capability, approvals, policy (read-only)
+  dev-guard agent heartbeat [--task-id <id>]
+  dev-guard policy show [--json] | dev-guard policy check -- <command>
+  dev-guard approval list [--all] [--json] | show <id> | grant <id> [--ttl <min>] [--uses <n>] | deny <id> [--reason <text>]
+                                      grant/deny only at your own terminal, never from an agent shell
+  dev-guard install-hooks --agent claude-policy
+  dev-guard install-hooks --agent desktop-commander [--uninstall]   (zsh shell guard for Desktop Commander's remote device)
+                                      opt-in: Claude Code's Bash tool asks the execution policy first
+  dev-guard remote serve [--port <n>] [--host <addr>] [--allow-non-loopback]
+  dev-guard remote token create --label <name> [--scope agent|read] [--ttl-days <n>] | list | revoke <id>
+  dev-guard remote stdio [--scope agent|read] [--label <name>]      (for a relay: tunnel-client --mcp-command)
+  dev-guard remote status [--json]
+  dev-guard external record --service <s> --action <a> --status <SUCCEEDED|FAILED|UNKNOWN> [--target <t>] [--ref <id>] [--detail <text>]
+  dev-guard external observe --adapter fixture --file <path> | dev-guard external adapters
 
 Commands:
   watch                   Start here: prepares the project when needed (first run), then monitors the AI coding session

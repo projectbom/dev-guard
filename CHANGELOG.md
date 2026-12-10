@@ -1,5 +1,18 @@
 # Changelog
 
+## DevGuard v0.14.0-rc.0 (release candidate, not published)
+
+`@dev-guard/cli` 0.14.0-rc.0 / `@dev-guard/core` 0.11.0 (unchanged). Universal agents and execution governance. Details, verification and limits: [docs/release-notes-v0.14.0.md](./docs/release-notes-v0.14.0.md) and [docs/universal-agents.md](./docs/universal-agents.md).
+
+- **Fix (P0): a mistyped command no longer runs the legacy task flow.** The legacy flow rewrites `.devguard/task.md`, `AI_CONTEXT.md` and the scan caches. A whole command line in one argument (zsh's unsplit `$c`) no longer runs it either. These are usage errors (exit 2) decided before any I/O: typos, unknown options, command-like single arguments, bare unknown words, stray arguments after fixed-argument commands, and unknown `agent` options. Read-only commands are tested to write nothing.
+- **Agent sessions, execution policy, approvals, Claude Code policy hook, remote MCP, external-service evidence and governance doctor.** See the release notes.
+- **Desktop Commander.**
+  - Work sessions derived read-only from its history, marked MANAGED / PARTIAL / UNMANAGED.
+  - An opt-in zsh shell guard (`install-hooks --agent desktop-commander`). It puts the remote device's commands through the policy before they run, and records activity and checks' exit codes on the remote agent's task. It runs through a slim hook entry and finds the remote task from the ledger's last 512 KB (full projection only as a fallback): about 135 ms per remote command on a 5.5 MB ledger, down from about 0.8 s.
+- **Concurrent agents.** `agent start` refuses to replace another agent's active task (`--continue` / `--takeover`) and warns about near-duplicate requests.
+- **Relay.** `remote stdio` serves the remote tool set for OpenAI Secure MCP Tunnel (`tunnel-client --mcp-command`).
+- **Also:** `--version`, dashboard control scope, and a dev-only end-to-end script (`packages/cli/scripts/e2e-universal-agents.mjs`).
+
 ## DevGuard v0.13.0
 
 `@dev-guard/cli` 0.13.0 / `@dev-guard/core` 0.11.0 (unchanged, not republished).

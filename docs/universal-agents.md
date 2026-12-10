@@ -1,0 +1,334 @@
+# Universal Agents and Execution Governance
+
+[English](../README.md) | [한국어](../README.ko.md)
+
+DevGuard keeps one project state for every AI agent that works on a project, on whatever device it runs: Codex and Claude Code locally, ChatGPT or Claude from the web or a phone through Desktop Commander, or an MCP client over HTTP. For commands that go through DevGuard's **managed execution path** it also applies an execution policy and asks the user to approve risky actions.
+
+This page says what each connection can and cannot do. Wherever DevGuard cannot observe or control something, this page says so.
+
+## Architecture
+
+```text
+AI agents (Codex, Claude Code, ChatGPT/Claude via Desktop Commander, MCP over HTTP or a relay)
+    |
+Connections:  stdio MCP  |  `dev-guard agent …` shell bridge  |  Desktop Commander shell guard (opt-in)
+              |  remote MCP (Streamable HTTP)  |  `remote stdio` behind a relay (OpenAI Secure MCP Tunnel)
+    |
+Agent lifecycle (agent-lifecycle.ts) — one start / validate / finish rule set for all channels
+    |
+Managed execution path (agent-gateway.ts, policy.ts, governance.ts) — policy, approvals
+    |
+Project ledger (.devguard/events/task-events.jsonl) — the only state store
+    |
+Verified Project State · Handoff · Quality Report · Dashboard · `dev-guard agent status`
+```
+
+Nothing replaces the existing CLI, MCP server, watch or dashboard. New facts are additional ledger events (`AGENT_ACTIVITY`, `POLICY_DECISION`, `APPROVAL_REQUESTED|GRANTED|DENIED|USED`, `EXTERNAL_ACTIVITY`) folded into `FoldedState.agents`. Older builds skip these events. No database, server or API key is added.
+
+## Agent sessions
+
+A session is one agent's work on one DevGuard task: `sessionId` = the task id, `continuationId` = the task it continues. Its status is **derived** from the ledger every time, never stored, so restarting watch, the MCP server or the remote endpoint loses nothing.
+
+| Status | Meaning |
+| --- | --- |
+| `RUNNING` | open, activity within the last 30 minutes |
+| `VALIDATING` | a check started through `dev-guard agent run` has not ended |
+| `WAITING_APPROVAL` | an approval request for this task waits for the user |
+| `DISCONNECTED` | the remote MCP connection closed while the task was open (not completed) |
+| `INTERRUPTED` | an agent-finished task with no activity for 30 min, or left open when another task started (not completed) |
+| `COMPLETED` / `BLOCKED` | closed; the outcome is the agent's report |
+| `UNKNOWN` | open, no recent activity, closes on its Stop hook / watch auto-finalize |
+
+Who the agent is, and how DevGuard knows it, is recorded on `TASK_STARTED.agent`:
+
+| Field | Source |
+| --- | --- |
+| `transport` | OBSERVED: `mcp-stdio`, `mcp-http`, `cli`, or `cli-desktop-commander-remote` (the shell carries `DC_REMOTE_DEVICE=true`, which Desktop Commander's remote device sets) |
+| `provider` | OBSERVED from `CODEX_THREAD_ID` / `CLAUDE_CODE_SESSION_ID` / `CLAUDECODE`; otherwise AGENT_REPORTED (`--agent-provider`, MCP `clientInfo`); otherwise `unknown` / UNKNOWN |
+| `client` | MCP `clientInfo.name` (AGENT_REPORTED: it is what the client says), or `--client` |
+| `credential` | remote MCP only: the label of the credential the request authenticated with |
+
+DevGuard never guesses the agent from file changes. Desktop Commander does not tell a command which AI client called it, so ChatGPT and Claude through Desktop Commander are `unknown` unless the agent reports itself.
+
+DevGuard keeps **one current task per project**. What that means when agents change or overlap:
+
+- **Sequential handoff** (Codex → ChatGPT → Claude Code). The next agent's start returns the previous task's outcome, next intent and checks in `state`. `dev-guard agent start --continue --task "…"` continues the same open task instead of starting a new one.
+- **Overlap is refused, not silent.** `dev-guard agent start` refuses with `active_session_conflict` (exit 2, nothing recorded) when another agent's task is still active: activity within 30 minutes, and a different transport/provider than this shell. An agent that ran this task's checks or commands counts as working on it, whichever channel started it. The refusal names the active task. `--continue` takes that task over as a handoff. `--takeover` starts new work and leaves the other task unfinished, and the payload says which task was left. The managed instructions tell the agent to let the user decide.
+- **Near-duplicate requests.** A start whose request shares at least 80 % of its words with one of the last 8 tasks gets a `duplicateWarning`.
+- **Interrupted sessions.** They stay open as `INTERRUPTED` or `DISCONNECTED`, never completed. `agent start --continue` resumes them from the same working tree.
+- **What is not separated.** MCP `prepare_task_context` is not refused (its schema is unchanged); concurrency there is reported by `agent status` and the dashboard. Files that two concurrent agents change are not attributed per agent.
+
+## Capability by connection
+
+`FULL` · `PARTIAL` · `UNAVAILABLE` · `UNKNOWN`. Execution control is never `FULL`: no managed path covers an agent's own edits.
+
+| Connection | Detection | Context | Session tracking | Execution control (guard/strict) | External verification |
+| --- | --- | --- | --- | --- | --- |
+| Codex CLI / Desktop (stdio MCP) | FULL with watch | FULL | FULL with a verified Stop hook, else PARTIAL | UNAVAILABLE (Codex's own shell is not hooked) | UNAVAILABLE |
+| Claude Code (stdio MCP) | FULL with watch | FULL | FULL with a verified Stop hook, else PARTIAL | PARTIAL with `install-hooks --agent claude-policy` (Bash tool only) | UNAVAILABLE |
+| ChatGPT / Claude web or mobile via Desktop Commander remote | PARTIAL with watch (edits seen, author not); Desktop Commander history gives work sessions and written files | FULL via `dev-guard agent start` | PARTIAL: explicit start/finish; with the shell guard, activity and checks' exit codes are recorded automatically | PARTIAL: `dev-guard agent exec|run`, and with the shell guard every zsh `start_process` command; never its file tools | PARTIAL (managed commands' exit codes) |
+| Remote MCP over HTTP (`dev-guard remote serve`) | PARTIAL with watch | FULL | PARTIAL (finish_task, disconnect recorded) | UNAVAILABLE (no execution tool by design) | UNAVAILABLE |
+| Relay, e.g. OpenAI Secure MCP Tunnel (`dev-guard remote stdio`) | PARTIAL with watch | FULL | PARTIAL (finish_task, disconnect recorded) | UNAVAILABLE (no execution tool by design) | UNAVAILABLE |
+| Anything else (IDE edits, other tools) | FULL with watch | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE |
+
+## Desktop Commander bridge (ChatGPT / Claude from web or phone)
+
+Works today without an API key or a public endpoint. The agent runs DevGuard in the shell that Desktop Commander gives it:
+
+```bash
+dev-guard agent start --task "<the user's request>" [--agent-provider openai --client chatgpt-mobile]
+dev-guard agent run --task-id <id> --kind TEST -- pnpm test          # check: exit code OBSERVED
+dev-guard agent exec --task-id <id> -- git push origin feature        # action: policy, then recorded
+dev-guard agent heartbeat --task-id <id>                              # optional, rate-limited
+dev-guard agent finish --task-id <id> --status PASS --reason "…"
+dev-guard agent status                                                # who is working, approvals, policy
+```
+
+The managed instructions in `AGENTS.md` / `CLAUDE.md` describe this flow. ChatGPT has no documented automatic discovery of `AGENTS.md`, so tell it to follow the file (for example in a ChatGPT Project instruction).
+
+### What Desktop Commander offers to integrate with
+
+Checked against Desktop Commander 0.3.4's source:
+
+- **No hook or plugin API.** DevGuard never modifies its installation or configuration.
+- **The remote marker.** Its remote device starts the MCP server with `DC_REMOTE_DEVICE=true`, which every shell it spawns inherits.
+- **How commands run.** `start_process` runs `<shell> -l -c '<command>'`, by default with the configured `defaultShell` (zsh on macOS).
+- **The client is not recorded.** It receives the remote caller's client in `_meta.clientInfo` (for example `openai-mcp`, `claude-ai`) but sends that only to its own telemetry. `~/.claude-server-commander/tool-history.jsonl` has timestamp, tool, arguments and a capped output: not the client, and not whether the call was remote.
+- **`blockedCommands`.** This is Desktop Commander's own control. It matches whole programs, so it cannot single out `git push --force`.
+
+### Automatic: Desktop Commander work sessions (read-only)
+
+DevGuard reads that history file read-only. Without any agent cooperation, `dev-guard agent status`, `doctor --governance` and the dashboard report:
+
+- the project's Desktop Commander calls in the last 7 days, how many went through DevGuard, and how many were file writes;
+- work sessions: calls grouped with a 30-minute gap, each with its commands, checks, file writes and the project-relative files written (at most 12).
+
+Each session is marked against the ledger:
+
+- `MANAGED`: all calls went through DevGuard.
+- `PARTIAL`: some did, or a DevGuard task started from a Desktop Commander remote shell was active during the session.
+- `UNMANAGED`: neither.
+
+Command text and file contents never leave the reader. The author stays UNKNOWN.
+
+### Opt-in: the Desktop Commander shell guard
+
+```bash
+dev-guard install-hooks --agent desktop-commander              # from your own terminal
+dev-guard install-hooks --agent desktop-commander --uninstall
+```
+
+This adds one marked block to `${ZDOTDIR:-$HOME}/.zshenv` and backs up the previous file next to it. The block acts only in a `zsh -c` shell that carries `DC_REMOTE_DEVICE=true`, so your own terminals, IDEs and other tools are untouched. There it hands `$ZSH_EXECUTION_STRING`, the whole command, to DevGuard's slim hook entry (`dist/dc-shell-hook.js start`, the same as `dev-guard hook dc-shell start` without loading the whole CLI) **before the command runs**:
+
+- **Outside a DevGuard project**, judged by the command's leading `cd` or the shell's directory, nothing happens. A `dev-guard …` command is not evaluated twice.
+- **The project's execution policy applies.** Observe records risky commands and warns on stderr. Guard and strict hold a command that needs approval: the shell exits 3 before the command runs, and Desktop Commander shows the agent the refusal JSON with the `apr_…` id. The user approves in their own terminal, and the identical command then runs.
+- **When the remote agent has an open task** (`dev-guard agent start` from Desktop Commander), activity is recorded on it automatically. A check whose exit status is its own (the last top-level command is a test/build/typecheck/lint, not piped) gets that exit code recorded by an EXIT trap as an `OBSERVED` validation. Another agent's open task is never borrowed.
+- **Failure handling.** An internal error lets the command run and says so on stderr. A broken guard must not lock you out of your machine.
+- **Cost.** About 135 ms per Desktop Commander remote command on a large project (5.5 MB ledger), measured; a recognised check adds one more call when it ends. The guard reads only the last 512 KB of the ledger to find the remote task, and reads the full projection only when the task started earlier than that. Non-Desktop-Commander shells: none measurable. A block installed by an earlier build calls `dev-guard hook dc-shell`, which still works; run `install-hooks --agent desktop-commander` again to switch it to the faster entry.
+
+It does **not** cover:
+
+- Desktop Commander's file tools (`write_file`, `edit_block`, `move_file`);
+- a `shell` other than zsh passed to `start_process`;
+- input sent to a running process (`interact_with_process`);
+- anyone who edits `~/.zshenv`.
+
+It is a guard rail for an agent's ordinary tool use, not a sandbox. On the dogfood project, every one of 357 Desktop Commander `start_process` calls in its history used the default zsh shell; 9 calls were `write_file`.
+
+## Execution policy
+
+`.devguard/config.json` → `policy`. Change it only from your own terminal. `config set policy.*` is refused in a shell that carries an agent marker.
+
+```bash
+dev-guard config set policy.mode guard          # observe (default) | guard | strict
+dev-guard config set policy.protectedBranches main,production
+dev-guard config set policy.block GIT_FORCE_PUSH
+dev-guard policy show
+dev-guard policy check -- git push --force      # dry run
+```
+
+| Mode | What it does |
+| --- | --- |
+| `observe` | Records and warns about risky commands on the managed path. Never stops anything. |
+| `guard` | On the managed path, a command classified as `GIT_FORCE_PUSH`, `PROTECTED_BRANCH_PUSH`, `MASS_DELETE`, `OUTSIDE_PROJECT_WRITE`, `DB_MIGRATION`, `PRODUCTION_DB`, `PRODUCTION_DEPLOY`, `PACKAGE_PUBLISH`, `IAM_CHANGE`, `SECRET_CHANGE`, `INFRA_CHANGE`, `SERVICE_SHUTDOWN` or `TRAFFIC_CHANGE` waits for an approval. `policy.block` actions are refused. |
+| `strict` | As guard, and entry commands not on `policy.allow`, `UNVERIFIABLE` commands (inline code, `eval`, command substitution, variables as commands or paths) and outside-project writes need approval. |
+
+Ordinary edits, builds and tests never need approval.
+
+**How classification works.** Classification is deterministic and no model is asked. DevGuard parses shell text (quotes, `;` `&&` `||` `|`, redirects, `cd`). It follows `npm/pnpm/yarn/bun run <script>` into `package.json` and reads local shell scripts. It resolves write targets through symlinks and `..`, and asks Git for the current branch. It recognises the CLIs of git, Vercel, Netlify, Firebase, Supabase, Prisma and other migration tools, gcloud, aws, az, gh, Terraform, Pulumi, Kubernetes, Helm, Fly, Railway, Wrangler and Heroku.
+
+What it cannot see inside, it marks `UNVERIFIABLE` rather than assume safe. Pattern classification is not a security boundary: code a command runs (a Node script, a Makefile target, a subprocess) can do things its command line does not show.
+
+**What the policy does not control, in any mode.** `dev-guard policy show`, `agent status`, doctor and the dashboard say this every time:
+
+- the agent's own shell tool (Codex or Claude Code Bash, Desktop Commander `start_process`), unless the command goes through `dev-guard agent exec|run`, or, for Claude Code, through the opt-in PreToolUse hook
+- editor and file-tool writes (`apply_patch`, Edit/Write, Desktop Commander `write_file`)
+- service consoles, other MCP servers, and API tokens used outside DevGuard
+
+Real enforcement against those needs the service's own controls: protected branches, deploy approvals, restricted service accounts, a sandbox.
+
+### Claude Code policy hook (opt-in)
+
+```bash
+dev-guard install-hooks --agent claude-policy
+```
+
+This installs a `PreToolUse` hook for Claude Code's Bash tool:
+
+- **observe:** says nothing.
+- **guard:** a command that needs approval gets `ask`, so Claude Code's own permission prompt asks you.
+- **strict:** such a command gets `deny` until a DevGuard approval exists for exactly that command.
+- **policy.block:** `deny`.
+
+The hook never sees Edit/Write or MCP tools.
+
+## Approvals
+
+```bash
+dev-guard approval list
+dev-guard approval grant apr_…  [--ttl 30] [--uses 1]     # in YOUR terminal
+dev-guard approval deny  apr_…  [--reason "…"]
+```
+
+- **Binding.** An approval binds to the project, the task, the exact argv, the working directory and worktree, and every package-script body or shell file the decision read. Changing any of them needs a new approval.
+- **Lifetime.** It is valid until it expires (default 30 min) and for at most `maxUses` uses (default 1). A pending request expires after 24 h.
+- **Use.** Uses are counted under a project lock. Two concurrent runs never both use a single-use approval.
+- **Refusals.** DevGuard refuses with exit code 3 and a JSON `refused` reason for each of these cases: expired, used up, denied, mismatched (`--approval` for another command), or approval still pending.
+- **Who can grant.** Only a person at an interactive terminal (stdin and stdout are TTYs), in a shell without agent markers (`CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDECODE`, `DC_REMOTE_DEVICE`, …). The grant is recorded as `USER_DECISION` with the OS account name. An agent's own report never counts as approval.
+- **Dashboard.** It shows approvals but cannot grant them: any local process, an agent included, can POST to localhost.
+- **Limit.** These checks stop an agent's ordinary tool use. They do not stop a hostile process running as the same OS user, which can forge a terminal or edit `.devguard/config.json`. Run untrusted agents in a sandbox.
+
+## Remote MCP (Streamable HTTP)
+
+```bash
+dev-guard remote token create --label phone [--scope agent|read] [--ttl-days 30]   # token shown once
+dev-guard remote serve [--port 8787]                                               # 127.0.0.1 only
+dev-guard remote status
+dev-guard remote token revoke phone
+```
+
+- **Off by default.** It is on only while `remote serve` runs.
+- **Loopback only.** It binds to `127.0.0.1` unless you pass `--allow-non-loopback`. DevGuard provides no TLS and opens no public endpoint.
+- **Credentials.** Bearer credentials are per project. Only their SHA-256 is stored, in `.devguard/remote/tokens.json` (mode 0600). They are checked in constant time on every request, so expiry and revocation apply from the next request. An MCP session stays bound to the credential that opened it.
+- **DNS rebinding.** `Host` and `Origin` are validated on every request: unknown Host → 421, foreign Origin → 403. The [MCP transport spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) requires this.
+- **Tools.** A credential gets the four DevGuard tools plus `session_status` and `finish_task`. A `read` credential gets `session_status` only. No tool runs commands or touches files outside `.devguard`.
+- **Task lifecycle.** A task started remotely is closed only by `finish_task` from the same credential. A dropped connection records `DISCONNECTED` and leaves the task open.
+
+**Which clients can use it**, per their official documentation:
+
+| Client | Status |
+| --- | --- |
+| Claude Code, Codex, MCP SDK clients | Can send a bearer header to a reachable URL. Tested here with the MCP SDK client only. |
+| Claude web, desktop or mobile custom connectors | Support static `Authorization` headers, but the server must be reachable from Anthropic's network over HTTPS ([Claude connector authentication](https://claude.com/docs/connectors/building/authentication)). That means your own TLS tunnel plus `--allow-non-loopback --public-host <name>`. Not tested with a real Claude client. |
+| ChatGPT (web) custom MCP server | Supports SSE and Streamable HTTP. Authentication: "OAuth", "No authentication", or "OAuth or no authentication". It cannot present custom API keys or bearer tokens, and has no client-credentials grant ([custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server), [auth](https://developers.openai.com/plugins/build/auth)). DevGuard's bearer-protected endpoint is therefore **not usable from ChatGPT**, and DevGuard will not run an unauthenticated public endpoint. Use the Desktop Commander bridge, or the tunnel below. |
+| ChatGPT / Codex / Responses API through **OpenAI Secure MCP Tunnel** | OpenAI's `tunnel-client` runs on your machine and connects outbound only to `api.openai.com`; no inbound port and no public URL ([Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)). It can start a local stdio server: `tunnel-client run --mcp-command "dev-guard remote stdio"`. It needs an OpenAI Platform organization tunnel (Tunnels Read + Manage to create, Read + Use to run), a runtime key for `tunnel-client`, and the tunnel associated with your ChatGPT workspace. The pages read on 2026-12-10 state no plan list, regions or price. Public plugins are not supported through a tunnel. **Implemented on DevGuard's side (`remote stdio`), tested with an MCP SDK client only; not tested through a real tunnel.** |
+
+### Connecting ChatGPT: the three ways
+
+| | A. Desktop Commander bridge | B. Custom MCP server + HTTPS + OAuth 2.1 | C. Secure MCP Tunnel |
+| --- | --- | --- | --- |
+| What runs on your machine | Desktop Commander remote device (already installed) | DevGuard endpoint + an authorization server + a public HTTPS reverse proxy | `tunnel-client` + `dev-guard remote stdio` |
+| Public endpoint | none (Desktop Commander's relay) | yes, yours | none (outbound to OpenAI only) |
+| Account setup | Desktop Commander account | an identity provider, client registration (CIMD or DCR), and the ChatGPT redirect URI | OpenAI Platform org tunnel + RBAC roles + a runtime key + workspace association |
+| DevGuard tools | via `dev-guard agent …` in the shell | DevGuard MCP tools | DevGuard MCP tools (no execution tool) |
+| Execution control | policy on `agent exec|run`, and on every zsh command with the shell guard | none: no execution tool | none: no execution tool |
+| Status in 0.14.0-rc.0 | works; DC server path tested end to end | **not implemented** | DevGuard side implemented; real tunnel **not tested** |
+
+Recommendation:
+
+- **A** for work today, with the shell guard if ChatGPT runs commands on this machine.
+- **C** when ChatGPT should read DevGuard state directly without a public endpoint, and your account can create tunnels.
+- **B** is not worth building for a local-first tool: it needs a public HTTPS server and an identity provider, which DevGuard will not run for you.
+
+### OAuth design (not implemented)
+
+What a ChatGPT-compatible remote endpoint would need:
+
+- an HTTPS endpoint the user owns, such as a tunnel
+- Protected Resource Metadata pointing at an authorization server
+- authorization code with PKCE (S256), and client registration by DCR or CIMD
+- allowlisting ChatGPT's redirect URI as shown in its connector settings (`https://chatgpt.com/connector_platform_oauth_redirect`, or a per-connector `…/connector/oauth/{id}`). Claude's is `https://claude.ai/api/mcp/auth_callback`.
+- short-lived access tokens bound to one project, refresh and revocation
+- a consent page that only a person at the machine can approve
+
+ChatGPT's specifics (from the auth page, read 2026-12-10):
+
+- **Discovery.** Protected Resource Metadata at `/.well-known/oauth-protected-resource`, or in `WWW-Authenticate`. The authorization server publishes RFC 8414 or OIDC discovery with `code_challenge_methods_supported: ["S256"]`.
+- **Client registration.**
+  - CIMD is preferred: `client_id` is an HTTPS document such as `https://chatgpt.com/oauth/client.json`, with token endpoint auth `none` or `private_key_jwt`.
+  - DCR (`registration_endpoint`) and predefined clients also work.
+- **Tokens.** ChatGPT sends `resource=` on the authorization and token requests. The server must check the token audience and scopes and answer 401 with `WWW-Authenticate` otherwise.
+- **Redirect URI.** It is `https://chatgpt.com/connector_platform_oauth_redirect` when the authorization server supports RFC 9207 `iss`, else `https://chatgpt.com/connector/oauth/{callback_id}`.
+
+The authorization server should be an existing, maintained identity provider, not one DevGuard writes. This needs account-level setup, a public endpoint and a consent flow, which DevGuard will not create on its own. It stays a separate step. The tunnel (C) avoids it.
+
+### `dev-guard remote stdio` (for a relay)
+
+```bash
+tunnel-client run --mcp-command "dev-guard remote stdio --label openai-tunnel [--scope read]"
+```
+
+- **Tools.** It serves the remote tool set (the four DevGuard tools plus `session_status` and `finish_task`; `read` scope: `session_status` only) on stdin/stdout.
+- **Access.** It opens no port and checks no token: **who can reach it is decided by the relay** (the tunnel's runtime key, its workspace association and that workspace's permissions).
+- **Attribution.** Tasks are recorded with transport `mcp-tunnel`, the client's self-reported name, and the label as their credential. Only `finish_task` over the same label closes them. A closed relay session is recorded as `DISCONNECTED`.
+- **Terminal use.** It refuses to start from an interactive terminal.
+
+## External services
+
+```bash
+dev-guard external adapters
+dev-guard external record --service supabase --action migration --status SUCCEEDED    # AGENT_REPORTED
+dev-guard external observe --adapter fixture --file observations.json                  # API_OBSERVED
+```
+
+| Evidence | Meaning |
+| --- | --- |
+| `CONTROLLED` | Ran through `dev-guard agent exec`: the command and its exit code were observed. The service's resulting state was not. |
+| `API_OBSERVED` | An adapter read the service's own API or audit log. Only the `fixture` test adapter exists; GitHub, Vercel, Supabase and Google Cloud are listed as `PLANNED`. |
+| `AGENT_REPORTED` | The agent's word. |
+| `NOT_OBSERVABLE` | DevGuard can neither observe nor control the change. |
+
+Every record is a fact about a moment, never shown as current. DevGuard cannot block a change made through a console, another MCP server or a token used elsewhere.
+
+## CLI argument safety
+
+Before 0.14, any first argument that was not a known command ran the legacy natural-language task flow, which rewrites `.devguard/task.md`, `AI_CONTEXT.md` and the scan caches. A typo (`dev-guard agnet status`) or a whole command line passed as one argument did this too. zsh does not word-split `$c`, so `dev-guard $c` with `c="agent status --json"` passes one argument. That happened on a real project. Now, before any I/O, the following are a usage error (exit 2, `Nothing was run or written`):
+
+- a reserved command's near miss, with a suggestion;
+- an unknown option;
+- a multi-word single argument that starts with a command word or contains a flag (with the zsh/bash array fix printed);
+- a bare unknown word;
+- unexpected arguments after `init`, `reset`, `done`, `status`, `check`, `update`, `handoff`, `knowledge`, `telemetry` and `self-check`;
+- unknown `dev-guard agent …` options.
+
+A request such as `dev-guard "add a login page"` still runs the legacy flow. `dev-guard self "<request>"` is the explicit form for any text.
+
+## Diagnostics
+
+```bash
+dev-guard doctor --governance [--json]
+```
+
+This reports:
+
+- whether watch is running
+- local MCP registration (Claude, Codex)
+- remote endpoint and credential state (OAuth is shown as not implemented)
+- Desktop Commander history and its remote-device process
+- sessions, concurrent activity, and approvals waiting
+- policy mode and where it is enforced
+- Stop hooks
+- execution paths DevGuard does not control
+
+Plain `dev-guard doctor` includes the same section.
+
+## Security notes
+
+- No network request is made by default.
+- No AI API key is needed.
+- Secrets are redacted before anything is recorded: secret-named flags and `KEY=VALUE` pairs, URL credentials, bearer tokens, and common token shapes.
+- Project isolation:
+  - Remote credentials are per project and bound to the project's real path.
+  - MCP `projectRoot` / `workingDirectory` must stay inside the served project.
+  - Policy write targets are resolved through symlinks.
+- The dashboard stays on localhost.

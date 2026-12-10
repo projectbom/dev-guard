@@ -1,6 +1,7 @@
 import { defaultConfig, type AIProviderName, type DevGuardConfig } from "@dev-guard/core";
 import { fromRoot, readJsonFile, writeTextFile } from "./fs.js";
 import { loadConfig, printConfigSummary, writeConfigValue } from "./config.js";
+import { assertPolicyChangeAllowed } from "./governance-cli.js";
 
 interface ConfigureAIOptions {
   provider: AIProviderName;
@@ -20,9 +21,14 @@ export async function runConfigure(root: string, args: string[]): Promise<void> 
         "Locale key: locale\n" +
         "Watch keys: watch.dashboard  watch.autoComplete  watch.autoCompleteDelay\n" +
         "            watch.stableAfter  watch.poll  watch.depth  watch.compact  watch.includeLockfiles\n" +
-        "            watch.exclude  (comma-separated project-relative paths; none clears)"
+        "            watch.exclude  (comma-separated project-relative paths; none clears)\n" +
+        "Policy keys: policy.mode (observe|guard|strict)  policy.protectedBranches  policy.requireApproval  policy.block\n" +
+        "            policy.massDeleteThreshold  policy.allow  policy.writableOutside  policy.approvalTtlMinutes  policy.approvalMaxUses\n" +
+        "Remote keys: remote.host  remote.port  remote.allowedOrigins"
       );
     }
+    // An agent must not lower the policy (or open the remote endpoint) it runs under.
+    if (key.startsWith("policy.") || key.startsWith("remote.")) assertPolicyChangeAllowed(process.env);
     const next = await writeConfigValue(root, key, value);
     console.log("dev-guard config set");
     if (key === "openaiApiKey" || key === "openai.apiKey" || key === "ai.apiKey") {

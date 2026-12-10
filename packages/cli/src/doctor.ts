@@ -1,4 +1,5 @@
 import { constants } from "node:fs";
+import { collectGovernanceDiagnostics, printGovernanceDiagnostics } from "./governance-doctor.js";
 import { access, stat } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { loadConfig, resolveAIAssistOptIn } from "./config.js";
@@ -28,6 +29,12 @@ export async function runDoctor(root: string, args: string[] = []): Promise<void
   }
   if (args.includes("--hooks")) {
     await runHookDoctor(root, { dryRun: args.includes("--dry-run") });
+    return;
+  }
+  if (args.includes("--governance") || args.includes("--remote")) {
+    const diag = await collectGovernanceDiagnostics(root);
+    if (args.includes("--json")) process.stdout.write(`${JSON.stringify(diag)}\n`);
+    else printGovernanceDiagnostics(diag);
     return;
   }
 
@@ -114,6 +121,13 @@ export async function runDoctor(root: string, args: string[] = []): Promise<void
   console.log(`Next: ${baseline ? "run dev-guard check --local before commit" : "create an initial git commit to reduce noisy untracked output"}`);
   console.log(`Hook Next: ${expectedHookNextStep(hookStatus, runtime.pendingChangedFiles.length, runtime.lastStatus)}`);
   console.log("");
+  if (initialized) {
+    const governance = await collectGovernanceDiagnostics(root).catch(() => undefined);
+    if (governance) {
+      printGovernanceDiagnostics(governance);
+      console.log("");
+    }
+  }
   await printAgentStrategies(root);
 }
 

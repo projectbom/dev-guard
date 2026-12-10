@@ -1,0 +1,140 @@
+import { realpath } from "node:fs/promises";
+import { createInterface } from "node:readline/promises";
+import { resolve } from "node:path";
+import { approvalState } from "./agent-governance.js";
+import { resolveExecutionContext } from "./execution-worktree.js";
+import { agentShellMarkers, ApprovalError, approvalViews, denyApproval, grantApproval, loadPolicy, readFolded } from "./governance.js";
+import { evaluateCommand, uncontrolledPaths } from "./policy.js";
+import { readRuntimeState, resolveCurrentTaskState } from "./runtime-state.js";
+
+async function projectRoot(root: string): Promise<{ project: string; tree: string; worktreeKey?: string }> {
+  const context = await resolveExecutionContext(resolve(root)).catch(() => undefined);
+  if (!context) throw new Error(`${resolve(root)} is not inside a DevGuard project.`);
+  return { project: context.projectRoot, tree: context.execution?.absPath ?? context.projectRoot, ...(context.execution ? { worktreeKey: context.execution.key } : {}) };
+}
+
+function interactive(): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+async function ask(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await rl.question(question);
+  } finally {
+    rl.close();
+  }
+}
+
+/** `dev-guard approval list|grant|deny|show`. */
+export async function runApproval(root: string, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  try {
+    const { project } = await projectRoot(root);
+    if (!sub || sub === "list") {
+      const folded = await readFolded(project);
+      const views = approvalViews(folded.agents?.approvals ?? []).reverse();
+      const shown = rest.includes("--all") ? views : views.filter((view) => view.state === "PENDING" || view.state === "GRANTED");
+      if (rest.includes("--json") || !process.stdout.isTTY) {
+        process.stdout.write(`${JSON.stringify({ approvals: shown, total: views.length })}\n`);
+        return;
+      }
+      if (shown.length === 0) {
+        console.log(`No ${rest.includes("--all") ? "" : "pending or active "}approvals.${views.length ? ` (${views.length} settled: --all)` : ""}`);
+        return;
+      }
+      for (const view of shown) {
+        console.log(`${view.approvalId}  ${view.state}${view.state === "GRANTED" ? ` (${view.uses}/${view.maxUses} used, until ${view.expiresAt})` : view.state === "PENDING" ? ` (asks until ${view.expiresAt})` : ""}`);
+        console.log(`  ${view.actions.join(", ")}${view.target ? ` → ${view.target}` : ""}`);
+        console.log(`  ${view.command}  [${view.worktree ? `${view.worktree}:` : ""}${view.cwd}]${view.taskId ? `  task ${view.taskId}` : ""}`);
+        if (view.state === "PENDING") console.log(`  → dev-guard approval grant ${view.approvalId}   |   dev-guard approval deny ${view.approvalId}`);
+      }
+      return;
+    }
+    if (sub === "show") {
+      const id = rest[0];
+      const approval = (await readFolded(project)).agents?.approvals.find((entry) => entry.approvalId === id);
+      if (!approval) throw new ApprovalError(`No approval ${id ?? "(none given)"} in this project.`, "unknown");
+      process.stdout.write(`${JSON.stringify({ ...approvalViews([approval])[0], reasons: undefined, candidateHash: approval.candidateHash, state: approvalState(approval) })}\n`);
+      return;
+    }
+    if (sub === "grant") {
+      const id = rest.find((arg) => !arg.startsWith("--"));
+      if (!id) throw new ApprovalError("Usage: dev-guard approval grant <apr_id> [--ttl <minutes>] [--uses <n>]", "usage");
+      const ttl = numberFlag(rest, "--ttl");
+      const uses = numberFlag(rest, "--uses");
+      const granted = await grantApproval(project, { approvalId: id, ...(ttl !== undefined ? { ttlMinutes: ttl } : {}), ...(uses !== undefined ? { maxUses: uses } : {}), interactive: interactive(), env: process.env, confirm: ask });
+      console.log(`Approved ${granted.approvalId}: ${granted.granted?.maxUses} use(s) until ${granted.granted?.expiresAt}. The agent can now run exactly that command again.`);
+      return;
+    }
+    if (sub === "deny") {
+      const id = rest.find((arg) => !arg.startsWith("--"));
+      if (!id) throw new ApprovalError("Usage: dev-guard approval deny <apr_id> [--reason <text>]", "usage");
+      const reasonIndex = rest.indexOf("--reason");
+      await denyApproval(project, { approvalId: id, ...(reasonIndex !== -1 && rest[reasonIndex + 1] ? { reason: rest[reasonIndex + 1] } : {}), interactive: interactive(), env: process.env });
+      console.log(`Denied ${id}. The agent is told not to retry it.`);
+      return;
+    }
+    throw new ApprovalError(`Unknown subcommand: ${sub}. Use: dev-guard approval list|show|grant|deny`, "usage");
+  } catch (error) {
+    process.stderr.write(`dev-guard approval: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = error instanceof ApprovalError && error.code === "declined" ? 1 : 2;
+  }
+}
+
+function numberFlag(args: readonly string[], flag: string): number | undefined {
+  const index = args.indexOf(flag);
+  if (index === -1) return undefined;
+  const value = Number(args[index + 1]);
+  if (!Number.isFinite(value) || value <= 0) throw new ApprovalError(`${flag} needs a positive number.`, "usage");
+  return value;
+}
+
+/** `dev-guard policy show|check -- <command>` — read-only. */
+export async function runPolicy(root: string, args: string[]): Promise<void> {
+  const [sub] = args;
+  const { project, tree, worktreeKey } = await projectRoot(root);
+  const policy = await loadPolicy(project);
+  if (!sub || sub === "show") {
+    const view = {
+      mode: policy.mode,
+      enforcement: policy.mode === "observe" ? "none — commands are recorded and warned about, never stopped" : "only for commands run through `dev-guard agent exec|run` (and Claude Code's Bash tool when the policy hook is installed)",
+      requireApproval: policy.requireApproval,
+      block: policy.block,
+      protectedBranches: policy.protectedBranches,
+      massDeleteThreshold: policy.massDeleteThreshold,
+      ...(policy.mode === "strict" ? { allow: policy.allow } : {}),
+      approvals: { ttlMinutes: policy.approvalTtlMinutes, maxUses: policy.approvalMaxUses, grantedBy: "a person at a local terminal: `dev-guard approval grant <id>`" },
+      uncontrolled: uncontrolledPaths(policy.mode)
+    };
+    if (args.includes("--json") || !process.stdout.isTTY) {
+      process.stdout.write(`${JSON.stringify(view)}\n`);
+      return;
+    }
+    console.log(`Execution policy: ${view.mode}`);
+    console.log(`  enforced: ${view.enforcement}`);
+    console.log(`  approval needed for: ${view.requireApproval.join(", ") || "(none)"}`);
+    if (view.block.length) console.log(`  always blocked: ${view.block.join(", ")}`);
+    console.log(`  protected branches: ${view.protectedBranches.join(", ")}`);
+    console.log("  NOT controlled:");
+    for (const line of view.uncontrolled) console.log(`    - ${line}`);
+    return;
+  }
+  if (sub === "check") {
+    const separator = args.indexOf("--");
+    if (separator === -1 || separator === args.length - 1) throw new Error("Usage: dev-guard policy check -- <command> [args...]");
+    const cwd = await realpath(resolve(root)).catch(() => resolve(root));
+    const runtime = await readRuntimeState(project);
+    const open = (await resolveCurrentTaskState(project, runtime)).open;
+    const evaluation = await evaluateCommand({ argv: args.slice(separator + 1), treeRoot: await realpath(tree).catch(() => tree), cwd, projectRoot: project, ...(worktreeKey ? { worktreeKey } : {}), ...(open && runtime.sessionId ? { taskId: runtime.sessionId } : {}), policy });
+    process.stdout.write(`${JSON.stringify({ mode: evaluation.mode, verdict: evaluation.verdict, actions: evaluation.actions, needsApproval: evaluation.needsApproval, blocked: evaluation.blocked, note: "dry run — nothing was run or recorded" })}\n`);
+    return;
+  }
+  throw new Error(`Unknown subcommand: ${sub}. Use: dev-guard policy show|check -- <command>`);
+}
+
+/** Refuses a policy change from a shell an agent started. */
+export function assertPolicyChangeAllowed(env: NodeJS.ProcessEnv): void {
+  const markers = agentShellMarkers(env);
+  if (markers.length) throw new Error(`Refused: policy settings are changed only by a person, not from a shell an AI agent started (${markers.join(", ")}).`);
+}

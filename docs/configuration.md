@@ -68,3 +68,24 @@ OpenAI API key resolution order:
 4. no key: AI-only commands explain that AI is optional; everything else is unaffected
 
 DevGuard never prints the key and the dashboard API only reports whether a key is configured. If you store a key in `.devguard/config.json`, treat that file as a local secret and keep it out of git.
+
+## Execution Policy And Remote MCP
+
+Both live in `.devguard/config.json` and change only from your own terminal: `dev-guard config set policy.*` / `remote.*` is refused in a shell that carries an AI agent marker (`CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDECODE`, `DC_REMOTE_DEVICE`, `DEV_GUARD_AGENT`, …).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `policy.mode` | `observe` | `observe` (record and warn), `guard` (risky actions on the managed path need approval), `strict` (also unknown commands, unverifiable commands and outside writes) |
+| `policy.protectedBranches` | `main,master,production,release` | pushes to these need approval; commits on them are flagged |
+| `policy.requireApproval` | all risk actions except `PROTECTED_BRANCH_COMMIT`, `UNVERIFIABLE`, `NOT_ALLOWLISTED` | actions held for approval in `guard` |
+| `policy.block` | none | actions refused outright |
+| `policy.massDeleteThreshold` | `20` | file count that makes a delete `MASS_DELETE` |
+| `policy.allow` | common dev tools | `strict` entry-command allowlist |
+| `policy.writableOutside` | none | absolute paths outside the project that writes may target |
+| `policy.approvalTtlMinutes` | `30` | default approval lifetime |
+| `policy.approvalMaxUses` | `1` | default approval uses |
+| `remote.host` | `127.0.0.1` | remote MCP bind address (non-loopback also needs `--allow-non-loopback`) |
+| `remote.port` | `8787` | remote MCP port |
+| `remote.allowedOrigins` | none | browser origins allowed to call the endpoint |
+
+List values are comma-separated; an empty value clears the list. Remote credentials are stored as SHA-256 hashes in `.devguard/remote/tokens.json` (mode 0600); approvals, policy decisions and agent activity are ledger events in `.devguard/events/`. All of it is local-only and untracked. See [universal-agents.md](./universal-agents.md).

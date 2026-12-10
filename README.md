@@ -686,6 +686,7 @@ Alpha limitations:
 
 - [npm install and update guide](./docs/npm-setup.md)
 - [Command reference](./docs/commands.md)
+- [Universal agents and execution governance](./docs/universal-agents.md)
 - [Architecture](./docs/architecture.md)
 - [Handoff prompt](./docs/handoff.md)
 - [Quality verdicts](./docs/quality.md)
