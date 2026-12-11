@@ -229,7 +229,14 @@ if [ -z "$json_root" ]; then
   json_root="$(printf '%s\\n' "$payload" | sed -n 's/.*"workspace_root"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)"
 fi
 
-for candidate in "$json_root" "\${CODEX_WORKSPACE_ROOT:-}" "\${CODEX_PROJECT_DIR:-}" "\${INIT_CWD:-}" "$PWD"; do
+# INIT_CWD is inherited from whatever npm/pnpm command started an ancestor
+# process, possibly another project: only a directory this one is inside.
+init_root=""
+case "$PWD/" in
+  "\${INIT_CWD:-/nonexistent}"/*) init_root="$INIT_CWD" ;;
+esac
+
+for candidate in "$json_root" "\${CODEX_WORKSPACE_ROOT:-}" "\${CODEX_PROJECT_DIR:-}" "$PWD" "$init_root"; do
   [ -z "$candidate" ] && continue
   if [ -x "$candidate/.devguard/hooks/codex-notify.sh" ]; then
     log "devguard_notify=status_running root=$candidate"

@@ -1,3 +1,4 @@
+import { describeCliRoot, resolveCliRoot } from "./project-root.js";
 import { realpath } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
 import { resolve } from "node:path";
@@ -97,6 +98,11 @@ export async function runPolicy(root: string, args: string[]): Promise<void> {
   const policy = await loadPolicy(project);
   if (!sub || sub === "show") {
     const view = {
+      // Which project answered, and why this one: a mismatch with the
+      // directory the command ran in is visible, never silent.
+      project,
+      ...(tree !== project ? { worktree: tree } : {}),
+      resolvedFrom: describeCliRoot(resolveCliRoot()),
       mode: policy.mode,
       enforcement: policy.mode === "observe" ? "none — commands are recorded and warned about, never stopped" : "only for commands run through `dev-guard agent exec|run` (and Claude Code's Bash tool when the policy hook is installed)",
       requireApproval: policy.requireApproval,
@@ -112,6 +118,7 @@ export async function runPolicy(root: string, args: string[]): Promise<void> {
       return;
     }
     console.log(`Execution policy: ${view.mode}`);
+    console.log(`  project: ${view.project}${view.worktree ? ` (worktree ${view.worktree})` : ""}`);
     console.log(`  enforced: ${view.enforcement}`);
     console.log(`  approval needed for: ${view.requireApproval.join(", ") || "(none)"}`);
     if (view.block.length) console.log(`  always blocked: ${view.block.join(", ")}`);

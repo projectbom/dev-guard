@@ -503,7 +503,7 @@ test("4. soak: 1000 real polls with commits and two 600-commit bursts stay bound
 
 // --- production hook root (INIT_CWD) ----------------------------------------------
 
-test("13. a Stop hook started with another project's INIT_CWD finalizes its own project; the CLI's INIT_CWD policy stays", { timeout: 120_000 }, async () => {
+test("13. a Stop hook started with another project's INIT_CWD finalizes its own project; the CLI ignores a foreign INIT_CWD", { timeout: 120_000 }, async () => {
   const repo = await fixtureRepo({ outside: false, local: false });
   const canary = join(repo.parent, "canary-project");
   const control = join(repo.parent, "control-project");
@@ -531,9 +531,15 @@ test("13. a Stop hook started with another project's INIT_CWD finalizes its own 
   assert.ok(existsSync(join(repo.root, devguardPaths.history)), "the hook's own project was finalized");
   assert.match(await readFile(join(repo.root, devguardPaths.claudeLog), "utf8"), /status=success/);
 
-  // Plain CLI use keeps `INIT_CWD || cwd` (pnpm-script users rely on it).
+  // Plain CLI use: the working directory decides. A foreign INIT_CWD (inherited
+  // from whatever npm/pnpm command started an ancestor process) is ignored…
   await execFileAsync(process.execPath, [CLI, "done"], { cwd: repo.root, env: env({ INIT_CWD: control }) });
-  assert.ok((await readdir(control)).includes(".devguard"), "direct CLI still honours INIT_CWD");
+  assert.deepEqual(await readdir(control), ["AGENTS.md"], "a foreign INIT_CWD is never acted on");
+  // …while `pnpm --filter <pkg>` style (cwd below INIT_CWD, same tree) still re-roots up to INIT_CWD.
+  const pkg = join(repo.root, "packages", "pkg");
+  await mkdir(pkg, { recursive: true });
+  await execFileAsync(process.execPath, [CLI, "done"], { cwd: pkg, env: env({ INIT_CWD: repo.root }) });
+  assert.equal(existsSync(join(pkg, ".devguard")), false, "the package directory gets no state of its own");
 
   // An installed pre-fix (v3) script is refreshed in place; agent config untouched.
   await writeFile(hook, script.replace("dev-guard-hook-script: v4", "dev-guard-hook-script: v3").replace(/  local INIT_CWD="\$ROOT"\n  export INIT_CWD\n/, ""));

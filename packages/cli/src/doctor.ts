@@ -1,3 +1,4 @@
+import { describeCliRoot, resolveCliRoot } from "./project-root.js";
 import { constants } from "node:fs";
 import { collectGovernanceDiagnostics, printGovernanceDiagnostics } from "./governance-doctor.js";
 import { access, stat } from "node:fs/promises";
@@ -60,6 +61,7 @@ export async function runDoctor(root: string, args: string[] = []): Promise<void
   const aiOptIn = await resolveAIAssistOptIn(root);
 
   console.log("dev-guard doctor");
+  console.log(`Project root: ${describeCliRoot(resolveCliRoot())}`);
   if (!initialized) {
     console.log("Setup: DevGuard has not prepared this project yet. Run dev-guard watch (it prepares the project on first run), or dev-guard setup to prepare without watching.");
   }

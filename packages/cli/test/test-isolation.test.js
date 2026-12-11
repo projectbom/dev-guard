@@ -1,13 +1,14 @@
 // Test-suite isolation: a CLI child started by a test must act on the fixture
 // it was given, never on the checkout the suite was launched from. pnpm sets
-// INIT_CWD for `pnpm --filter @dev-guard/cli test`, and the CLI resolves its
-// root as `INIT_CWD || cwd`, so an inherited INIT_CWD sends the child to the
-// developer's real repo (AGENTS.md, CLAUDE.md, .devguard ledger).
+// INIT_CWD for `pnpm --filter @dev-guard/cli test`, and the CLI re-roots up to
+// INIT_CWD when its working directory is inside it (project-root.ts), so a
+// child started inside the checkout would act on the developer's real repo
+// (AGENTS.md, CLAUDE.md, .devguard ledger).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -47,13 +48,27 @@ test("fixtureEnv: an inherited INIT_CWD no longer redirects a CLI child away fro
   assert.ok(existsSync(join(fixture, "CLAUDE.md")));
 });
 
-test("negative control: the raw parent environment does leak INIT_CWD into the child (why fixtureEnv exists)", async () => {
-  const { canary, fixture } = await canaryAndFixture();
+test("negative control: the raw parent environment does leak INIT_CWD into a child below it (why fixtureEnv exists)", async () => {
+  // `pnpm --filter @dev-guard/cli test`: INIT_CWD is the checkout, the child runs below it in the same tree.
+  const { canary } = await canaryAndFixture();
+  await mkdir(join(canary, ".git"));
+  const fixture = join(canary, "packages", "cli");
+  await mkdir(fixture, { recursive: true });
   await withInitCwd(canary, () =>
     execFileAsync(process.execPath, [CLI, "install-agent-instructions", "--force"], { cwd: fixture, env: { ...process.env } })
   );
   assert.notEqual(await readFile(join(canary, "AGENTS.md"), "utf8"), CANARY_TEXT, "the child wrote to INIT_CWD, not to its cwd");
   assert.equal(existsSync(join(fixture, "AGENTS.md")), false);
+});
+
+test("a foreign INIT_CWD (not above the working directory) is ignored even in the raw environment", async () => {
+  const { canary, fixture } = await canaryAndFixture();
+  await mkdir(join(canary, ".git"));
+  await withInitCwd(canary, () =>
+    execFileAsync(process.execPath, [CLI, "install-agent-instructions", "--force"], { cwd: fixture, env: { ...process.env } })
+  );
+  assert.equal(await readFile(join(canary, "AGENTS.md"), "utf8"), CANARY_TEXT, "the INIT_CWD project is untouched");
+  assert.match(await readFile(join(fixture, "AGENTS.md"), "utf8"), /DevGuard/, "the working directory received the instructions");
 });
 
 test("fixtureEnv keeps an explicitly requested INIT_CWD and every other variable", async () => {

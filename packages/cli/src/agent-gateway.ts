@@ -249,10 +249,11 @@ export async function runAgentStatus(root: string, args: string[]): Promise<void
   const project = await projectOf(root, projectFlag);
   const overview = await buildAgentOverview(project, { includeDesktopCommander: !args.includes("--no-desktop-commander") });
   if (args.includes("--json") || !process.stdout.isTTY) {
-    process.stdout.write(`${JSON.stringify(overview)}\n`);
+    // `project` first: which project's sessions these are.
+    process.stdout.write(`${JSON.stringify({ project, ...overview })}\n`);
     return;
   }
-  process.stdout.write(`${formatAgentOverview(overview)}\n`);
+  process.stdout.write(`Project: ${project}\n${formatAgentOverview(overview)}\n`);
 }
 
 export function formatAgentOverview(overview: AgentOverview): string {

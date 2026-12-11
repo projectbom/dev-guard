@@ -5,11 +5,11 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { shellAttribution } from "./agent-sessions.js";
 import { gateCommand, recordManagedRunEnd, recordManagedRunStart } from "./agent-gateway.js";
-import { HEARTBEAT_MIN_INTERVAL_MS, readFolded, recordActivity } from "./governance.js";
+import { HEARTBEAT_MIN_INTERVAL_MS, loadPolicy, readFolded, recordActivity } from "./governance.js";
 import { emptyFolded } from "./project-state.js";
 import { devguardPaths } from "./paths.js";
 import { fromRoot } from "./fs.js";
-import { resolveExecutionContext } from "./execution-worktree.js";
+import { resolveExecutionContext, type ExecutionContext } from "./execution-worktree.js";
 import { readRuntimeState, recordQAExecutionResult, resolveCurrentTaskState, type ValidationEvidenceKind } from "./runtime-state.js";
 import { redactText } from "./agent-governance.js";
 
@@ -24,9 +24,12 @@ import { redactText } from "./agent-governance.js";
  * start` BEFORE it runs:
  *
  * - outside a DevGuard project, or for a `dev-guard …` command, nothing happens;
- * - the project's execution policy is applied (observe records, guard/strict
- *   hold a risky command until the user approves it) — exit 3 stops the shell
- *   before the command runs;
+ * - the execution policy of the project the commands run in is applied
+ *   (observe records, guard/strict hold a risky command until the user
+ *   approves it) — exit 3 stops the shell before the command runs. Every
+ *   top-level `cd` is followed; a script that spans projects, or changes
+ *   directory in a way that cannot be followed, is stopped when any project
+ *   involved is guard/strict (dcCommandTargets, ambiguousTarget);
  * - when the remote agent has an open DevGuard task (`dev-guard agent start`
  *   from Desktop Commander), activity is recorded on it automatically, and a
  *   check (test/build/typecheck/lint) gets its real exit code recorded by an
@@ -52,6 +55,115 @@ export function dcCommandDirectory(script: string, cwd: string, home = homedir()
   if (!raw) return cwd;
   const expanded = raw === "~" ? home : raw.startsWith("~/") ? join(home, raw.slice(2)) : raw;
   return isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
+}
+
+/**
+ * Where a Desktop Commander script's commands run, following every top-level
+ * `cd` (not only a leading one): the shell's start directory decides nothing
+ * about a command that runs after `cd` into another project.
+ */
+export interface DcCommandTargets {
+  /** Directories (as written, not yet real paths) that commands other than `cd` run in, first seen first. */
+  directories: string[];
+  /** The first directory change that cannot be followed statically (`cd $X`, `cd -`, pushd/popd, a `cd` in a subshell, pipeline or condition). */
+  dynamic?: string;
+  /** Directories such a change names (a literal path, or an exported variable's value): not followed, but their projects are involved. */
+  reached?: string[];
+}
+
+/** A directory-changing command in command position inside a segment (subshell, group, pipeline, condition…). */
+const NESTED_CD = /(?:^|[(|{!&`]|\$\(|\b(?:then|do|else|if|elif|while|until|time|exec|nohup)\s)\s*(?:builtin\s+|command\s+)?(?:cd|chdir|pushd|popd)(?=\s|$|[;&|)}])/;
+const LEADING_CD = /^(?:builtin\s+)?(?:cd|chdir)(?:\s+([\s\S]*))?$/;
+
+/** The segment with every quoted string emptied: a `cd` inside a message is not a `cd`. */
+function unquotedText(segment: string): string {
+  let out = "";
+  let quote: "'" | '"' | undefined;
+  for (let index = 0; index < segment.length; index += 1) {
+    const char = segment[index]!;
+    if (quote) {
+      if (char === "\\" && quote === '"') index += 1;
+      else if (char === quote) {
+        quote = undefined;
+        out += char;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      out += char;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+/** A `cd` argument DevGuard can follow without running the shell, else undefined. */
+function literalCdTarget(argument: string, current: string | undefined, home: string, env: NodeJS.ProcessEnv): string | undefined {
+  let rest = argument.trim();
+  while (/^(?:-[PLsq]+|--)(?:\s+|$)/.test(rest)) rest = rest.replace(/^(?:-[PLsq]+|--)(?:\s+|$)/, "");
+  if (!rest) return home;
+  const match = /^(?:'([^']*)'|"([^"$`\\]*)"|([^\s;&|<>()$`'"\\*?[\]{}]+))$/.exec(rest);
+  const raw = match?.[1] ?? match?.[2] ?? match?.[3];
+  if (raw === undefined || raw === "") return undefined; // variables, substitutions, globs, two arguments (zsh `cd old new`)
+  if (/^[-+]\d*$/.test(raw)) return undefined; // `cd -`, directory stack
+  if (raw.startsWith("~") && raw !== "~" && !raw.startsWith("~/")) return undefined; // ~user, named directories
+  const expanded = raw === "~" ? home : raw.startsWith("~/") ? join(home, raw.slice(2)) : raw;
+  if (isAbsolute(expanded)) return resolve(expanded);
+  // CDPATH can send a bare relative name elsewhere.
+  if (env.CDPATH?.trim() && !/^\.\.?(?:\/|$)/.test(expanded)) return undefined;
+  return current === undefined ? undefined : resolve(current, expanded);
+}
+
+/** Every directory-change argument in a segment, in command position (quotes kept). */
+const CD_ARGUMENT = /(?:^|[(|{!&`]|\$\(|\b(?:then|do|else|if|elif|while|until|time|exec|nohup)\s)\s*(?:builtin\s+|command\s+)?(?:cd|chdir|pushd)\s+('[^']*'|"[^"`\\]*"|[^\s;&|<>()`'"\\]+)/g;
+
+/** Where an unfollowable `cd` argument points, when that is still knowable: a literal path, or an exported `$VAR` / `${VAR}`. */
+function reachedDirectory(argument: string, current: string | undefined, home: string, env: NodeJS.ProcessEnv): string | undefined {
+  const variable = /^"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?$/.exec(argument);
+  if (variable) {
+    const value = env[variable[1]!];
+    return value && isAbsolute(value) ? resolve(value) : undefined;
+  }
+  return literalCdTarget(argument, current, home, env);
+}
+
+export function dcCommandTargets(script: string, cwd: string, home = homedir(), env: NodeJS.ProcessEnv = {}): DcCommandTargets {
+  const directories: string[] = [];
+  const reached: string[] = [];
+  let current: string | undefined = cwd;
+  let dynamic: string | undefined;
+  const note = (list: string[], directory: string | undefined) => {
+    if (directory !== undefined && !list.includes(directory)) list.push(directory);
+  };
+  for (const segment of topLevelSegments(script)) {
+    const cd = LEADING_CD.exec(segment);
+    if (cd) {
+      const next = literalCdTarget(cd[1] ?? "", current, home, env);
+      if (next === undefined) {
+        dynamic ??= segment;
+        note(reached, reachedDirectory((cd[1] ?? "").trim(), current, home, env));
+      }
+      current = next;
+      continue;
+    }
+    // The segment starts where the shell is; a nested `cd` moves it somewhere DevGuard cannot follow.
+    note(directories, current);
+    if (NESTED_CD.test(unquotedText(segment))) {
+      dynamic ??= segment;
+      for (const match of segment.matchAll(CD_ARGUMENT)) note(reached, reachedDirectory(match[1]!, current, home, env));
+      current = undefined;
+    }
+  }
+  return { directories, ...(dynamic ? { dynamic } : {}), ...(reached.length ? { reached } : {}) };
+}
+
+/** The shell's start directory: $PWD (logical, for `cd ..`) only when it really is the process's directory. */
+async function shellDirectory(env: NodeJS.ProcessEnv, cwdInput: string): Promise<string> {
+  const actual = await realpath(cwdInput).catch(() => cwdInput);
+  if (env.PWD && isAbsolute(env.PWD) && (await realpath(env.PWD).catch(() => undefined)) === actual) return env.PWD;
+  return actual;
 }
 
 /** Split a script into its top-level command segments (newline, `;`, `&&`, `||`), quotes respected. */
@@ -130,11 +242,33 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
   if (env.DC_REMOTE_DEVICE?.trim() !== "true") return { exitCode: 0 };
   const script = env.DEV_GUARD_DC_COMMAND ?? "";
   if (!script.trim() || isDevGuardOnly(script)) return { exitCode: 0 };
-  const cwd = await realpath(env.PWD && isAbsolute(env.PWD) ? env.PWD : cwdInput).catch(() => cwdInput);
-  const directory = await realpath(dcCommandDirectory(script, cwd, env.HOME || homedir())).catch(() => undefined);
-  if (!directory) return { exitCode: 0 };
-  const context = await resolveExecutionContext(directory).catch(() => undefined);
-  if (!context) return { exitCode: 0 }; // not a DevGuard project: unmanaged, not ours to judge
+  const start = await shellDirectory(env, cwdInput);
+  const targets = dcCommandTargets(script, start, env.HOME || homedir(), env);
+  // Every project a command of this script runs in, by real path (/tmp = /private/tmp, symlinks).
+  const byProject = new Map<string, { context: ExecutionContext; directory: string }>();
+  let unresolved = false;
+  for (const written of targets.directories) {
+    const directory = await realpath(written).catch(() => undefined);
+    if (!directory) {
+      unresolved = true; // a `cd` into a directory that does not exist: where the rest runs is unknown
+      continue;
+    }
+    const found = await resolveExecutionContext(directory).catch(() => undefined);
+    if (found && !byProject.has(found.projectRoot)) byProject.set(found.projectRoot, { context: found, directory });
+  }
+  if (targets.dynamic || unresolved || byProject.size > 1) {
+    const reachedProjects = new Set<string>();
+    for (const written of targets.reached ?? []) {
+      const directory = await realpath(written).catch(() => undefined);
+      const found = directory ? await resolveExecutionContext(directory).catch(() => undefined) : undefined;
+      if (found) reachedProjects.add(found.projectRoot);
+    }
+    return ambiguousTarget(start, byProject, reachedProjects, targets.dynamic);
+  }
+  const only = [...byProject.values()][0];
+  if (!only) return { exitCode: 0 }; // not a DevGuard project: unmanaged, not ours to judge
+  const { context, directory } = only;
+  const cwd = directory;
   const project = context.projectRoot;
   const execution = context.execution;
   const tree = execution?.absPath ?? project;
@@ -170,6 +304,39 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
   if (!runId) return { exitCode: 0 };
   const token = Buffer.from(JSON.stringify({ project, taskId, runId, kind, startedAt: Date.now(), ...(execution ? { worktree: execution.absPath } : {}) })).toString("base64url");
   return { exitCode: 0, stdout: `track:${token}` };
+}
+
+/**
+ * A script whose commands run in more than one project, or somewhere DevGuard
+ * cannot work out without running it. Any involved project — those its
+ * commands run in, those an unfollowable `cd` names, plus the shell's start
+ * directory's (where they run if a `cd` fails) — under guard/strict: stopped before anything runs, because
+ * applying one project's policy (or none) to another project's command is
+ * exactly the mix-up this prevents. All observe (or unmanaged): it runs, and
+ * it is recorded in no project's ledger, for the same reason.
+ */
+async function ambiguousTarget(start: string, byProject: Map<string, { context: ExecutionContext; directory: string }>, reachedProjects: Set<string>, dynamic: string | undefined): Promise<StartResult> {
+  const involved = new Set([...byProject.keys(), ...reachedProjects]);
+  const startContext = await resolveExecutionContext(start).catch(() => undefined);
+  if (startContext) involved.add(startContext.projectRoot);
+  const projects = await Promise.all([...involved].map(async (project) => ({ project, mode: (await loadPolicy(project).catch(() => undefined))?.mode ?? "unknown" })));
+  const reason = dynamic
+    ? `it changes directory in a way DevGuard cannot follow without running it (${redactText(dynamic.length > 80 ? `${dynamic.slice(0, 79)}…` : dynamic)})`
+    : byProject.size > 1
+      ? "its commands run in more than one DevGuard project"
+      : "it changes into a directory that does not exist, so where the rest runs is unknown";
+  if (projects.some((entry) => entry.mode !== "observe")) {
+    const refusal = {
+      ok: false,
+      refused: "ambiguous_project",
+      projects,
+      error: `DevGuard could not tell which project's policy applies to this command: ${reason}. It was not run.`,
+      next: "Run one command per project, starting with a literal `cd /absolute/path/of/that/project && …` (no variables, no `cd -`, no subshell `cd`)."
+    };
+    return { exitCode: DC_GUARD_STOP, stdout: JSON.stringify(refusal) };
+  }
+  if (projects.length) process.stderr.write(`dev-guard dc-shell: not recorded in any project — ${reason}.\n`);
+  return { exitCode: 0 };
 }
 
 /** `dev-guard hook dc-shell end` — from the zsh EXIT trap of a tracked check. */

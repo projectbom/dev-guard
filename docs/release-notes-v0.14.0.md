@@ -57,15 +57,33 @@ On the paths it manages, it applies an execution policy with user approvals. Det
   - the loopback remote MCP endpoint with hashed bearer credentials;
   - external-service evidence levels.
 
+## Project identity fix (found by the real ChatGPT E2E)
+
+The first real ChatGPT + Desktop Commander run on the throwaway project (policy `guard`) answered `cd <project> && dev-guard policy show` with **another project's** `observe` policy, and `agent status` listed that project's sessions. Release blocker; fixed before any release.
+
+**Cause.** The Desktop Commander remote had been started with `npx @wonderwhy-er/desktop-commander remote` in another project weeks earlier. npm sets `INIT_CWD` to the directory a command was started from, and every remote shell inherited it. The CLI chose its project as `INIT_CWD || cwd`, so the inherited directory won over the directory the command ran in. The shell guard was not involved: it skips `dev-guard …` commands, and its own lookup uses the command's directory.
+
+**What changed.**
+
+- **The working directory decides.** `INIT_CWD` only re-roots the CLI from a package directory up to the workspace it was started from (`pnpm --filter <pkg> …`). That happens only when the working directory is inside `INIT_CWD`, `INIT_CWD` is itself a project (`.git` or `.devguard`), and no separate tree lies in between: no nested repository, linked worktree or `.devguard/config.json`. Paths are compared by real path, so `/tmp` and `/private/tmp`, or a symlink, name the same directory. Nothing falls back to another or a recent project.
+- **Every `cd` of a Desktop Commander script is followed**, not only a leading one. A script can run commands in more than one project. It can also change directory in a way that cannot be followed without running it: `cd $X`, `cd -`, `pushd`, or a `cd` inside a subshell, pipeline or condition. In both cases the script is stopped (`refused: "ambiguous_project"`, exit 3) when any project involved is guard or strict. Involved projects are the ones its commands run in, the ones such a `cd` names (a literal path or an exported variable), and the shell's start directory. When every project involved is observe, the script runs and is recorded in no project, rather than in the wrong one.
+- **Where the shell starts.** The guard trusts `$PWD` only when it is really the shell's directory.
+- **Diagnostics.** `policy show` and `agent status --json` name the project that answered. `doctor` and `doctor --governance` show how the root was found, including an `INIT_CWD` that was ignored and why.
+- **Codex notify wrapper.** The generated wrapper tries `$PWD` before `INIT_CWD`, and uses `INIT_CWD` only when `$PWD` is inside it. An installed wrapper changes only when it is reinstalled. It reads the payload's `cwd` first, so `INIT_CWD` was a late fallback there.
+
+**Not followed** (unchanged limits, now written down): a `cd` inside a nested shell (`zsh -c "cd …"`), tool flags that act elsewhere (`git -C`, `pnpm --dir`), and variables assigned inside the script itself. A `cd $X` from an observe or unmanaged directory, to a place not named by an exported variable, cannot be traced to a project.
+
+**Ledger check (read-only).** The dogfood project's ledger has no event from the E2E session. Its one Desktop Commander `POLICY_DECISION` that day (09:55Z) is a command that itself `cd`s into the dogfood project. It has no approvals. The E2E commands were read-only lookups.
+
 ## Verification
 
 | Kind | Result |
 | --- | --- |
-| Unit + integration tests | **587 / 587 PASS**: the 566 earlier tests, plus 5 for argument dispatch, 8 for Desktop Commander, conflicts and relay, 1 for strict-mode shell wrappers and package scripts, 1 for the Codex policy hook, 2 for the client support matrix and generic self-identification (now also `mcp --project`), and 4 for the recursive watch backend, burst batching and the auto-finalize stall (both new watch tests fail on the previous build) |
+| Unit + integration tests | **596 / 596 PASS**: 9 for project identity and policy isolation (an observe and a guard project, `cd` across them from a shell started in the other with its `INIT_CWD` inherited, separate repositories, a linked worktree, a symlink, `/tmp` vs `/private/tmp`, concurrent shells, approval and ledger isolation, `--project` against the real working directory). The three end-to-end ones were also run against the previous build and all fail there, the first with exactly the E2E's wrong `observe`. The 587 before them: the 566 earlier tests, plus 5 for argument dispatch, 8 for Desktop Commander, conflicts and relay, 1 for strict-mode shell wrappers and package scripts, 1 for the Codex policy hook, 2 for the client support matrix and generic self-identification (now also `mcp --project`), and 4 for the recursive watch backend, burst batching and the auto-finalize stall (both new watch tests fail on the previous build) |
 | MCP SDK tests | PASS: stdio, Streamable HTTP and `remote stdio` exercised with the MCP SDK client inside the suite |
 | End-to-end run on a throwaway project (`packages/cli/scripts/e2e-universal-agents.mjs`) | 2026-12-11 full run: 16 of 17 PASS, with step 11 (real Codex) FAIL: `codex exec` refuses MCP tool calls that need approval. With the throwaway server's tools pre-approved (`--codex-model gpt-6-sol`, `--no-claude`): 13 PASS, the real Codex step included |
 | Dogfood project watch, restarted on this RC (2026-12-11) | The 0.13.0 watch had been DEGRADED since 2026-12-09 22:34:06 KST. That is when its log has the first EMFILE (4,140 errors at once); the log has none before. Since then no directory watch worked, so new files and folders went unseen. The cause was a 286-directory source copy that pushed the scope past the 4,096 cap. On restart, the scope was 8,415 directories, so the RC chose the recursive watch: READY, 0 errors, 79 fds, idle ≈0.24 s CPU/min, RSS 175–200 MB. Live probes in a gitignored folder: a new directory, file and edit were seen, and a 2,462-file copy was recorded as exactly the 1,906 in-scope paths in 1.75 s of CPU. A deletion was not recorded (see "Not in this release"). Dashboard and record agree (READY, recursive). The ledger was kept byte for byte and only appended to. During the outage, 17,342 files changed in scope, all gitignored per-task copies; Git-visible work was covered by 26 Stop-hook completions and 110 Git Observer events, so nothing needed replaying |
-| Real ChatGPT (web/mobile) through Desktop Commander's cloud relay | **NOT TESTED**: needs the user's ChatGPT session |
+| Real ChatGPT (web/mobile) through Desktop Commander's cloud relay | **FAIL, then fixed; rerun needed.** The first run (on `f430bba`) found the project identity defect above. The fix is verified locally in a real `zsh -l -c` with the installed guard and the remote's inherited environment: the throwaway project answers `guard`, 0 sessions, nothing from the other project, and neither ledger changed. The real ChatGPT run has not been repeated |
 | Real ChatGPT through Secure MCP Tunnel | **NOT TESTED**: needs an OpenAI Platform tunnel, a runtime key and workspace association. `tunnel-client` is not installed here |
 | Desktop Commander guard: execution-path matrix | Measured in guard and strict mode, from zsh, sh/bash/nested shells, inline code, `eval`, npm scripts and a non-zsh shell: [universal-agents.md](./universal-agents.md#which-execution-paths-are-controlled-measured) |
 | Real Claude web/desktop custom connector | **NOT TESTED**: needs a public HTTPS URL |
@@ -114,6 +132,7 @@ End-to-end steps:
 
 - **Ledger.** New event types (`AGENT_ACTIVITY`, `POLICY_DECISION`, `APPROVAL_*`, `EXTERNAL_ACTIVITY`) are ignored by older builds. The policy `path` gains `dc-shell`, and the transport gains `mcp-tunnel`.
 - **Defaults are unchanged.** Policy mode is `observe`, the remote endpoint is off and the shell guard is not installed. No network calls, no API key.
+- **Project root.** An inherited `INIT_CWD` no longer overrides the working directory (see "Project identity fix"). It is used only when the working directory is inside it. A tool that starts `dev-guard` in a directory outside the project it means, naming the project only through `INIT_CWD`, now acts on the directory it runs in.
 - **CLI.** A mistyped command, or text that looks like a command line, that used to run the legacy task flow now exits 2. Quote real requests, or use `dev-guard self "<text>"`.
 - **MCP.** The four MCP tool schemas are unchanged.
 

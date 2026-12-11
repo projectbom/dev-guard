@@ -42,10 +42,13 @@ import { formatWatchDashboard } from "./watch-format.js";
 import { devguardTaskState, gitStatusLines, readGitObserverAssessment, readLiveGitActivity } from "./git-activity-status.js";
 import { readProjectStateCache } from "./project-state.js";
 import { resolveExecutionContext } from "./execution-worktree.js";
+import { resolveCliRoot } from "./project-root.js";
 
 async function main(): Promise<void> {
   const command = process.argv[2];
-  const root = process.env.INIT_CWD || process.cwd();
+  // The working directory decides; an inherited INIT_CWD only re-roots from a
+  // package directory up to its own workspace (see project-root.ts).
+  const root = resolveCliRoot().root;
 
   if (!command || command === "--help" || command === "-h") {
     printHelp();

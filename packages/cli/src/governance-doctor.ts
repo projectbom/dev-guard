@@ -7,6 +7,8 @@ import { ensureMcpSetup } from "./mcp-setup.js";
 import { remoteStatus } from "./remote-mcp.js";
 import { execFileSync } from "node:child_process";
 import { dcShellGuardState } from "./dc-shell-guard.js";
+import { resolveExecutionContext } from "./execution-worktree.js";
+import { describeCliRoot, resolveCliRoot } from "./project-root.js";
 
 /**
  * Doctor section for universal agent integration: what is connected, what
@@ -14,6 +16,8 @@ import { dcShellGuardState } from "./dc-shell-guard.js";
  * is a dry run; nothing is registered or rewritten).
  */
 export interface GovernanceDiagnostics {
+  /** Which project this answer is about, and how it was found from the working directory. */
+  project: { root: string; resolvedFrom: string; devguardProject: string; worktree?: string };
   watch: "RUNNING" | "NOT_RUNNING";
   localMcp: { claude: string; codex: string };
   remoteMcp: { credentials: number; server: string; oauth: "NOT_IMPLEMENTED" };
@@ -50,7 +54,14 @@ export async function collectGovernanceDiagnostics(root: string, env: NodeJS.Pro
   if (dcHistory && shellGuard !== "INSTALLED") next.push(shellGuard === "STALE" ? "The Desktop Commander shell guard points at a node or dev-guard that no longer exists (so it is off): re-run `dev-guard install-hooks --agent desktop-commander` from your own terminal." : "Desktop Commander is used on this machine but its shell commands bypass DevGuard: `dev-guard install-hooks --agent desktop-commander` (opt-in, from your own terminal) puts them through the policy and records them on the remote agent's task.");
   if (overview.policy.mode !== "observe" && !policyHook) next.push("Claude Code's own Bash tool is not checked by the policy: `dev-guard install-hooks --agent claude-policy` (opt-in).");
   if (overview.policy.mode !== "observe" && !codexHook) next.push("Codex's own Bash tool is not checked by the policy: `dev-guard install-hooks --agent codex-policy` (opt-in), then trust it with /hooks in Codex.");
+  const located = await resolveExecutionContext(root).catch(() => undefined);
   return {
+    project: {
+      root,
+      resolvedFrom: describeCliRoot(resolveCliRoot(env)),
+      devguardProject: located?.projectRoot ?? "NOT_A_PROJECT",
+      ...(located?.execution ? { worktree: located.execution.absPath } : {})
+    },
     watch: overview.watchRunning ? "RUNNING" : "NOT_RUNNING",
     localMcp: { claude: mcpState(mcp?.claude), codex: mcpState(mcp?.codex) },
     remoteMcp: { credentials: activeCredentials, server: remote.server.running ? `RUNNING ${remote.server.url}${remote.server.loopbackOnly ? " (loopback)" : " (NOT loopback)"}` : "NOT_RUNNING", oauth: "NOT_IMPLEMENTED" },
@@ -83,6 +94,8 @@ function desktopCommanderRemoteRunning(): "RUNNING" | "NOT_SEEN" | "UNKNOWN" {
 
 export function printGovernanceDiagnostics(diag: GovernanceDiagnostics): void {
   console.log("Agents & governance:");
+  console.log(`- project: ${diag.project.devguardProject}${diag.project.worktree ? ` (worktree ${diag.project.worktree})` : ""}`);
+  console.log(`- project root: ${diag.project.resolvedFrom}`);
   console.log(`- watch: ${diag.watch}`);
   console.log(`- local MCP (stdio): Claude ${diag.localMcp.claude}, Codex ${diag.localMcp.codex}`);
   console.log(`- remote MCP (HTTP): ${diag.remoteMcp.server}, ${diag.remoteMcp.credentials} active credential(s), OAuth ${diag.remoteMcp.oauth}`);
