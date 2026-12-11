@@ -81,7 +81,8 @@ What each AI client and environment gets, by capability, and how sure that is. G
 | Client | Adapters | Files | Context | Identity | Lifecycle | Validation | Handoff | Policy | Block | External |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Codex CLI | watch, mcp-stdio, stop-hook, pretool-hook, cli | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL |
-| Codex app / IDE extension | watch, mcp-stdio, stop-hook, pretool-hook | VERIFIED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | PARTIAL |
+| Codex app (desktop) | watch, mcp-stdio, stop-hook, pretool-hook | VERIFIED | VERIFIED | PARTIAL | VERIFIED | VERIFIED | VERIFIED | NOT_TESTED | NOT_TESTED | PARTIAL |
+| Codex IDE extension | watch, mcp-stdio, stop-hook, pretool-hook | VERIFIED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | PARTIAL |
 | ChatGPT + Desktop Commander | watch, cli, dc-shell-guard | PARTIAL | VERIFIED | PARTIAL | VERIFIED | VERIFIED | VERIFIED | PARTIAL | NOT_TESTED | PARTIAL |
 | ChatGPT custom MCP connector | mcp-tunnel | — | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
 | Claude Code | watch, mcp-stdio, stop-hook, pretool-hook, cli | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL |
@@ -98,7 +99,8 @@ How it was verified (2026-12-11):
 
 - **Real clients:** Claude Code (`claude -p`, stdio MCP and remote HTTP with a bearer token over loopback) and Codex CLI (`codex exec -m gpt-6-sol`, stdio MCP, resuming the previous agent's outcome; the codex-policy hook refused a fake deploy in guard mode). ChatGPT web through Desktop Commander: a user-run session on 2026-11-19 (start → failing check → passing check → finish).
 - **Real server, scripted caller:** the ChatGPT step of the E2E drives the real Desktop Commander server (`start_process`, `write_file`) instead of ChatGPT; the shell guard held a production deploy and a force push there.
-- **Not run with a real client:** Codex app/IDE, ChatGPT desktop and mobile, ChatGPT connectors through a Secure MCP Tunnel, Claude Desktop, claude.ai / mobile / Cowork connectors, other MCP clients. Their rows say NOT_TESTED; an MCP SDK run is never counted as a real-client pass.
+- **Dogfood:** the Codex desktop app on a large project, on the 0.14 RC (2026-12-10/11). Its session records say `originator: Codex Desktop`. Each task calls `prepare_task_context`. The app's Stop hook runs `dev-guard done`, and DevGuard's hook log names the app's session. Checks are OBSERVED against its transcript, and every task continues the previous one. Its MCP server has no `CODEX_THREAD_ID`, so the provider is reported, not observed.
+- **Not run with a real client:** the Codex IDE extension, ChatGPT desktop and mobile, ChatGPT connectors through a Secure MCP Tunnel, Claude Desktop, claude.ai / mobile / Cowork connectors, other MCP clients. Their rows say NOT_TESTED; an MCP SDK run is never counted as a real-client pass.
 - **Connected means configured here.** A row counts as set up only from local evidence: watch running, MCP server registered, hooks installed, shell guard installed, remote server running.
 
 ## Set up once, then switch AIs freely

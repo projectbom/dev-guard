@@ -355,7 +355,7 @@ test("client support: every client has every capability with evidence; VERIFIED 
       if (cell.status !== "VERIFIED" && cell.status !== "UNAVAILABLE") assert.ok(cell.note || cell.evidence !== "NONE", `${row.id} ${cap} says why it is not verified`);
     }
   }
-  for (const id of ["codex-cli", "codex-desktop-ide", "chatgpt-desktop-commander", "chatgpt-connector", "claude-code", "claude-desktop", "claude-connector", "generic-mcp", "cli-agent", "watch-only"]) assert.ok(ids.has(id), `missing ${id}`);
+  for (const id of ["codex-cli", "codex-desktop", "codex-ide", "chatgpt-desktop-commander", "chatgpt-connector", "claude-code", "claude-desktop", "claude-connector", "generic-mcp", "cli-agent", "watch-only"]) assert.ok(ids.has(id), `missing ${id}`);
   // Never claimed: risky-action blocking where DevGuard has no execution path.
   for (const id of ["chatgpt-connector", "claude-connector", "claude-desktop", "generic-mcp", "watch-only"]) assert.equal(CLIENT_SUPPORT.find((row) => row.id === id).capabilities.RISKY_ACTION_BLOCK.status, "UNAVAILABLE");
   const doc = await readFile(fileURLToPath(new URL("../../../docs/universal-agents.md", import.meta.url)), "utf8");

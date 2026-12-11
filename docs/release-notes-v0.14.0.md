@@ -67,6 +67,7 @@ On the paths it manages, it applies an execution policy with user approvals. Det
 | Real ChatGPT through Secure MCP Tunnel | **NOT TESTED**: needs an OpenAI Platform tunnel, a runtime key and workspace association. `tunnel-client` is not installed here |
 | Desktop Commander guard: execution-path matrix | Measured in guard and strict mode, from zsh, sh/bash/nested shells, inline code, `eval`, npm scripts and a non-zsh shell: [universal-agents.md](./universal-agents.md#which-execution-paths-are-controlled-measured) |
 | Real Claude web/desktop custom connector | **NOT TESTED**: needs a public HTTPS URL |
+| Real Codex desktop app (dogfood, 0.14 RC) | **PASS** for context, task close by its Stop hook, OBSERVED checks and handoff, from the dogfood project's own sessions (originator `Codex Desktop`). Identity is reported, not observed: the app's MCP server has no `CODEX_THREAD_ID`. Its policy hook was not run. The Codex IDE extension is not tested |
 | Real Codex CLI | **PASS** (Codex CLI 0.157.0, `gpt-6-sol` for the run only). The configured `gpt-6.1-sol` is not in this account's model catalog (`codex debug models`); the user's config was not changed. `codex exec` needs `mcp_servers.<name>.default_tools_approval_mode="approve"` (or an interactive approval) for DevGuard's tools |
 
 End-to-end steps:

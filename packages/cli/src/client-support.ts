@@ -110,23 +110,45 @@ export const CLIENT_SUPPORT: ClientSupport[] = [
     }
   },
   {
-    id: "codex-desktop-ide",
+    id: "codex-desktop",
     provider: "openai",
-    client: "Codex app / IDE extension",
-    surfaces: ["desktop app", "VS Code / JetBrains extension"],
+    client: "Codex app (desktop)",
+    surfaces: ["Codex desktop app (macOS)"],
     adapters: ["watch", "mcp-stdio", "stop-hook", "pretool-hook"],
     location: "local",
-    detection: "CODEX_THREAD_ID (same Codex runtime as the CLI)",
-    setup: ["same as Codex CLI: the app and extensions read the same ~/.codex/config.toml and project .codex/ files"],
-    limits: ["not run against DevGuard with a real app session yet"],
+    detection: "MCP clientInfo `codex-mcp-client` (AGENT_REPORTED): the app's MCP server environment carries no CODEX_THREAD_ID; the Stop hook receives the Codex session id",
+    setup: ["same project files as Codex CLI: .codex/config.toml (MCP server) and .codex/hooks.json (Stop hook); approve the server and trust the hooks in the app"],
+    limits: ["the provider is reported, not observed (no CODEX_THREAD_ID in the MCP server's environment)", "the codex-policy hook was not run from the app"],
     capabilities: {
       FILE_CHANGES: WATCH_FILES,
-      CONTEXT: c("SUPPORTED_NOT_TESTED", "DOCS", "shares config.toml with the CLI (OpenAI docs)"),
+      CONTEXT: c("VERIFIED", "DOGFOOD", "dogfood project, 12-10/11 on the 0.14 RC: Codex Desktop sessions call prepare_task_context at each task (originator `Codex Desktop` in the session record)"),
+      SESSION_IDENTITY: c("PARTIAL", "DOGFOOD", "recorded as codex / mcp-stdio from the client name (AGENT_REPORTED)"),
+      TASK_LIFECYCLE: c("VERIFIED", "DOGFOOD", "the app's Stop hook runs dev-guard done (DevGuard's hook log names the app's session id)"),
+      VALIDATION_EVIDENCE: c("VERIFIED", "DOGFOOD", "checks matched to the app's own transcript are OBSERVED"),
+      HANDOFF: c("VERIFIED", "DOGFOOD", "each task continues the previous one's outcome and next intent"),
+      POLICY_APPLIED: c("SUPPORTED_NOT_TESTED", "DOCS", "the codex-policy hook is the same project hook the app reads; not installed in a dogfood project yet"),
+      RISKY_ACTION_BLOCK: c("SUPPORTED_NOT_TESTED", "DOCS"),
+      EXTERNAL_CHANGE_CHECK: EXTERNAL_EXEC
+    }
+  },
+  {
+    id: "codex-ide",
+    provider: "openai",
+    client: "Codex IDE extension",
+    surfaces: ["VS Code / Cursor / JetBrains extension"],
+    adapters: ["watch", "mcp-stdio", "stop-hook", "pretool-hook"],
+    location: "local",
+    detection: "MCP clientInfo (AGENT_REPORTED), as the Codex app",
+    setup: ["same as Codex CLI: the extension reads the same ~/.codex/config.toml and project .codex/ files"],
+    limits: ["not run against DevGuard with a real extension session yet"],
+    capabilities: {
+      FILE_CHANGES: WATCH_FILES,
+      CONTEXT: c("SUPPORTED_NOT_TESTED", "DOCS", "shares config.toml with the CLI and the app (OpenAI docs)"),
       SESSION_IDENTITY: c("SUPPORTED_NOT_TESTED", "DOCS"),
       TASK_LIFECYCLE: c("SUPPORTED_NOT_TESTED", "DOCS"),
       VALIDATION_EVIDENCE: c("SUPPORTED_NOT_TESTED", "DOCS"),
       HANDOFF: c("SUPPORTED_NOT_TESTED", "DOCS"),
-      POLICY_APPLIED: c("SUPPORTED_NOT_TESTED", "DOCS", "the same hooks run if the app honours project hooks"),
+      POLICY_APPLIED: c("SUPPORTED_NOT_TESTED", "DOCS", "the same hooks run if the extension honours project hooks"),
       RISKY_ACTION_BLOCK: c("SUPPORTED_NOT_TESTED", "DOCS"),
       EXTERNAL_CHANGE_CHECK: EXTERNAL_EXEC
     }
@@ -345,7 +367,7 @@ export function configuredHere(row: ClientSupport, state: LocalSupportState): { 
   const missing: string[] = [];
   if (row.adapters.includes("watch") && !state.watchRunning) missing.push("dev-guard watch is not running");
   if (row.id === "claude-code" && !state.claudeMcp) missing.push("the Claude Code MCP server is not registered (.mcp.json)");
-  if ((row.id === "codex-cli" || row.id === "codex-desktop-ide") && !state.codexMcp) missing.push("the Codex MCP server is not registered (.codex/config.toml)");
+  if ((row.id === "codex-cli" || row.id === "codex-desktop" || row.id === "codex-ide") && !state.codexMcp) missing.push("the Codex MCP server is not registered (.codex/config.toml)");
   if (row.id === "chatgpt-desktop-commander" && !state.dcShellGuard) missing.push("Desktop Commander shell guard not installed (commands are recorded only if the agent uses the CLI)");
   if (row.id === "claude-connector" && !state.remoteServer) missing.push("dev-guard remote serve is not running");
   if (row.id === "chatgpt-connector") missing.push("needs an OpenAI Secure MCP Tunnel set up by a workspace admin (not detectable from here)");
