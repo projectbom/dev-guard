@@ -14,6 +14,12 @@ On the paths it manages, it applies an execution policy with user approvals. Det
 
 ## Highlights
 
+- **Universal compatibility (provider-independent core).**
+  - **Support matrix.** `dev-guard agent support [--json|--markdown]` lists every AI client and environment (Codex CLI/app/IDE, ChatGPT through Desktop Commander or a connector, Claude Code, Claude Desktop, claude.ai/mobile/Cowork connectors, any MCP client, any shell agent, watch only) against nine capabilities, each `VERIFIED`, `SUPPORTED_NOT_TESTED`, `PARTIAL`, `UNAVAILABLE` or `BLOCKED` with its evidence (real client, dogfood, real server, server test, docs). It overlays what is actually set up on this machine; a client never shows as connected from the table alone. The docs table is generated from the same source and a test keeps it in step. `doctor --governance` and the dashboard's Agents panel point to it.
+  - **New clients without core changes.** Any client names itself with `DEV_GUARD_AGENT_PROVIDER` / `DEV_GUARD_AGENT_CLIENT` (shell or MCP server entry `env`), recorded as AGENT_REPORTED and never above an observed marker.
+  - **Codex policy hook (opt-in).** `install-hooks --agent codex-policy` adds a Codex `PreToolUse` hook for its Bash tool to `.codex/hooks.json` (merged, `--uninstall` removes only it). After you trust it with `/hooks`, guard/strict deny a risky command with an approval id (Codex hooks have no "ask"). Verified with real Codex: a fake deploy was refused before it ran. Fail-open if the hook errors, as Codex defines.
+- **Watch: no more EMFILE on large macOS projects.** When the directories in scope reach the 4,096-path FSEvents cap, or `EMFILE` happens while running, the watch switches to one recursive watch of the project root with the same ignore rules, and reports `READY` instead of `DEGRADED`. `DEV_GUARD_WATCH_BACKEND=chokidar` restores the old watcher.
+
 - **CLI argument safety (bug fix).**
   - **The bug.** An unknown first argument used to run the legacy natural-language task flow. That flow rewrites `.devguard/task.md`, `AI_CONTEXT.md` and the scan caches. On a real project, zsh passed `"agent status --json"` unsplit as one argument and overwrote that project's `task.md`.
   - **Now refused.** These are usage errors (exit 2) decided before any I/O: typos of commands, unknown options, a command line squeezed into one argument, a bare unknown word, stray arguments after `init`, `reset`, `done`, `status` and other fixed-argument commands, and unknown `dev-guard agent` options.
@@ -52,7 +58,7 @@ On the paths it manages, it applies an execution policy with user approvals. Det
 
 | Kind | Result |
 | --- | --- |
-| Unit + integration tests | **580 / 580 PASS**: the 566 earlier tests, plus 5 for argument dispatch, 8 for Desktop Commander, conflicts and relay, and 1 for strict-mode shell wrappers and package scripts |
+| Unit + integration tests | **585 / 585 PASS**: the 566 earlier tests, plus 5 for argument dispatch, 8 for Desktop Commander, conflicts and relay, 1 for strict-mode shell wrappers and package scripts, 1 for the Codex policy hook, 2 for the client support matrix and generic self-identification, and 2 for the recursive watch backend |
 | MCP SDK tests | PASS: stdio, Streamable HTTP and `remote stdio` exercised with the MCP SDK client inside the suite |
 | End-to-end run on a throwaway project (`packages/cli/scripts/e2e-universal-agents.mjs`) | 2026-12-11 full run: 16 of 17 PASS, with step 11 (real Codex) FAIL: `codex exec` refuses MCP tool calls that need approval. With the throwaway server's tools pre-approved (`--codex-model gpt-6-sol`, `--no-claude`): 13 PASS, the real Codex step included |
 | Real ChatGPT (web/mobile) through Desktop Commander's cloud relay | **NOT TESTED**: needs the user's ChatGPT session |
@@ -92,7 +98,7 @@ End-to-end steps:
   - in guard mode: inline code (`node -e`), `eval`, variables as commands and package scripts defined in the same line. These are recorded as `UNVERIFIABLE`; only strict holds them;
   - subprocesses a program starts on its own;
   - agent-marker and TTY checks against a process that removes the markers or allocates a pseudo-terminal: they stop ordinary tool use, not a hostile process;
-  - agents' own shell tools without a hook (Codex);
+  - Codex's own shell tool unless the codex-policy hook is installed and trusted; `apply_patch` and MCP tools always;
   - editor writes, service consoles and other MCP servers.
 - **Concurrent agents are refused or reported, not tracked in parallel.** MCP `prepare_task_context` is not refused (its schema is unchanged), and files are not attributed per agent.
 - **The legacy `task.md` overwritten on the dogfood project was not restored.** No copy exists in the ledger, history, Git or a backup, so it was not reconstructed.

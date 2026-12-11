@@ -77,7 +77,8 @@ export interface GitObserverHealthRecord {
  * in the record: a watch of an older build does not write it (UNKNOWN).
  */
 export interface FileWatcherHealthRecord {
-  backend: "chokidar" | "fs.watch-fallback";
+  /** fs.watch-recursive: one recursive watch of the project root (macOS), used past the directory-watch cap. */
+  backend: "chokidar" | "fs.watch-fallback" | "fs.watch-recursive";
   startedAt: string;
   /** End of the initial traversal. */
   readyAt?: string;
@@ -497,6 +498,9 @@ function assessFileWatcher(watcherState: WatcherState, health: FileWatcherHealth
   if (state === "STARTING") {
     const age = ageOf(health.startedAt, now);
     return { state, reason: `initial scan in progress${age !== undefined ? ` (${Math.round(age / 1000)}s)` : ""}`, ...scope };
+  }
+  if (health.backend === "fs.watch-recursive") {
+    return { state, reason: "every path in scope is watched — one recursive watch of the project root (no per-directory limit)", ...scope };
   }
   const ofLimit = health.dirWatchLimit && health.directories !== undefined ? ` of the ${health.dirWatchLimit} directory watches this platform allows a process` : "";
   const near = health.dirWatchLimit && health.directories !== undefined && health.directories >= Math.floor(health.dirWatchLimit * NEAR_LIMIT_RATIO)

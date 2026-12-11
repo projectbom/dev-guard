@@ -23,6 +23,8 @@ Project ledger (.devguard/events/task-events.jsonl) — the only state store
 Verified Project State · Handoff · Quality Report · Dashboard · `dev-guard agent status`
 ```
 
+**Provider-independent core.** The lifecycle, policy and ledger know nothing about a specific AI. Each client reaches them through an adapter: stdio MCP, remote HTTP MCP, a relay (tunnel), the `dev-guard agent` CLI, the Desktop Commander shell guard, lifecycle hooks (Stop, PreToolUse), or the watch alone. A new AI service needs no core change: it uses one of these adapters, and if DevGuard has no detector for it, it names itself with `DEV_GUARD_AGENT_PROVIDER` / `DEV_GUARD_AGENT_CLIENT` (in its shell, or in its MCP server entry's `env`). That name is recorded as AGENT_REPORTED, never as OBSERVED.
+
 Nothing replaces the existing CLI, MCP server, watch or dashboard. New facts are additional ledger events (`AGENT_ACTIVITY`, `POLICY_DECISION`, `APPROVAL_REQUESTED|GRANTED|DENIED|USED`, `EXTERNAL_ACTIVITY`) folded into `FoldedState.agents`. Older builds skip these events. No database, server or API key is added.
 
 ## Agent sessions
@@ -44,8 +46,8 @@ Who the agent is, and how DevGuard knows it, is recorded on `TASK_STARTED.agent`
 | Field | Source |
 | --- | --- |
 | `transport` | OBSERVED: `mcp-stdio`, `mcp-http`, `cli`, or `cli-desktop-commander-remote` (the shell carries `DC_REMOTE_DEVICE=true`, which Desktop Commander's remote device sets) |
-| `provider` | OBSERVED from `CODEX_THREAD_ID` / `CLAUDE_CODE_SESSION_ID` / `CLAUDECODE`; otherwise AGENT_REPORTED (`--agent-provider`, MCP `clientInfo`); otherwise `unknown` / UNKNOWN |
-| `client` | MCP `clientInfo.name` (AGENT_REPORTED: it is what the client says), or `--client` |
+| `provider` | OBSERVED from `CODEX_THREAD_ID` / `CLAUDE_CODE_SESSION_ID` / `CLAUDECODE`; otherwise AGENT_REPORTED (`--agent-provider`, MCP `clientInfo`, `DEV_GUARD_AGENT_PROVIDER`); otherwise `unknown` / UNKNOWN |
+| `client` | MCP `clientInfo.name` (AGENT_REPORTED: it is what the client says), or `--client` / `DEV_GUARD_AGENT_CLIENT` |
 | `credential` | remote MCP only: the label of the credential the request authenticated with |
 
 DevGuard never guesses the agent from file changes. Desktop Commander does not tell a command which AI client called it, so ChatGPT and Claude through Desktop Commander are `unknown` unless the agent reports itself.
@@ -64,12 +66,40 @@ DevGuard keeps **one current task per project**. What that means when agents cha
 
 | Connection | Detection | Context | Session tracking | Execution control (guard/strict) | External verification |
 | --- | --- | --- | --- | --- | --- |
-| Codex CLI / Desktop (stdio MCP) | FULL with watch | FULL | FULL with a verified Stop hook, else PARTIAL | UNAVAILABLE (Codex's own shell is not hooked) | UNAVAILABLE |
+| Codex CLI / Desktop (stdio MCP) | FULL with watch | FULL | FULL with a verified Stop hook, else PARTIAL | PARTIAL with `install-hooks --agent codex-policy`, once trusted in Codex (Bash tool only) | UNAVAILABLE |
 | Claude Code (stdio MCP) | FULL with watch | FULL | FULL with a verified Stop hook, else PARTIAL | PARTIAL with `install-hooks --agent claude-policy` (Bash tool only) | UNAVAILABLE |
 | ChatGPT / Claude web or mobile via Desktop Commander remote | PARTIAL with watch (edits seen, author not); Desktop Commander history gives work sessions and written files | FULL via `dev-guard agent start` | PARTIAL: explicit start/finish; with the shell guard, activity and checks' exit codes are recorded automatically | PARTIAL: `dev-guard agent exec|run`, and with the shell guard every zsh `start_process` command; never its file tools | PARTIAL (managed commands' exit codes) |
 | Remote MCP over HTTP (`dev-guard remote serve`) | PARTIAL with watch | FULL | PARTIAL (finish_task, disconnect recorded) | UNAVAILABLE (no execution tool by design) | UNAVAILABLE |
 | Relay, e.g. OpenAI Secure MCP Tunnel (`dev-guard remote stdio`) | PARTIAL with watch | FULL | PARTIAL (finish_task, disconnect recorded) | UNAVAILABLE (no execution tool by design) | UNAVAILABLE |
 | Anything else (IDE edits, other tools) | FULL with watch | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE | UNAVAILABLE |
+
+## Client support matrix
+
+What each AI client and environment gets, by capability, and how sure that is. Generated from `src/client-support.ts` (a test keeps this table in step); `dev-guard agent support` prints it with what is actually set up on this machine, and `--json` adds the evidence and reason for every cell.
+
+<!-- client-support-matrix:start -->
+| Client | Adapters | Files | Context | Identity | Lifecycle | Validation | Handoff | Policy | Block | External |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Codex CLI | watch, mcp-stdio, stop-hook, pretool-hook, cli | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL |
+| Codex app / IDE extension | watch, mcp-stdio, stop-hook, pretool-hook | VERIFIED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | PARTIAL |
+| ChatGPT + Desktop Commander | watch, cli, dc-shell-guard | PARTIAL | VERIFIED | PARTIAL | VERIFIED | VERIFIED | VERIFIED | PARTIAL | NOT_TESTED | PARTIAL |
+| ChatGPT custom MCP connector | mcp-tunnel | — | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
+| Claude Code | watch, mcp-stdio, stop-hook, pretool-hook, cli | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL |
+| Claude Desktop (chat) | watch, mcp-stdio | VERIFIED | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
+| Claude web / mobile / Cowork connector | mcp-http | — | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
+| Any MCP client (stdio or HTTP) | watch, mcp-stdio, mcp-http | VERIFIED | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
+| Any agent with a shell (no MCP) | watch, cli | VERIFIED | VERIFIED | PARTIAL | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL |
+| Any editor or agent DevGuard is not connected to | watch | VERIFIED | — | — | PARTIAL | — | PARTIAL | — | — | — |
+
+VERIFIED = a real client or dogfood run showed it; NOT_TESTED = supported path, server side tested (SDK or docs), no real client run; PARTIAL = works with a named gap; — = unavailable; BLOCKED = stopped by something outside DevGuard. `dev-guard agent support --json` has the evidence and the reason for every cell.
+<!-- client-support-matrix:end -->
+
+How it was verified (2026-12-11):
+
+- **Real clients:** Claude Code (`claude -p`, stdio MCP and remote HTTP with a bearer token over loopback) and Codex CLI (`codex exec -m gpt-6-sol`, stdio MCP, resuming the previous agent's outcome; the codex-policy hook refused a fake deploy in guard mode). ChatGPT web through Desktop Commander: a user-run session on 2026-11-19 (start → failing check → passing check → finish).
+- **Real server, scripted caller:** the ChatGPT step of the E2E drives the real Desktop Commander server (`start_process`, `write_file`) instead of ChatGPT; the shell guard held a production deploy and a force push there.
+- **Not run with a real client:** Codex app/IDE, ChatGPT desktop and mobile, ChatGPT connectors through a Secure MCP Tunnel, Claude Desktop, claude.ai / mobile / Cowork connectors, other MCP clients. Their rows say NOT_TESTED; an MCP SDK run is never counted as a real-client pass.
+- **Connected means configured here.** A row counts as set up only from local evidence: watch running, MCP server registered, hooks installed, shell guard installed, remote server running.
 
 ## Desktop Commander bridge (ChatGPT / Claude from web or phone)
 
@@ -214,6 +244,20 @@ This installs a `PreToolUse` hook for Claude Code's Bash tool:
 - **policy.block:** `deny`.
 
 The hook never sees Edit/Write or MCP tools.
+
+### Codex policy hook (opt-in)
+
+```bash
+dev-guard install-hooks --agent codex-policy     # then, in Codex: /hooks → trust it
+dev-guard install-hooks --agent codex-policy --uninstall
+```
+
+This merges a `PreToolUse` hook (matcher `Bash`) into the project's `.codex/hooks.json`, next to any hooks already there. Codex runs project hooks only after you review and trust them with `/hooks`; until then it is installed but not running.
+
+- **observe:** says nothing.
+- **guard / strict:** a command that needs approval is denied with the approval id. Codex hooks have no `ask`, so you grant it with `dev-guard approval grant apr_…` in your terminal and the agent retries.
+- **policy.block:** denied.
+- **Limits.** Only Codex's Bash tool: `apply_patch`, MCP tools and the commands a program starts are not seen. If the hook errors or times out Codex runs the command anyway (fail-open), and a decision is recorded only when the hook ran.
 
 ## Approvals
 

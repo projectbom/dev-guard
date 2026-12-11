@@ -18,9 +18,10 @@ import { assessWatcher, readWatchProcessRecord, type WatchProcessRecord } from "
 import { getAgentStrategyReport } from "./agent-strategies.js";
 import { formatWatchDashboard } from "./watch-format.js";
 import { dashboardTranslations } from "./dashboard-i18n.js";
+import { CLIENT_SUPPORT, SUPPORT_CAPABILITIES } from "./client-support.js";
 import { resolveOpenAIApiKey, writeConfigValue, writeOpenAIApiKey, type OpenAIKeySource } from "./config.js";
 import { getContextEfficiencyReport } from "./context-efficiency.js";
-import { buildAgentOverview, claudePolicyHookInstalled, type AgentOverview } from "./agent-gateway.js";
+import { buildAgentOverview, claudePolicyHookInstalled, codexPolicyHookInstalled, type AgentOverview } from "./agent-gateway.js";
 import { dcShellGuardState } from "./dc-shell-guard.js";
 import { readFolded } from "./governance.js";
 import { linkDesktopCommanderSessions, readDesktopCommanderActivity, type DesktopCommanderActivity } from "./agent-sessions.js";
@@ -228,25 +229,31 @@ export async function startDashboardServer(root: string, options: { port?: numbe
  * dashboard: anything on this machine can POST to localhost, including an agent.
  */
 const agentCache = new Map<string, { at: number; value: Record<string, unknown> }>();
-const dcCache = new Map<string, { at: number; value: DesktopCommanderActivity | undefined; guard: boolean; claudeHook: boolean }>();
+const dcCache = new Map<string, { at: number; value: DesktopCommanderActivity | undefined; guard: boolean; claudeHook: boolean; codexHook: boolean }>();
 export async function dashboardAgents(root: string, now = Date.now()): Promise<Record<string, unknown> | undefined> {
   const cached = agentCache.get(root);
   if (cached && now - cached.at < 5_000) return cached.value;
   const overview: AgentOverview = await buildAgentOverview(root, { includeDesktopCommander: false, now });
   let dc = dcCache.get(root);
   if (!dc || now - dc.at > 60_000) {
-    const [raw, guard, claudeHook, folded] = await Promise.all([
+    const [raw, guard, claudeHook, codexHook, folded] = await Promise.all([
       readDesktopCommanderActivity([root], { sinceMs: now - 7 * 86_400_000 }).catch(() => undefined),
       dcShellGuardState().then((state) => state.installed && state.cliExists !== false).catch(() => false),
       claudePolicyHookInstalled(root).catch(() => false),
+      codexPolicyHookInstalled(root).catch(() => false),
       readFolded(root).catch(() => undefined)
     ]);
-    dc = { at: now, value: raw && folded ? linkDesktopCommanderSessions(raw, folded, guard) : raw, guard, claudeHook };
+    dc = { at: now, value: raw && folded ? linkDesktopCommanderSessions(raw, folded, guard) : raw, guard, claudeHook, codexHook };
     dcCache.set(root, dc);
   }
   const value: Record<string, unknown> = {
     policyMode: overview.policy.mode,
     uncontrolled: overview.policy.uncontrolled,
+    clientSupport: CLIENT_SUPPORT.map((row) => {
+      const statuses = SUPPORT_CAPABILITIES.map((cap) => row.capabilities[cap].status);
+      const count = (status: string) => statuses.filter((value) => value === status).length;
+      return { id: row.id, client: row.client, verified: count("VERIFIED"), partial: count("PARTIAL"), notTested: count("SUPPORTED_NOT_TESTED"), unavailable: count("UNAVAILABLE") + count("BLOCKED") };
+    }),
     watchRunning: overview.watchRunning,
     concurrent: overview.concurrent ?? null,
     sessions: overview.sessions.slice(0, 6).map((session) => ({
@@ -296,6 +303,7 @@ export async function dashboardAgents(root: string, now = Date.now()): Promise<R
     control: [
       { path: "local-mcp", state: "CONTEXT_AND_SESSION" },
       { path: "claude-bash-hook", state: dc.claudeHook ? (overview.policy.mode === "observe" ? "INSTALLED_OBSERVE" : "ENFORCED") : "NOT_INSTALLED" },
+      { path: "codex-bash-hook", state: dc.codexHook ? (overview.policy.mode === "observe" ? "INSTALLED_OBSERVE" : "ENFORCED") : "NOT_INSTALLED" },
       { path: "dc-shell-guard", state: dc.guard ? (overview.policy.mode === "observe" ? "INSTALLED_OBSERVE" : "ENFORCED") : "NOT_INSTALLED" },
       { path: "dc-file-tools", state: "NOT_CONTROLLED" },
       { path: "agent-exec", state: overview.policy.mode === "observe" ? "INSTALLED_OBSERVE" : "ENFORCED" },
@@ -1542,6 +1550,7 @@ function renderOverview(data) {
           '<br>' + esc(t('ovAgentsDcDetect') + ' ' + t('ovAgentsState_' + s.detection) + ' · ' + t('ovAgentsDcSession') + ' ' + (s.linkedTaskIds.length ? s.linkedTaskIds.join(', ') : t('ovAgentsDcNoTask')) + ' · ' + t('ovAgentsDcExec') + ' ' + t('ovAgentsState_' + s.execution)) +
           (s.files.length ? '<br>' + esc(s.files.join(', ')) : '') + '</div>').join('') +
         '<div class="why">' + esc(t('ovAgentsDcNote')) + '</div>') : '') +
+      (ag.clientSupport ? kv(t('ovAgentsClients'), '<span data-testid="ov-agents-clients">' + ag.clientSupport.map(c => esc(c.client + ': ' + t('ovAgentsClientCounts').replace('{v}', c.verified).replace('{p}', c.partial).replace('{n}', c.notTested).replace('{u}', c.unavailable))).join('<br>') + '</span>') : '') +
       (ag.control ? kv(t('ovAgentsControl'), '<span data-testid="ov-agents-control">' + ag.control.map(c => esc(t('ovAgentsPath_' + c.path) + ': ' + t('ovAgentsState_' + c.state))).join('<br>') + '</span>') : '') +
       '</dl><div class="eff-legend-line" data-testid="ov-agents-uncontrolled">' + esc(t('ovAgentsUncontrolled')) + ' ' + esc(ag.uncontrolled.join(' · ')) + '</div></section>';
   }

@@ -1,5 +1,5 @@
 import { chmod, mkdir, stat } from "node:fs/promises";
-import { CLAUDE_POLICY_HOOK_SCRIPT } from "./policy-hook.js";
+import { CLAUDE_POLICY_HOOK_SCRIPT, CODEX_POLICY_HOOK_SCRIPT } from "./policy-hook.js";
 import { assertPolicyChangeAllowed } from "./governance-cli.js";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -16,7 +16,7 @@ interface InstallHooksResult {
   reportPath: string;
 }
 
-type InstallAgent = "claude" | "codex" | "codex-notify" | "all" | "auto" | "claude-policy" | "desktop-commander";
+type InstallAgent = "claude" | "codex" | "codex-notify" | "all" | "auto" | "claude-policy" | "codex-policy" | "desktop-commander";
 
 export interface HookStatus {
   claudeInstalled: boolean;
@@ -58,7 +58,7 @@ export async function runInstallHooks(root: string, args: string[]): Promise<voi
   const force = args.includes("--force");
   const installDispatcher = args.includes("--install-dispatcher");
   const agent = readAgentOption(args);
-  if (agent === "claude-policy" || agent === "desktop-commander") assertPolicyChangeAllowed(process.env);
+  if (agent === "claude-policy" || agent === "codex-policy" || agent === "desktop-commander") assertPolicyChangeAllowed(process.env);
   if (agent === "desktop-commander") {
     const { installDcShellGuard } = await import("./dc-shell-guard.js");
     const result = await installDcShellGuard({ uninstall: args.includes("--uninstall") });
@@ -75,7 +75,12 @@ export async function runInstallHooks(root: string, args: string[]): Promise<voi
     }
     return;
   }
-  const result = agent === "claude-policy" ? await installClaudePolicyHook(root, { force }) : await installHooks(root, { force, agent, installDispatcher });
+  const uninstall = args.includes("--uninstall");
+  const result = agent === "claude-policy"
+    ? uninstall ? await uninstallPolicyHook(root, "claude") : await installClaudePolicyHook(root, { force })
+    : agent === "codex-policy"
+      ? uninstall ? await uninstallPolicyHook(root, "codex") : await installCodexPolicyHook(root, { force })
+      : await installHooks(root, { force, agent, installDispatcher });
   console.log("dev-guard install-hooks");
   console.log(`agent: ${agent}`);
   if (result.created.length > 0) {
@@ -739,6 +744,60 @@ async function installJsonHookConfig(
 
 export const claudePolicyHookPath = `${devguardPaths.hooksDir}/claude-pretool.sh`;
 export const claudePolicyHookCommand = "${CLAUDE_PROJECT_DIR}/.devguard/hooks/claude-pretool.sh";
+export const codexPolicyHookPath = `${devguardPaths.hooksDir}/codex-pretool.sh`;
+/** Resolved from the Git root, as Codex's hook documentation advises (the session cwd may be a subdirectory). */
+export const codexPolicyHookCommand = '"$(git rev-parse --show-toplevel)/.devguard/hooks/codex-pretool.sh"';
+
+/**
+ * Opt-in: Codex's shell tool (matched as `Bash`, unified exec included) asks
+ * DevGuard's execution policy first, through Codex's PreToolUse hook in the
+ * project's `.codex/hooks.json`. Codex runs a project hook only in a trusted
+ * project and only after the user reviewed and trusted it (`/hooks`), so the
+ * install alone enforces nothing until then.
+ */
+export async function installCodexPolicyHook(root: string, options: { force?: boolean } = {}): Promise<InstallHooksResult> {
+  const created: string[] = [];
+  const skipped: string[] = [];
+  const absolute = fromRoot(root, codexPolicyHookPath);
+  if (existsSync(absolute) && !options.force && (await readTextFile(absolute).catch(() => "")) === CODEX_POLICY_HOOK_SCRIPT) {
+    skipped.push(`${codexPolicyHookPath} (up to date)`);
+  } else {
+    await writeTextFile(absolute, CODEX_POLICY_HOOK_SCRIPT);
+    await chmod(absolute, 0o755);
+    created.push(codexPolicyHookPath);
+  }
+  await installJsonHookConfig(root, codexHooksPath, (current) => addPreToolUseHook(current, codexPolicyHookCommand, "codex-pretool"), { force: options.force, mergeExisting: true }, created, skipped);
+  skipped.push("Codex runs it only after you trust it: review it with /hooks in Codex (a changed hook needs a new review).");
+  return { created, skipped, reportPath: hookStatusPath };
+}
+
+/** Removes DevGuard's PreToolUse policy handler (and only that) from the agent's hook file. */
+export async function uninstallPolicyHook(root: string, client: "claude" | "codex"): Promise<InstallHooksResult> {
+  const created: string[] = [];
+  const skipped: string[] = [];
+  const configPath = client === "codex" ? codexHooksPath : claudeSettingsPath;
+  const marker = client === "codex" ? "codex-pretool" : "claude-pretool";
+  const absolute = fromRoot(root, configPath);
+  if (!existsSync(absolute)) {
+    skipped.push(`${configPath} (absent)`);
+    return { created, skipped, reportPath: hookStatusPath };
+  }
+  await installJsonHookConfig(root, configPath, (current) => removePreToolUseHook(current, marker), { mergeExisting: true }, created, skipped);
+  return { created: created.map((entry) => entry.replace(/ \(updated\)$/, " (policy hook removed)")), skipped, reportPath: hookStatusPath };
+}
+
+function removePreToolUseHook(current: JsonObject, marker: string): JsonObject {
+  const next = cloneJsonObject(current);
+  const hooks = isJsonObject(next.hooks) ? next.hooks : undefined;
+  if (!hooks || !Array.isArray(hooks.PreToolUse)) return next;
+  const groups = hooks.PreToolUse.filter(isJsonObject).map((group): JsonObject => ({
+    ...group,
+    hooks: Array.isArray(group.hooks) ? group.hooks.filter((handler) => !(isJsonObject(handler) && typeof handler.command === "string" && handler.command.includes(marker))) : []
+  })).filter((group) => Array.isArray(group.hooks) && group.hooks.length > 0);
+  if (groups.length > 0) hooks.PreToolUse = groups;
+  else delete hooks.PreToolUse;
+  return next;
+}
 
 /**
  * Opt-in: Claude Code's Bash tool asks DevGuard's execution policy first
@@ -756,19 +815,19 @@ export async function installClaudePolicyHook(root: string, options: { force?: b
     await chmod(absolute, 0o755);
     created.push(claudePolicyHookPath);
   }
-  await installJsonHookConfig(root, claudeSettingsPath, (current) => addPreToolUseBashHook(current), { force: options.force, mergeExisting: true }, created, skipped);
+  await installJsonHookConfig(root, claudeSettingsPath, (current) => addPreToolUseHook(current, claudePolicyHookCommand, "claude-pretool"), { force: options.force, mergeExisting: true }, created, skipped);
   return { created, skipped, reportPath: hookStatusPath };
 }
 
-function addPreToolUseBashHook(current: JsonObject): JsonObject {
+function addPreToolUseHook(current: JsonObject, command: string, marker: string): JsonObject {
   const next = cloneJsonObject(current);
   const hooks = isJsonObject(next.hooks) ? next.hooks : {};
   const groups: JsonObject[] = (Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : []).filter(isJsonObject).map((group): JsonObject => ({
     ...group,
-    hooks: Array.isArray(group.hooks) ? group.hooks.filter((handler) => !(isJsonObject(handler) && typeof handler.command === "string" && handler.command.includes("claude-pretool")) || (isJsonObject(handler) && handler.command === claudePolicyHookCommand && group.matcher === "Bash")) : []
+    hooks: Array.isArray(group.hooks) ? group.hooks.filter((handler) => !(isJsonObject(handler) && typeof handler.command === "string" && handler.command.includes(marker)) || (isJsonObject(handler) && handler.command === command && group.matcher === "Bash")) : []
   })).filter((group) => Array.isArray(group.hooks) && group.hooks.length > 0);
-  const existing = groups.find((group) => group.matcher === "Bash" && Array.isArray(group.hooks) && group.hooks.some((handler) => isJsonObject(handler) && handler.command === claudePolicyHookCommand));
-  if (!existing) groups.push({ matcher: "Bash", hooks: [{ type: "command", command: claudePolicyHookCommand, timeout: 30 }] });
+  const existing = groups.find((group) => group.matcher === "Bash" && Array.isArray(group.hooks) && group.hooks.some((handler) => isJsonObject(handler) && handler.command === command));
+  if (!existing) groups.push({ matcher: "Bash", hooks: [{ type: "command", command, timeout: 30 }] });
   hooks.PreToolUse = groups;
   next.hooks = hooks;
   return next;
@@ -867,10 +926,10 @@ function readAgentOption(args: string[]): InstallAgent {
   const index = args.indexOf("--agent");
   if (index < 0) return "auto";
   const value = args[index + 1] as InstallAgent | undefined;
-  if (value === "claude" || value === "codex" || value === "codex-notify" || value === "all" || value === "claude-policy" || value === "desktop-commander") {
+  if (value === "claude" || value === "codex" || value === "codex-notify" || value === "all" || value === "claude-policy" || value === "codex-policy" || value === "desktop-commander") {
     return value;
   }
-  throw new Error("--agent must be one of claude, codex, codex-notify, all, claude-policy, desktop-commander.");
+  throw new Error("--agent must be one of claude, codex, codex-notify, all, claude-policy, codex-policy, desktop-commander.");
 }
 
 function commandAvailable(command: string): boolean {

@@ -181,17 +181,25 @@ export async function claudePolicyHookInstalled(project: string): Promise<boolea
   return text.includes("dev-guard hook claude-pretool") || text.includes("claude-pretool");
 }
 
+/** Codex PreToolUse policy hook installed in this project (hooks.ts installCodexPolicyHook); Codex still runs it only once trusted. */
+export async function codexPolicyHookInstalled(project: string): Promise<boolean> {
+  const text = await readFile(fromRoot(project, ".codex/hooks.json"), "utf8").catch(() => "");
+  return text.includes("codex-pretool");
+}
+
 export async function capabilityInputs(project: string, folded: FoldedState): Promise<CapabilityInputs> {
-  const [watchRunning, policy, claudePolicyHook, hooks] = await Promise.all([
+  const [watchRunning, policy, claudePolicyHook, codexPolicyHook, hooks] = await Promise.all([
     isWatchRunning(project),
     loadPolicy(project),
     claudePolicyHookInstalled(project),
+    codexPolicyHookInstalled(project),
     getHookStatus(project).catch(() => undefined)
   ]);
   return {
     watchRunning,
     policyMode: policy.mode,
     claudePolicyHook,
+    codexPolicyHook,
     stopHook: Boolean(hooks?.claudeLastSuccess || hooks?.codexLastSuccess),
     externalAdapters: (folded.agents?.external ?? []).filter((entry) => entry.evidence === "API_OBSERVED").length
   };

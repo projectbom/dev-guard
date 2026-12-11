@@ -27,9 +27,10 @@ import { redactArgv, redactText, approvalState } from "../dist/agent-governance.
 import { consumeApproval, grantApproval, readFolded, requestApproval } from "../dist/governance.js";
 import { deriveSessions, readDesktopCommanderActivity, shellAttribution, mcpAttribution, SESSION_ACTIVE_WINDOW_MS } from "../dist/agent-sessions.js";
 import { authenticate, createToken, revokeToken, startRemoteServer } from "../dist/remote-mcp.js";
-import { evaluateClaudePreTool } from "../dist/policy-hook.js";
+import { evaluateClaudePreTool, evaluatePreToolPolicy } from "../dist/policy-hook.js";
 import { observeWith } from "../dist/external-adapters.js";
 import { dashboardAgents } from "../dist/dashboard.js";
+import { CLIENT_SUPPORT, SUPPORT_CAPABILITIES, configuredHere, supportMatrixMarkdown } from "../dist/client-support.js";
 import { fixtureEnv } from "./support/fixture-env.js";
 
 process.env.LC_ALL = "en-US";
@@ -38,7 +39,7 @@ process.env.LANG = "en-US";
 const execFileAsync = promisify(execFile);
 const CLI = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 /** No agent marker of the developer's own session reaches a fixture child. */
-const CLEAN = { CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CLAUDECODE: "", CLAUDE_CODE_ENTRYPOINT: "", DC_REMOTE_DEVICE: "", CODEX_SANDBOX: "", DEV_GUARD_AGENT: "" };
+const CLEAN = { CLAUDE_CODE_SESSION_ID: "", CODEX_THREAD_ID: "", CLAUDECODE: "", CLAUDE_CODE_ENTRYPOINT: "", DC_REMOTE_DEVICE: "", CODEX_SANDBOX: "", DEV_GUARD_AGENT: "", DEV_GUARD_AGENT_PROVIDER: "", DEV_GUARD_AGENT_CLIENT: "" };
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([key]) => !(key in CLEAN)));
 const gitIdentity = { GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@example.com" };
 
@@ -328,6 +329,75 @@ test("attribution: observed markers, self-reports and unknown callers stay apart
   assert.equal(remote.provider, "openai");
   assert.equal(remote.providerSource, "AGENT_REPORTED", "clientInfo is what the client says it is");
   assert.equal(remote.credential, "phone");
+  // Generic self-identification: any client names itself without a core change, as a report only.
+  const generic = shellAttribution({ DEV_GUARD_AGENT_PROVIDER: "Gemini", DEV_GUARD_AGENT_CLIENT: "gemini-cli" });
+  assert.equal(generic.provider, "gemini");
+  assert.equal(generic.providerSource, "AGENT_REPORTED");
+  assert.equal(generic.client, "gemini-cli");
+  assert.equal(shellAttribution({ CODEX_THREAD_ID: "t", DEV_GUARD_AGENT_PROVIDER: "gemini" }).provider, "codex", "an env self-report never beats an observed marker");
+  assert.equal(shellAttribution({ DEV_GUARD_AGENT_PROVIDER: "gemini" }, { provider: "cursor" }).provider, "cursor", "an explicit flag wins over the env report");
+  const genericMcp = mcpAttribution({ transport: "mcp-stdio", clientInfo: { name: "some-new-agent" }, reported: { provider: "acme" } });
+  assert.equal(genericMcp.provider, "acme");
+  assert.equal(genericMcp.providerSource, "AGENT_REPORTED");
+  assert.equal(genericMcp.client, "some-new-agent");
+});
+
+test("client support: every client has every capability with evidence; VERIFIED needs a real client or dogfood; the docs table is the generated one", async () => {
+  const ids = new Set();
+  for (const row of CLIENT_SUPPORT) {
+    assert.ok(!ids.has(row.id), `duplicate id ${row.id}`);
+    ids.add(row.id);
+    assert.ok(row.setup.length && row.adapters.length, `${row.id} says how it connects`);
+    for (const cap of SUPPORT_CAPABILITIES) {
+      const cell = row.capabilities[cap];
+      assert.ok(cell, `${row.id} ${cap}`);
+      if (cell.status === "VERIFIED") assert.ok(["REAL_CLIENT", "DOGFOOD"].includes(cell.evidence), `${row.id} ${cap}: an SDK, docs or scripted run is not VERIFIED`);
+      if (cell.status !== "VERIFIED" && cell.status !== "UNAVAILABLE") assert.ok(cell.note || cell.evidence !== "NONE", `${row.id} ${cap} says why it is not verified`);
+    }
+  }
+  for (const id of ["codex-cli", "codex-desktop-ide", "chatgpt-desktop-commander", "chatgpt-connector", "claude-code", "claude-desktop", "claude-connector", "generic-mcp", "cli-agent", "watch-only"]) assert.ok(ids.has(id), `missing ${id}`);
+  // Never claimed: risky-action blocking where DevGuard has no execution path.
+  for (const id of ["chatgpt-connector", "claude-connector", "claude-desktop", "generic-mcp", "watch-only"]) assert.equal(CLIENT_SUPPORT.find((row) => row.id === id).capabilities.RISKY_ACTION_BLOCK.status, "UNAVAILABLE");
+  const doc = await readFile(fileURLToPath(new URL("../../../docs/universal-agents.md", import.meta.url)), "utf8");
+  const block = doc.split("<!-- client-support-matrix:start -->\n")[1]?.split("\n<!-- client-support-matrix:end -->")[0];
+  assert.equal(block, supportMatrixMarkdown(), "docs/universal-agents.md matrix is stale: regenerate it from supportMatrixMarkdown()");
+  // Connected only from local evidence.
+  const none = { watchRunning: false, claudeMcp: false, codexMcp: false, claudePolicyHook: false, codexPolicyHook: false, dcShellGuard: false, remoteServer: false };
+  for (const row of CLIENT_SUPPORT) assert.equal(configuredHere(row, none).configured, false, `${row.id} must not look connected with nothing set up`);
+  const all = { watchRunning: true, claudeMcp: true, codexMcp: true, claudePolicyHook: true, codexPolicyHook: true, dcShellGuard: true, remoteServer: true };
+  assert.equal(configuredHere(CLIENT_SUPPORT.find((row) => row.id === "chatgpt-connector"), all).configured, false, "a tunnel cannot be seen from here");
+  assert.equal(configuredHere(CLIENT_SUPPORT.find((row) => row.id === "claude-code"), all).configured, true);
+});
+
+test("agent support CLI: matrix and local state, read-only; a new MCP client names itself through the server entry's env", { timeout: 60_000 }, async () => {
+  const repo = await fixture();
+  const before = await events(repo);
+  const json = await cli(repo, ["agent", "support", "--json"]);
+  assert.equal(json.code, 0, json.stderr);
+  const parsed = JSON.parse(json.stdout);
+  assert.equal(parsed.local.watchRunning, false);
+  assert.equal(parsed.clients.length, CLIENT_SUPPORT.length);
+  assert.ok(parsed.clients.every((row) => row.here.configured === false), "nothing is set up in a bare fixture");
+  const text = await cli(repo, ["agent", "support"]);
+  assert.match(text.stdout, /\| Codex CLI \|/);
+  assert.match(text.stdout, /not configured — dev-guard watch is not running/);
+  assert.equal((await cli(repo, ["agent", "support", "--markdown"])).stdout.trim(), supportMatrixMarkdown().trim());
+  assert.equal((await cli(repo, ["agent", "support", "--bogus"])).code, 2);
+  assert.equal((await events(repo)).length, before.length, "agent support writes nothing");
+
+  const transport = new StdioClientTransport({ command: process.execPath, args: [CLI, "mcp"], cwd: repo.root, env: fixtureEnv({ ...CLEAN, HOME: repo.home, DEV_GUARD_AGENT_PROVIDER: "acme-ai", DEV_GUARD_AGENT_CLIENT: "acme-desktop" }), stderr: "pipe" });
+  const client = new Client({ name: "acme-mcp-host", version: "1.0.0" });
+  await client.connect(transport);
+  try {
+    await client.callTool({ name: "prepare_task_context", arguments: { task: "rename the value export" } });
+  } finally {
+    await client.close();
+  }
+  const started = (await events(repo, "TASK_STARTED")).at(-1);
+  assert.equal(started.payload.agent.provider, "acme-ai");
+  assert.equal(started.payload.agent.providerSource, "AGENT_REPORTED");
+  assert.equal(started.payload.agent.client, "acme-mcp-host", "the MCP clientInfo name stays the client");
+  assert.equal(started.payload.agent.transport, "mcp-stdio");
 });
 
 test("sessions: GPT (Desktop Commander) → Claude Code → GPT hand off one project state; status is derived, not stored", { timeout: 120_000 }, async () => {
@@ -572,6 +642,42 @@ test("Claude PreToolUse hook: observe says nothing, guard asks, strict denies un
   const answer = JSON.parse(hookOut).hookSpecificOutput;
   assert.equal(answer.hookEventName, "PreToolUse");
   assert.equal(answer.permissionDecision, "deny");
+});
+
+test("Codex PreToolUse hook: guard and strict both hold for a DevGuard approval (Codex has no ask); argv commands; install merges with the Stop hook, uninstall removes only it", { timeout: 60_000 }, async () => {
+  const repo = await fixture({ policy: { mode: "observe" } });
+  const input = { tool_name: "Bash", cwd: repo.root, tool_input: { command: "git push --force origin feature" } };
+  const codex = (value) => evaluatePreToolPolicy(value, { client: "codex" });
+  assert.deepEqual(await codex(input), {});
+  await writeFile(join(repo.root, devguardPaths.config), `${JSON.stringify({ policy: { mode: "guard" } })}\n`);
+  const guard = await codex(input);
+  assert.equal(guard.decision, "deny", "no ask in Codex: guard holds for an approval");
+  const approvalId = /dev-guard approval grant (apr_[0-9a-f]+)/.exec(guard.reason)[1];
+  assert.match(guard.reason, /policy \(guard\)/);
+  // An argv-shaped command is judged the same way.
+  assert.equal((await codex({ ...input, tool_input: { command: ["git", "push", "--force", "origin", "feature"] } })).decision, "deny");
+  assert.deepEqual(await codex({ ...input, tool_input: { command: ["npm", "test"] } }), {});
+  await grant(repo, approvalId);
+  assert.equal((await codex(input)).decision, "allow");
+  const folded = await readFolded(repo.root);
+  assert.ok(folded.agents.policy.some((entry) => entry.path === "codex-pretool" && entry.enforced));
+  // Install: refused from an agent shell; merged next to an existing Stop hook; uninstall removes only the policy handler.
+  await mkdir(join(repo.root, ".codex"), { recursive: true });
+  await writeFile(join(repo.root, ".codex", "hooks.json"), `${JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "keep-me" }] }] } })}\n`);
+  assert.notEqual((await cli(repo, ["install-hooks", "--agent", "codex-policy"], { env: { CODEX_THREAD_ID: "019a0000-0000-0000-0000-000000000002" } })).code, 0);
+  const installed = await cli(repo, ["install-hooks", "--agent", "codex-policy"]);
+  assert.equal(installed.code, 0, installed.stderr);
+  assert.match(installed.stdout, /trust it: review it with \/hooks/);
+  const hooks = JSON.parse(await readFile(join(repo.root, ".codex", "hooks.json"), "utf8")).hooks;
+  assert.equal(hooks.Stop[0].hooks[0].command, "keep-me");
+  assert.equal(hooks.PreToolUse[0].matcher, "Bash");
+  assert.match(hooks.PreToolUse[0].hooks[0].command, /codex-pretool\.sh/);
+  assert.ok(existsSync(join(repo.root, ".devguard", "hooks", "codex-pretool.sh")));
+  const removed = await cli(repo, ["install-hooks", "--agent", "codex-policy", "--uninstall"]);
+  assert.equal(removed.code, 0, removed.stderr);
+  const after = JSON.parse(await readFile(join(repo.root, ".codex", "hooks.json"), "utf8")).hooks;
+  assert.equal(after.PreToolUse, undefined);
+  assert.equal(after.Stop[0].hooks[0].command, "keep-me");
 });
 
 // --- external services and Desktop Commander ------------------------------------------------------

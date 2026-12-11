@@ -13,7 +13,7 @@ import { isContinueRequest, LIMITS } from "./project-state.js";
 import { identityFromMcpContext, toOwner, type ObservedThreadIdentity } from "./thread-ownership.js";
 import { LifecycleRefusal, startAgentTask } from "./agent-lifecycle.js";
 import { executionByKey, resolveExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
-import { mcpAttribution } from "./agent-sessions.js";
+import { mcpAttribution, reportedIdentityFromEnv } from "./agent-sessions.js";
 import { registerRemoteTools } from "./remote-tools.js";
 
 /**
@@ -139,7 +139,7 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
   });
   const callerOf = (extra: { _meta?: unknown } | undefined): ObservedThreadIdentity | undefined => (options.trustProcessEnv ? identityFromMcpContext(process.env, extra?._meta) : undefined);
   const attributionOf = (caller: ObservedThreadIdentity | undefined) =>
-    mcpAttribution({ transport: options.transport, ...(caller ? { identity: caller } : {}), ...(server.server.getClientVersion() ? { clientInfo: server.server.getClientVersion() } : {}), ...(options.credential ? { credential: options.credential.label } : {}) });
+    mcpAttribution({ transport: options.transport, ...(caller ? { identity: caller } : {}), ...(server.server.getClientVersion() ? { clientInfo: server.server.getClientVersion() } : {}), ...(options.credential ? { credential: options.credential.label } : {}), ...(options.trustProcessEnv ? { reported: reportedIdentityFromEnv(process.env) } : {}) });
   if (options.credential?.scope === "read") {
     registerRemoteTools(server, root, options);
     return server;

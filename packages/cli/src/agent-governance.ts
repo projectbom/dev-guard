@@ -77,7 +77,7 @@ export interface PolicyDecisionPayload {
   command: string;
   candidateHash: string;
   /** Which managed path evaluated it. */
-  path: "agent-exec" | "agent-run" | "claude-pretool" | "dc-shell";
+  path: "agent-exec" | "agent-run" | "claude-pretool" | "codex-pretool" | "dc-shell";
   approvalId?: string;
   worktree?: string;
 }

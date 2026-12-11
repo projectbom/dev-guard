@@ -213,7 +213,14 @@ Lockfiles are excluded by default from watch events, but git diff analysis in `d
 
 ## EMFILE Recovery
 
-If you see `EMFILE: too many open files`, try:
+On macOS every directory watch of one process shares a single FSEvents stream capped at 4,096 paths; past the cap every watch fails with `EMFILE`. Since 0.14 the watch handles this itself:
+
+- **At start.** When the directories in scope reach the cap, the watch uses **one recursive watch of the project root** instead of one watch per directory. The same ignore rules (`watch.exclude`, verified caches, linked worktrees, `node_modules`, `--depth`) are applied to every event, so nothing extra reaches the task.
+- **While running.** If `EMFILE` still happens (a large tree appears later), the watcher is rebuilt once with the recursive watch, and the watch state returns to `READY`.
+- `dev-guard status` and the dashboard show it as "one recursive watch of the project root (no per-directory limit)".
+- `DEV_GUARD_WATCH_BACKEND=chokidar` keeps the per-directory watcher; `fs-recursive` forces the recursive one; `auto` is the default. Other platforms keep the per-directory watcher.
+
+If you still see `EMFILE: too many open files`, try:
 
 ```bash
 dev-guard watch --poll

@@ -71,7 +71,17 @@ export function shellAttribution(env: NodeJS.ProcessEnv, reported: { provider?: 
   const base: AgentAttribution = { ...UNKNOWN_ATTRIBUTION, transport: remote ? "cli-desktop-commander-remote" : "cli", transportSource: "OBSERVED" };
   if (env.CODEX_THREAD_ID?.trim()) return { ...base, provider: "codex", providerSource: "OBSERVED", client: "codex", clientSource: "OBSERVED" };
   if (env.CLAUDE_CODE_SESSION_ID?.trim() || env.CLAUDECODE?.trim() === "1") return { ...base, provider: "claude", providerSource: "OBSERVED", client: "claude-code", clientSource: "OBSERVED" };
-  return withReported(base, reported);
+  return withReported(base, { provider: reported.provider ?? env.DEV_GUARD_AGENT_PROVIDER, client: reported.client ?? env.DEV_GUARD_AGENT_CLIENT });
+}
+
+/**
+ * Generic self-identification for any client DevGuard has no detector for:
+ * `DEV_GUARD_AGENT_PROVIDER` / `DEV_GUARD_AGENT_CLIENT` in the agent's shell
+ * or in its MCP server entry's `env`. Always AGENT_REPORTED (anyone can set
+ * an env variable), never OBSERVED, and never above an observed marker.
+ */
+export function reportedIdentityFromEnv(env: NodeJS.ProcessEnv): { provider?: string; client?: string } {
+  return { ...(env.DEV_GUARD_AGENT_PROVIDER?.trim() ? { provider: env.DEV_GUARD_AGENT_PROVIDER } : {}), ...(env.DEV_GUARD_AGENT_CLIENT?.trim() ? { client: env.DEV_GUARD_AGENT_CLIENT } : {}) };
 }
 
 export function mcpAttribution(input: { transport: Extract<AgentTransport, "mcp-stdio" | "mcp-http" | "mcp-tunnel">; identity?: ObservedThreadIdentity; clientInfo?: { name?: string; version?: string }; credential?: string; reported?: { provider?: string; client?: string } }): AgentAttribution {
@@ -118,6 +128,8 @@ export interface CapabilityInputs {
   policyMode: PolicyMode;
   /** Claude Code PreToolUse policy hook installed for this project. */
   claudePolicyHook: boolean;
+  /** Codex PreToolUse policy hook installed for this project (enforced once the user trusted it in Codex). */
+  codexPolicyHook?: boolean;
   /** Completion (Stop) hook verified for the provider. */
   stopHook?: boolean;
   externalAdapters: number;
@@ -140,6 +152,7 @@ export function capabilityFor(agent: AgentAttribution, inputs: CapabilityInputs)
   if (inputs.policyMode !== "observe") {
     if (transport === "cli" || transport === "cli-desktop-commander-remote") control = "PARTIAL";
     if (transport === "mcp-stdio" && agent.provider === "claude" && inputs.claudePolicyHook) control = "PARTIAL";
+    if (transport === "mcp-stdio" && agent.provider === "codex" && inputs.codexPolicyHook) control = "PARTIAL";
   }
   const external: CapabilityLevel = transport === "cli" || transport === "cli-desktop-commander-remote" ? "PARTIAL" : inputs.externalAdapters > 0 ? "PARTIAL" : "UNAVAILABLE";
   return { DETECTION: detection, CONTEXT_INTEGRATION: context, SESSION_TRACKING: session, EXECUTION_CONTROL: control, EXTERNAL_VERIFICATION: external };
@@ -149,7 +162,7 @@ export const CAPABILITY_NOTES: Record<keyof CapabilityMatrix, string> = {
   DETECTION: "file changes seen by `dev-guard watch` (remote agents' edits are seen; who made them is not)",
   CONTEXT_INTEGRATION: "the agent receives DevGuard task context (prepare_task_context / agent start)",
   SESSION_TRACKING: "start, activity and finish are recorded (FULL only with a verified Stop hook)",
-  EXECUTION_CONTROL: "policy is enforced only for commands run through a managed path (agent exec/run, Claude PreToolUse hook) — never FULL",
+  EXECUTION_CONTROL: "policy is enforced only for commands run through a managed path (agent exec/run, the Claude Code or Codex PreToolUse hook, the Desktop Commander shell guard) — never FULL",
   EXTERNAL_VERIFICATION: "external-service changes are observed (managed command exit code, or an adapter reading the service)"
 };
 

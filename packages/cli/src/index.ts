@@ -439,10 +439,13 @@ All commands:
   dev-guard agent status [--json] [--no-desktop-commander]
                                       agent sessions, capability, approvals, policy (read-only)
   dev-guard agent heartbeat [--task-id <id>]
+  dev-guard agent support [--json|--markdown]
+                                      what each AI client gets, how sure that is, what is set up here
   dev-guard policy show [--json] | dev-guard policy check -- <command>
   dev-guard approval list [--all] [--json] | show <id> | grant <id> [--ttl <min>] [--uses <n>] | deny <id> [--reason <text>]
                                       grant/deny only at your own terminal, never from an agent shell
   dev-guard install-hooks --agent claude-policy
+  dev-guard install-hooks --agent codex-policy [--uninstall]   (Codex Bash PreToolUse hook; trust it with /hooks in Codex)
   dev-guard install-hooks --agent desktop-commander [--uninstall]   (zsh shell guard for Desktop Commander's remote device)
                                       opt-in: Claude Code's Bash tool asks the execution policy first
   dev-guard remote serve [--port <n>] [--host <addr>] [--allow-non-loopback]

@@ -355,7 +355,11 @@ export async function runAgentCommand(root: string, args: string[]): Promise<voi
     if (sub === "exec") return await runAgentExec(root, rest);
     if (sub === "status") return await runAgentStatus(root, rest);
     if (sub === "heartbeat") return await runAgentHeartbeat(root, rest);
-    throw new AdapterError(`Unknown subcommand: ${sub ?? "(none)"}`, "Use `dev-guard agent start|run|exec|finish|status|heartbeat` (see `dev-guard --help-advanced`).");
+    if (sub === "support") {
+      const { runAgentSupport } = await import("./governance-doctor.js");
+      return await runAgentSupport(root, rest);
+    }
+    throw new AdapterError(`Unknown subcommand: ${sub ?? "(none)"}`, "Use `dev-guard agent start|run|exec|finish|status|heartbeat|support` (see `dev-guard --help-advanced`).");
   } catch (error) {
     const adapterError = error instanceof AdapterError || error instanceof LifecycleRefusal ? error : undefined;
     printJson({

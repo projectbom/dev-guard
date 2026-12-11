@@ -1,4 +1,4 @@
-import { existsSync, watch as fsWatch } from "node:fs";
+import { existsSync, lstatSync, readdirSync, watch as fsWatch } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import {
@@ -50,6 +50,67 @@ const MAX_TRACKED_EXCLUDED_DIRS = 1_024;
  * system-wide limit).
  */
 const DIR_WATCH_LIMIT: number | undefined = process.platform === "darwin" ? intervalFromEnv("DEV_GUARD_DIR_WATCH_LIMIT", 4_096) : undefined;
+
+/**
+ * File-watcher backends.
+ * - `chokidar`: one fs.watch per directory. On macOS they all share the one
+ *   FSEvents stream capped at DIR_WATCH_LIMIT paths.
+ * - `fs-recursive` (macOS only): ONE recursive fs.watch of the project root —
+ *   one FSEvents path, so no per-directory cap. DevGuard's ignore rule is
+ *   applied to every event instead of before a directory is read.
+ *
+ * `auto` (default) keeps chokidar, and uses `fs-recursive` when the scope
+ * would not fit under the cap: at start (a bounded count of the directories
+ * chokidar would watch), or later, on the first EMFILE (a rebuild switches
+ * the backend). Override: DEV_GUARD_WATCH_BACKEND=chokidar|fs-recursive|auto.
+ */
+type WatcherBackend = "chokidar" | "fs-recursive";
+const RECURSIVE_BACKEND_SUPPORTED = process.platform === "darwin";
+function requestedWatcherBackend(): WatcherBackend | "auto" {
+  const value = process.env.DEV_GUARD_WATCH_BACKEND?.trim();
+  if (value === "chokidar") return "chokidar";
+  if (value === "fs-recursive" && RECURSIVE_BACKEND_SUPPORTED) return "fs-recursive";
+  return "auto";
+}
+
+/**
+ * Directories chokidar would watch, counted with the same ignore rule and
+ * depth, stopping at `stopAt` (a lower bound past that). Synchronous and
+ * read-only: one readdir per directory.
+ */
+export function countWatchedDirectories(
+  root: string,
+  ignored: (path: string, stats?: { isDirectory(): boolean; ino?: number }) => boolean,
+  depth: number,
+  stopAt: number
+): number {
+  let count = 0;
+  const stack: Array<{ abs: string; level: number }> = [{ abs: root, level: 0 }];
+  while (stack.length > 0 && count < stopAt) {
+    const { abs, level } = stack.pop()!;
+    count += 1;
+    if (level >= depth) continue;
+    let entries;
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const child = join(abs, entry.name);
+      let stats;
+      try {
+        stats = lstatSync(child);
+      } catch {
+        continue;
+      }
+      if (ignored(child, stats)) continue;
+      stack.push({ abs: child, level: level + 1 });
+    }
+  }
+  return count;
+}
 
 type WatchStatus = "idle" | "active" | "ready_for_done" | "finalizing" | "processed";
 
@@ -507,6 +568,18 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     console.log(`not watched: ${dir}/ is a verified cache — ${why.evidence.evidence}`);
   };
   const ignored = createWatchIgnored(root, options, worktreeBoundaries, onSeparateTree, { caches: cacheDirs, exclude: options.exclude, onExcluded });
+  const requestedBackend = requestedWatcherBackend();
+  let backend: WatcherBackend = requestedBackend === "auto" ? "chokidar" : requestedBackend;
+  if (requestedBackend === "auto" && RECURSIVE_BACKEND_SUPPORTED && DIR_WATCH_LIMIT !== undefined && !options.poll) {
+    // At the cap chokidar's every directory watch would fail; below it (the
+    // 85 % band included) it works, with the near-limit warning, and a later
+    // EMFILE still switches (onWatchLimit).
+    const counted = countWatchedDirectories(root, ignored, options.depth, DIR_WATCH_LIMIT);
+    if (counted >= DIR_WATCH_LIMIT) {
+      backend = "fs-recursive";
+      console.log(`file watcher: at least ${counted} directories in scope — the ${DIR_WATCH_LIMIT} directory watches macOS allows a process would all fail (EMFILE), so the project is watched with ONE recursive watch instead (no per-directory limit).`);
+    }
+  }
   // Shown always (compact too): these are the user's own decisions, and
   // what they cost must be visible.
   for (const rejected of options.exclude.rejected) console.error(`watch warning: watch.exclude entry "${rejected.entry}" ignored — ${rejected.reason}`);
@@ -533,6 +606,15 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       void rebuildWatcher(why);
     }, wait);
   };
+  // The directory-watch cap was hit (EMFILE): every directory watch of the
+  // process may be failing now. Switch to one recursive watch (macOS), unless
+  // the backend was pinned.
+  const onWatchLimit = () => {
+    if (backend === "fs-recursive" || requestedBackend !== "auto" || !RECURSIVE_BACKEND_SUPPORTED || options.poll) return;
+    backend = "fs-recursive";
+    console.error("watch warning: the directory-watch limit was reached (EMFILE) — switching the file watcher to one recursive watch of the project");
+    scheduleWatcherRebuild("switched to one recursive watch after EMFILE");
+  };
   const rebuildWatcher = async (why: string) => {
     if (rebuilding || shuttingDown) return;
     rebuilding = true;
@@ -541,7 +623,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       // The overlap does not double the directory watches: chokidar shares
       // one fs.watch per path between the watchers of a process (measured
       // on a 3,000-directory tree next to macOS's 4,096 cap: no EMFILE).
-      const next = await createWatcher(root, enqueueChange, options, ignored);
+      const next = await createWatcher(root, enqueueChange, options, ignored, backend, onWatchLimit);
       await watcherReady(next);
       if (shuttingDown) {
         await closeWatcher(next).catch(() => undefined);
@@ -588,7 +670,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       }
     }
   };
-  currentWatcher = await createWatcher(root, enqueueChange, options, ignored);
+  currentWatcher = await createWatcher(root, enqueueChange, options, ignored, backend, onWatchLimit);
   logMemSnapshot("runWatch:after-createWatcher");
   if (memDebugEnabled()) void watcherReady(currentWatcher).then(() => logMemSnapshot("runWatch:watcher-ready", { separateTrees: separateTrees.size }));
   // Independent of the file watcher above: it only appends Git activity to
@@ -657,7 +739,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       health.excluded.userPaths.length ? `${health.excluded.userPaths.length} watch.exclude path(s)` : "",
       health.excluded.separateTrees ? `${health.excluded.separateTrees} separate Git tree(s)` : ""
     ].filter(Boolean);
-    const summary = `${health.directories ?? "?"} directories, initial scan ${((health.readyMs ?? 0) / 1000).toFixed(1)}s${scope.length ? `; not entered: ${scope.join(", ")}` : ""}`;
+    const summary = health.backend === "fs.watch-recursive" ? `one recursive watch of the project root (no per-directory limit)${scope.length ? `; not entered: ${scope.join(", ")}` : ""}` : `${health.directories ?? "?"} directories, initial scan ${((health.readyMs ?? 0) / 1000).toFixed(1)}s${scope.length ? `; not entered: ${scope.join(", ")}` : ""}`;
     if (state === "DEGRADED") {
       if (degradedReportedFor === currentWatcher) return;
       degradedReportedFor = currentWatcher;
@@ -1017,8 +1099,11 @@ async function createWatcher(
   root: string,
   onChange: (path: string) => Promise<void> | void,
   options: WatchOptions,
-  ignored: (path: string, stats?: { isDirectory(): boolean; ino?: number }) => boolean
+  ignored: (path: string, stats?: { isDirectory(): boolean; ino?: number }) => boolean,
+  backend: WatcherBackend = "chokidar",
+  onWatchLimit?: () => void
 ): Promise<unknown> {
+  if (backend === "fs-recursive") return createRecursiveWatcher(root, onChange, options, ignored);
   const existingRoots = watchRoots.map((path) => join(root, path)).filter((path) => existsSync(path));
   const rootWatchPath = join(root, ".");
   const paths = existingRoots.includes(rootWatchPath) ? [rootWatchPath] : existingRoots.length > 0 ? existingRoots : [root];
@@ -1070,6 +1155,7 @@ async function createWatcher(
       errorCounts.set(code, seen + 1);
       health.errors[code] = seen + 1;
       health.lastError = clipText(error.message, 200);
+      if (code === "EMFILE") onWatchLimit?.();
       if (seen > 0) return;
       console.error(`watch warning: ${error.message} — watching continues for every path that could be watched`);
       console.error("recovery:");
@@ -1106,6 +1192,66 @@ async function createWatcher(
   const handle = [watcher];
   healthByWatcher.set(handle, fallbackHealth);
   return handle;
+}
+
+/**
+ * ONE recursive fs.watch of the project root (macOS: one FSEvents path).
+ * Every event is checked against the same ignore rule chokidar uses: its
+ * ancestor directories first (cached briefly, so a new separate Git tree or
+ * cache is noticed within seconds), then the path itself, and the same depth.
+ */
+function createRecursiveWatcher(
+  root: string,
+  onChange: (path: string) => Promise<void> | void,
+  options: WatchOptions,
+  ignored: (path: string, stats?: { isDirectory(): boolean; ino?: number }) => boolean
+): unknown {
+  const startedAt = new Date().toISOString();
+  const health: FileWatcherHealth = { backend: "fs.watch-recursive", startedAt, readyAt: startedAt, readyMs: 0, directories: 1, errors: {} };
+  const decisions = new Map<string, { ignored: boolean; at: number }>();
+  const DECISION_TTL_MS = 2_000;
+  const statsOf = (abs: string) => {
+    try {
+      return lstatSync(abs);
+    } catch {
+      return undefined;
+    }
+  };
+  const dirIgnored = (rel: string, now: number): boolean => {
+    const cached = decisions.get(rel);
+    if (cached && now - cached.at < DECISION_TTL_MS) return cached.ignored;
+    const abs = join(root, rel);
+    const stats = statsOf(abs);
+    const verdict = ignored(abs, stats ?? { isDirectory: () => true });
+    if (decisions.size >= 8_192) decisions.clear();
+    decisions.set(rel, { ignored: verdict, at: now });
+    return verdict;
+  };
+  const pathIgnored = (rel: string): boolean => {
+    const segments = rel.split(sep).filter(Boolean);
+    if (segments.length === 0) return true;
+    if (segments.length - 1 > options.depth) return true;
+    const now = Date.now();
+    for (let index = 1; index < segments.length; index += 1) {
+      if (dirIgnored(segments.slice(0, index).join(sep), now)) return true;
+    }
+    const abs = join(root, rel);
+    return ignored(abs, statsOf(abs) ?? { isDirectory: () => false });
+  };
+  const watcher = fsWatch(root, { recursive: true }, (_event, filename) => {
+    if (!filename) return;
+    const rel = filename.toString();
+    if (pathIgnored(rel)) return;
+    void onChange(rel);
+  });
+  watcher.on("error", (error) => {
+    const code = (error as NodeJS.ErrnoException).code ?? "ERROR";
+    health.errors[code] = (health.errors[code] ?? 0) + 1;
+    health.lastError = clipText(error.message, 200);
+    console.error(`watch warning: ${error.message} (recursive file watcher)`);
+  });
+  healthByWatcher.set(watcher, health);
+  return watcher;
 }
 
 function isWatchUiRefreshPath(path: string): boolean {

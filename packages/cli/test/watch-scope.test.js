@@ -427,7 +427,8 @@ test("7. EMFILE while registering watches (injected): the watch never claims REA
     "};",
     "require('node:module').syncBuiltinESMExports();"
   ].join("\n"));
-  const watch = spawnWatch(repo, { args: ["--manual"], env: { NODE_OPTIONS: `--require ${preload}` } });
+  // Pinned to chokidar: on macOS the default (auto) switches to one recursive watch after an EMFILE (test 7b).
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { NODE_OPTIONS: `--require ${preload}`, DEV_GUARD_WATCH_BACKEND: "chokidar" } });
   try {
     await waitFor(() => /file watcher: DEGRADED — \d+ EMFILE/.test(watch.out.stderr), { timeoutMs: 60_000, what: "DEGRADED line" });
     assert.doesNotMatch(watch.out.stdout, /file watcher: READY/, "READY is never claimed");
@@ -442,6 +443,77 @@ test("7. EMFILE while registering watches (injected): the watch never claims REA
     // What could be watched still is.
     await writeFile(join(repo.root, "src", "app.ts"), "export const value = 3;\n");
     await waitFor(() => watch.out.stdout.includes("change: src/app.ts"), { what: "unaffected source still watched" });
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
+test("7b. EMFILE with the default backend (macOS): reported, then the watch switches to one recursive watch — READY, and the paths that failed are seen again", { skip: process.platform !== "darwin" && "the recursive backend is macOS-only", timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo();
+  for (let index = 0; index < 5; index += 1) await touch(join(repo.root, "src", "emfile-sim", `d${index}`, "x.ts"), "export {};\n");
+  const preload = join(repo.parent, "emfile-preload.cjs");
+  await writeFile(preload, [
+    "const fs = require('node:fs');",
+    "const real = fs.watch;",
+    "fs.watch = function (path, ...rest) {",
+    "  if (String(path).includes('emfile-sim')) {",
+    "    const error = new Error(`EMFILE: too many open files, watch '${path}'`);",
+    "    Object.assign(error, { code: 'EMFILE', errno: -24, syscall: 'watch', path: String(path) });",
+    "    throw error;",
+    "  }",
+    "  return real.call(this, path, ...rest);",
+    "};",
+    "require('node:module').syncBuiltinESMExports();"
+  ].join("\n"));
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { NODE_OPTIONS: `--require ${preload}` } });
+  try {
+    await waitFor(() => /switching the file watcher to one recursive watch/.test(watch.out.stderr), { timeoutMs: 60_000, what: "switch announced" });
+    await waitFor(() => /file watcher refreshed: switched to one recursive watch after EMFILE/.test(watch.out.stdout), { timeoutMs: 60_000, what: "rebuild done" });
+    await waitFor(async () => (await readWatchProcessRecord(repo.root))?.fileWatcher?.backend === "fs.watch-recursive", { what: "record names the recursive backend" });
+    const record = await readWatchProcessRecord(repo.root);
+    assert.equal(fileWatcherState(record.fileWatcher), "READY");
+    assert.match(field(await status(repo), "File watcher") ?? "", /^READY — every path in scope is watched — one recursive watch/);
+    // The directory whose watch failed is seen now.
+    await writeFile(join(repo.root, "src", "emfile-sim", "d0", "x.ts"), "export const fixed = 1;\n");
+    await waitFor(() => watch.out.stdout.includes("change: src/emfile-sim/d0/x.ts"), { what: "edit in the formerly failing directory" });
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
+test("7c. a scope at the directory-watch cap starts with one recursive watch (macOS); the ignore rules, depth and watch.exclude still apply", { skip: process.platform !== "darwin" && "the recursive backend is macOS-only", timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo({ exclude: ["data/big"] });
+  for (let index = 0; index < 110; index += 1) await mkdir(join(repo.root, "src", "many", `d${index}`), { recursive: true });
+  await touch(join(repo.root, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+  await touch(join(repo.root, "data", "big", "dump.csv"), "a,b\n");
+  // A cap of 100 (test hook; the smallest it accepts): ~125 directories in scope.
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { DEV_GUARD_DIR_WATCH_LIMIT: "100" } });
+  try {
+    await waitFor(() => /watched with ONE recursive watch instead/.test(watch.out.stdout), { timeoutMs: 60_000, what: "recursive at start" });
+    await waitFor(async () => (await readWatchProcessRecord(repo.root))?.fileWatcher?.backend === "fs.watch-recursive", { what: "record" });
+    assert.doesNotMatch(watch.out.stderr, /EMFILE/);
+    await writeFile(join(repo.root, "node_modules", "pkg", "index.js"), "module.exports = 2;\n");
+    await writeFile(join(repo.root, "data", "big", "dump.csv"), "a,b,c\n");
+    // An FSEvents stream has no "ready" signal and drops what happens before it starts, so
+    // under load the first edit can fall in that window: edit again until one is seen.
+    for (let attempt = 0; ; attempt += 1) {
+      await writeFile(join(repo.root, "src", "many", "d7", "new.ts"), `export const seen = ${attempt};\n`);
+      try {
+        await waitFor(() => watch.out.stdout.includes("change: src/many/d7/new.ts"), { timeoutMs: 4_000, what: "source edit seen" });
+        break;
+      } catch (error) {
+        if (attempt >= 7) throw error;
+      }
+    }
+    await sleep(1500);
+    assert.doesNotMatch(watch.out.stdout, /change: node_modules\//, "ignored directory");
+    assert.doesNotMatch(watch.out.stdout, /change: data\/big\//, "watch.exclude");
+    // A linked worktree (separate Git tree) stays out, as with chokidar.
+    await writeFile(join(repo.root, ".local", "wt", "source", "src", "app.ts"), "export const value = 9;\n");
+    await sleep(1500);
+    assert.doesNotMatch(watch.out.stdout, /change: \.local\/wt\//, "separate Git tree");
   } finally {
     watch.child.kill("SIGINT");
   }

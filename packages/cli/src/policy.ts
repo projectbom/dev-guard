@@ -1046,7 +1046,7 @@ function hash(text: string): string {
  */
 export function uncontrolledPaths(mode: PolicyMode): string[] {
   const always = [
-    "the agent's own shell tool (Codex/Claude Code Bash, Desktop Commander start_process) unless the command goes through `dev-guard agent exec|run`, the opt-in Claude Code Bash hook, or (zsh only) the opt-in Desktop Commander shell guard",
+    "the agent's own shell tool (Codex/Claude Code Bash, Desktop Commander start_process) unless the command goes through `dev-guard agent exec|run`, the opt-in Claude Code or Codex PreToolUse hook (Bash only; Codex runs it once trusted), or (zsh only) the opt-in Desktop Commander shell guard",
     "editor and file-tool writes (apply_patch, Edit/Write, Desktop Commander write_file/edit_block)",
     "service consoles, other MCP servers and API tokens used outside DevGuard"
   ];
