@@ -170,7 +170,7 @@ export const CLIENT_SUPPORT: ClientSupport[] = [
       TASK_LIFECYCLE: c("VERIFIED", "REAL_CLIENT", "11-19 run"),
       VALIDATION_EVIDENCE: c("VERIFIED", "REAL_CLIENT", "11-19 run (agent run)"),
       HANDOFF: c("VERIFIED", "REAL_CLIENT"),
-      POLICY_APPLIED: c("PARTIAL", "REAL_SERVER", "zsh commands with the guard installed (real Desktop Commander start_process); agent exec otherwise"),
+      POLICY_APPLIED: c("PARTIAL", "DOGFOOD", "zsh commands with the guard installed: real remote Desktop Commander commands on the dogfood project were evaluated (12-11, observe mode; which AI sent them is not recorded); agent exec otherwise"),
       RISKY_ACTION_BLOCK: c("SUPPORTED_NOT_TESTED", "REAL_SERVER", "a production deploy and a force push were held through the real Desktop Commander server; a real ChatGPT session against the guard is pending"),
       EXTERNAL_CHANGE_CHECK: EXTERNAL_EXEC
     }
