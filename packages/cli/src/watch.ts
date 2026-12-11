@@ -496,25 +496,29 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       return;
     }
 
-    // Cancel any pending auto-complete grace timer if new changes arrive
-    if (autoCompleteTimer !== undefined) {
-      clearTimeout(autoCompleteTimer);
-      autoCompleteTimer = undefined;
-    }
-
     try {
       const projectState = await readProjectState(root);
       let fresh = changed;
       if (projectState.lastProcessedAt) {
         // A file written no later than the last completion is that
-        // completion's own write, not new work.
+        // completion's own write, not new work (a path that no longer
+        // exists counts as such: atomic-write and editor temp files).
         const processedAt = projectState.lastProcessedAt;
         fresh = [];
         for (const path of changed) {
           if (!(await pathMtimeAtOrBefore(root, path, processedAt))) fresh.push(path);
         }
         if (fresh.length < changed.length) await refreshExternalDoneState();
+        // Not new work: the auto-finalize grace timer keeps running. (It
+        // used to be cancelled before this check and never re-armed, so a
+        // temp file vanishing in the grace window left the watch waiting
+        // in ready_for_done until the next real edit.)
         if (fresh.length === 0) return;
+      }
+      // New work arrived: cancel the pending auto-finalize grace timer.
+      if (autoCompleteTimer !== undefined) {
+        clearTimeout(autoCompleteTimer);
+        autoCompleteTimer = undefined;
       }
       clearTimeout(stableTimer);
       await recordRuntimeChange(root, fresh, { idleAfterMs: options.stableAfterMs });

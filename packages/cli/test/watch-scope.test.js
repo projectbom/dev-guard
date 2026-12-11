@@ -562,6 +562,39 @@ test("7d. a burst (a copied source tree, then its removal) is recorded in batche
   assert.equal((await watch.exited).code, 0);
 });
 
+test("7e. a temp file vanishing in the auto-finalize grace window does not cancel the finalize (after an earlier completion)", { timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo();
+  const watch = spawnWatch(repo, { args: ["--stable-after", "1", "--auto-complete-delay", "3"] });
+  const autoDone = () => watch.out.stdout.split("auto: done").length - 1;
+  const settling = () => watch.out.stdout.split("auto: settling done").length - 1;
+  try {
+    // A first completion, so lastProcessedAt is set (the rule that drops a
+    // missing path as the completion's own write applies from then on).
+    for (let attempt = 0; autoDone() === 0; attempt += 1) {
+      await writeFile(join(repo.root, "src", "app.ts"), `export const value = ${10 + attempt};\n`);
+      try {
+        await waitFor(() => autoDone() > 0, { timeoutMs: 15_000, what: "first auto-finalize" });
+      } catch (error) {
+        if (attempt >= 3) throw error;
+      }
+    }
+    await sleep(1500);
+    const doneBefore = autoDone();
+    const settlingBefore = settling();
+    const temp = join(repo.root, "src", ".app.ts.swp-tmp");
+    await writeFile(join(repo.root, "src", "app.ts"), "export const value = 99;\n");
+    await writeFile(temp, "swap\n");
+    // In the grace window (stable reached, finalize timer running): the
+    // temp file disappears, as an editor's or an atomic write's does.
+    await waitFor(() => settling() > settlingBefore, { timeoutMs: 20_000, intervalMs: 20, what: "grace window" });
+    await rm(temp, { force: true });
+    await waitFor(() => autoDone() > doneBefore, { timeoutMs: 20_000, what: "the finalize still ran" });
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
 // --- 9. the per-process directory-watch cap (macOS FSEvents: 4,096) -------------------------------------
 
 test("9. near the directory-watch cap: a warning before the cliff, the cap in the record and in status", { skip: process.platform !== "darwin" && "the cap is macOS-only", timeout: 120_000 }, async () => {
