@@ -385,7 +385,13 @@ test("agent support CLI: matrix and local state, read-only; a new MCP client nam
   assert.equal((await cli(repo, ["agent", "support", "--bogus"])).code, 2);
   assert.equal((await events(repo)).length, before.length, "agent support writes nothing");
 
-  const transport = new StdioClientTransport({ command: process.execPath, args: [CLI, "mcp"], cwd: repo.root, env: fixtureEnv({ ...CLEAN, HOME: repo.home, DEV_GUARD_AGENT_PROVIDER: "acme-ai", DEV_GUARD_AGENT_CLIENT: "acme-desktop" }), stderr: "pipe" });
+  // `mcp --project`: a client that starts the server from its own directory
+  // (Claude Desktop has no cwd setting) names the project.
+  assert.equal((await cli(repo, ["mcp", "--bogus"])).code, 2, "unknown mcp option refused");
+  const missing = await cli(repo, ["mcp", "--project", join(repo.home, "no-such-dir")]);
+  assert.equal(missing.code, 2, missing.stderr);
+  assert.match(missing.stderr, /is not a directory/);
+  const transport = new StdioClientTransport({ command: process.execPath, args: [CLI, "mcp", "--project", repo.root], cwd: repo.home, env: fixtureEnv({ ...CLEAN, HOME: repo.home, DEV_GUARD_AGENT_PROVIDER: "acme-ai", DEV_GUARD_AGENT_CLIENT: "acme-desktop" }), stderr: "pipe" });
   const client = new Client({ name: "acme-mcp-host", version: "1.0.0" });
   await client.connect(transport);
   try {

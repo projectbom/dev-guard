@@ -205,8 +205,8 @@ export const CLIENT_SUPPORT: ClientSupport[] = [
     adapters: ["watch", "mcp-stdio"],
     location: "local",
     detection: "MCP clientInfo name (AGENT_REPORTED); DEV_GUARD_AGENT_PROVIDER/CLIENT in the server entry's env",
-    setup: ["add a stdio server to claude_desktop_config.json: command `dev-guard`, args [\"mcp\"], cwd or `--project` for the repository", "dev-guard watch"],
-    limits: ["no hooks: nothing is checked before Claude Desktop's own tools act", "finish is the agent's call (finish_task) — there is no Stop hook"],
+    setup: ["add a stdio server to claude_desktop_config.json: command `dev-guard` (absolute path), args [\"mcp\", \"--project\", \"/abs/path/to/project\"] — Claude Desktop has no working-directory setting", "dev-guard watch"],
+    limits: ["no hooks: nothing is checked before Claude Desktop's own tools act", "no Stop hook: the agent records its outcome with record_task_outcome; the task closes when the watch auto-finalizes the settled edits, on `dev-guard done`, or when the next task starts", "one server entry per project"],
     capabilities: {
       FILE_CHANGES: WATCH_FILES,
       CONTEXT: c("SUPPORTED_NOT_TESTED", "SERVER_TEST", "same stdio server as Claude Code; no real Desktop session run yet"),
@@ -249,7 +249,7 @@ export const CLIENT_SUPPORT: ClientSupport[] = [
     adapters: ["watch", "mcp-stdio", "mcp-http"],
     location: "both",
     detection: "DEV_GUARD_AGENT_PROVIDER / DEV_GUARD_AGENT_CLIENT in the server entry's env, else the MCP clientInfo name (both AGENT_REPORTED)",
-    setup: ["stdio: command `dev-guard`, args [\"mcp\"] (env DEV_GUARD_AGENT_PROVIDER=<name>)", "HTTP: dev-guard remote serve + a bearer token, if the client can send headers"],
+    setup: ["stdio: command `dev-guard`, args [\"mcp\", \"--project\", \"/abs/path/to/project\"] (or the project as the server's working directory; env DEV_GUARD_AGENT_PROVIDER=<name>)", "HTTP: dev-guard remote serve + a bearer token, if the client can send headers"],
     limits: ["DevGuard learns about the client only through what it reports", "nothing is checked before the client's own tools act"],
     capabilities: {
       FILE_CHANGES: WATCH_FILES,

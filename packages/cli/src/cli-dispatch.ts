@@ -72,7 +72,10 @@ const FIXED_ARGUMENTS: Record<string, { flags: string[]; valued?: string[] }> = 
   check: { flags: ["--include-context-files", "--local"] },
   telemetry: { flags: [] },
   update: { flags: ["--write", "--include-context-files"] },
-  "self-check": { flags: [] }
+  "self-check": { flags: [] },
+  // A client that cannot set the server's working directory (Claude Desktop,
+  // most MCP clients) names the project instead.
+  mcp: { flags: [], valued: ["--project"] }
 };
 
 /** Flags the legacy task flow (`runSelf`) understands. */

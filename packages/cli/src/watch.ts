@@ -405,9 +405,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       lastPrintedKey = "";
       await startWatchSession(root);
       if (deferred.length > 0) {
-        for (const p of deferred) {
-          await handleChange(p);
-        }
+        await handleChanges([...new Set(deferred)]);
       } else {
         await printState("idle");
       }
@@ -419,22 +417,23 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     }
   };
 
-  const handleChange = async (path: string) => {
+  /** Whether one watcher event is a change of this project's task (the per-path rules). */
+  const isProjectChange = async (path: string): Promise<boolean> => {
     if (!path) {
-      return;
+      return false;
     }
     if (isWatchUiRefreshPath(path)) {
       await refreshExternalDoneState();
-      return;
+      return false;
     }
     if (isIgnoredWatchPath(path) || isLockfilePath(path, options)) {
-      return;
+      return false;
     }
     // watch.exclude and verified caches: never a project change (the
     // fs.watch fallback and a watcher that entered a directory before it
     // became a cache still deliver events from there).
     const normalizedPath = path.replace(/\\/g, "/");
-    if (matchWatchExclude(options.exclude, normalizedPath)) return;
+    if (matchWatchExclude(options.exclude, normalizedPath)) return false;
     const cache = cacheDirs.cacheAncestorSync(normalizedPath);
     if (cache) {
       // Once per directory (getWatched() walks every watched path).
@@ -442,7 +441,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
         onExcluded(cache.dir, { source: "cache", evidence: cache.evidence });
         scheduleWatcherRebuild(`${cache.dir}/ is a verified cache (${cache.evidence.evidence})`);
       }
-      return;
+      return false;
     }
     const formerCache = excludedAncestor(normalizedPath);
     if (formerCache) {
@@ -451,7 +450,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       excludedDirs.delete(formerCache);
       reportedExclusions.delete(formerCache);
       cacheDirs.forget(formerCache);
-      if (!(await stat(join(root, formerCache)).then(() => true).catch(() => false))) return;
+      if (!(await stat(join(root, formerCache)).then(() => true).catch(() => false))) return false;
     }
     // A separate Git working tree inside the project (a linked worktree under
     // .local/, a nested clone): never a change of the main task. The Git
@@ -469,12 +468,31 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
         trackSeparateTree(boundary.dir, boundary.kind);
         scheduleWatcherRebuild(`${boundary.dir}/ became a separate Git ${boundary.kind === "LINKED" ? "worktree" : "repository"}`);
       }
+      return false;
+    }
+    return true;
+  };
+
+  /**
+   * A batch of watcher events (everything that queued while the previous
+   * batch was handled): the per-path rules for each, then ONE runtime write
+   * and ONE dashboard render for all of them. A burst such as a copied
+   * source tree used to cost a full read and rewrite of runtime.json per
+   * event.
+   */
+  const MAX_CHANGE_LINES_PER_BATCH = 50;
+  const handleChanges = async (paths: string[]) => {
+    const changed: string[] = [];
+    for (const path of paths) {
+      if (await isProjectChange(path)) changed.push(path);
+    }
+    if (changed.length === 0) {
       return;
     }
 
-    // If auto-finalization is actively running, buffer the change for replay afterwards
+    // If auto-finalization is actively running, buffer the changes for replay afterwards
     if (isAutoFinalizing) {
-      pendingDuringFinalize.push(path);
+      pendingDuringFinalize.push(...changed);
       return;
     }
 
@@ -486,12 +504,20 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
 
     try {
       const projectState = await readProjectState(root);
-      if (projectState.lastProcessedAt && (await pathMtimeAtOrBefore(root, path, projectState.lastProcessedAt))) {
-        await refreshExternalDoneState();
-        return;
+      let fresh = changed;
+      if (projectState.lastProcessedAt) {
+        // A file written no later than the last completion is that
+        // completion's own write, not new work.
+        const processedAt = projectState.lastProcessedAt;
+        fresh = [];
+        for (const path of changed) {
+          if (!(await pathMtimeAtOrBefore(root, path, processedAt))) fresh.push(path);
+        }
+        if (fresh.length < changed.length) await refreshExternalDoneState();
+        if (fresh.length === 0) return;
       }
       clearTimeout(stableTimer);
-      const runtime = await recordRuntimeChange(root, path, { idleAfterMs: options.stableAfterMs });
+      await recordRuntimeChange(root, fresh, { idleAfterMs: options.stableAfterMs });
       await printState("active");
       stableTimer = setTimeout(async () => {
         try {
@@ -521,7 +547,8 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
         }
       }, options.stableAfterMs);
       if (!options.compact) {
-        console.log(`change: ${path}`);
+        for (const path of fresh.slice(0, MAX_CHANGE_LINES_PER_BATCH)) console.log(`change: ${path}`);
+        if (fresh.length > MAX_CHANGE_LINES_PER_BATCH) console.log(`change: … and ${fresh.length - MAX_CHANGE_LINES_PER_BATCH} more in this burst`);
       }
     } catch (error) {
       console.error(`watch warning: ${errorMessage(error)}`);
@@ -529,17 +556,34 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     }
   };
 
+  // Events queue up while a batch is handled; the next batch takes all of
+  // them. One drain loop at a time, so batches keep their order.
   let eventQueue = Promise.resolve();
+  let queuedPaths: string[] = [];
+  let draining = false;
   let watcherEventCount = 0;
   const eventCountByPath = new Map<string, number>();
   const enqueueChange = (path: string) => {
     watcherEventCount += 1;
     if (memDebugEnabled()) eventCountByPath.set(path, (eventCountByPath.get(path) ?? 0) + 1);
-    eventQueue = eventQueue
-      .then(() => handleChange(path))
-      .catch((error) => {
-        console.error(`watch warning: ${errorMessage(error)}`);
-      });
+    queuedPaths.push(path);
+    if (draining) return;
+    draining = true;
+    eventQueue = eventQueue.then(async () => {
+      try {
+        while (queuedPaths.length > 0) {
+          const batch = [...new Set(queuedPaths)];
+          queuedPaths = [];
+          try {
+            await handleChanges(batch);
+          } catch (error) {
+            console.error(`watch warning: ${errorMessage(error)}`);
+          }
+        }
+      } finally {
+        draining = false;
+      }
+    });
   };
 
   // Separate Git trees (linked worktrees, nested clones) are kept out of the

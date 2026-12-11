@@ -101,6 +101,59 @@ How it was verified (2026-12-11):
 - **Not run with a real client:** Codex app/IDE, ChatGPT desktop and mobile, ChatGPT connectors through a Secure MCP Tunnel, Claude Desktop, claude.ai / mobile / Cowork connectors, other MCP clients. Their rows say NOT_TESTED; an MCP SDK run is never counted as a real-client pass.
 - **Connected means configured here.** A row counts as set up only from local evidence: watch running, MCP server registered, hooks installed, shell guard installed, remote server running.
 
+## Set up once, then switch AIs freely
+
+The project state lives in the project (`.devguard/`), not in any AI. Switching from Codex to ChatGPT to Claude needs no reinstall and no copy-paste of context: whichever agent starts the next task reads the same ledger. Setup is done once per machine and once per project; after that, daily use is just asking the AI.
+
+### First-time setup
+
+| Once per | Step | Needed for |
+| --- | --- | --- |
+| machine | `npm i -g @dev-guard/cli` (release candidate: `@dev-guard/cli@next`) | everything |
+| project | `dev-guard watch` in the project, and keep it running (a terminal, or a LaunchAgent / service) | file changes for every client; on first start it also registers the stdio MCP server for Claude Code (`.mcp.json`) and Codex (`.codex/config.toml`) and writes the DevGuard section of `AGENTS.md` / `CLAUDE.md` |
+| project | `dev-guard install-hooks --agent claude` and/or `--agent codex` | automatic task close (Stop hook) in Claude Code / Codex |
+| client | approve the project's `dev-guard` MCP server when Claude Code or Codex first asks | context in Claude Code / Codex |
+| client, optional | Claude Desktop or another MCP client: one server entry per project (below) | context without Desktop Commander |
+| machine, optional | `dev-guard install-hooks --agent desktop-commander`, from your own terminal | policy and automatic recording for ChatGPT/Claude through Desktop Commander |
+| ChatGPT, optional | a Project instruction such as "Follow AGENTS.md in the repository; start each task with `dev-guard agent start`" | ChatGPT does not read `AGENTS.md` by itself |
+| project, optional | `dev-guard config set policy.mode guard` plus `install-hooks --agent claude-policy` / `codex-policy` (trust it with `/hooks` in Codex), from your own terminal | holding risky commands for approval |
+
+### Daily use
+
+Nothing per switch. Open the AI you want and ask for the work. The next agent receives the previous task's outcome, next intent and checks, whichever client recorded them. `dev-guard agent status` (or the dashboard) shows who is working and what is waiting.
+
+| Client | What happens on its own | What the user or agent still does |
+| --- | --- | --- |
+| Codex CLI / app / IDE | context at each task (managed `AGENTS.md` → `prepare_task_context`), task close on the Stop hook, file changes | `codex exec` (approval `never`) needs the server's tools pre-approved (`default_tools_approval_mode = "approve"`) |
+| Claude Code (terminal, IDE, desktop Code tab) | context at each task (`CLAUDE.md`), task close on the Stop hook, file changes | nothing |
+| Claude Desktop (chat) / other stdio MCP clients | context when the agent calls `prepare_task_context`, file changes | no hooks: the agent records its outcome with `record_task_outcome`; the task closes when the watch auto-finalizes the edits, on `dev-guard done`, or when the next task starts |
+| ChatGPT / Claude via Desktop Commander (web, desktop, mobile) | with the shell guard: policy before each zsh command, activity and check exit codes on the open remote task; file changes; Desktop Commander work sessions | the agent runs `dev-guard agent start` / `finish` (tell it to, through the Project instruction) |
+| Any shell agent without MCP | file changes | `dev-guard agent start` / `run` / `finish` |
+| Any other editor or tool | file changes (unattributed) | — |
+
+### Standard MCP connection (no Desktop Commander)
+
+Any MCP client that can start a local stdio server gets DevGuard's four tools directly. A client that cannot set the server's working directory names the project with `--project`:
+
+```json
+{
+  "mcpServers": {
+    "dev-guard-myproject": {
+      "command": "/opt/homebrew/bin/dev-guard",
+      "args": ["mcp", "--project", "/Users/me/code/myproject"],
+      "env": { "DEV_GUARD_AGENT_PROVIDER": "anthropic", "DEV_GUARD_AGENT_CLIENT": "claude-desktop" }
+    }
+  }
+}
+```
+
+- **Claude Desktop:** `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows), then restart Claude Desktop. Use the absolute path of `dev-guard` (`which dev-guard`): apps do not get your shell's `PATH`.
+- **Other clients** (Cursor, Gemini CLI, Windsurf, …): the same `command` / `args` / `env` in that client's MCP configuration.
+- **One entry per project.** The server serves one project and refuses a `projectRoot` outside it.
+- **`env` is optional.** It names the client in the ledger (AGENT_REPORTED). Without it, the client's own MCP name is used.
+- **What it does not give.** Execution control and automatic task close: these need hooks (Claude Code, Codex) or the Desktop Commander guard.
+- **Web clients** (claude.ai, ChatGPT) cannot start a local process. They need a public HTTPS endpoint (`remote serve`, Claude connectors only) or a relay (`remote stdio` behind OpenAI Secure MCP Tunnel), both described below.
+
 ## Desktop Commander bridge (ChatGPT / Claude from web or phone)
 
 Works today without an API key or a public endpoint. The agent runs DevGuard in the shell that Desktop Commander gives it:

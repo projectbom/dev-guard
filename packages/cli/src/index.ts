@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
-import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { access, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { runCheck } from "./check.js";
 import { runConfigure } from "./configure.js";
 import { runDashboard } from "./dashboard.js";
@@ -124,7 +124,17 @@ async function main(): Promise<void> {
   }
 
   if (command === "mcp") {
-    await runMcpServer(root);
+    // `--project <dir>` (relative to the working directory): for clients
+    // that start the server from their own directory.
+    const projectIndex = process.argv.indexOf("--project", 3);
+    const projectOption = projectIndex !== -1 ? process.argv[projectIndex + 1] : undefined;
+    const project = projectOption ? resolve(root, projectOption) : root;
+    if (projectOption && !(await stat(project).then((entry) => entry.isDirectory()).catch(() => false))) {
+      console.error(`dev-guard mcp: --project ${project} is not a directory. Nothing was run or written.`);
+      process.exitCode = 2;
+      return;
+    }
+    await runMcpServer(project);
     return;
   }
 
@@ -389,7 +399,7 @@ All commands:
   dev-guard "requirement"
   dev-guard done
   dev-guard handoff [--task "<current task>" [--continue]]
-  dev-guard mcp
+  dev-guard mcp [--project <dir>]
   dev-guard knowledge
   dev-guard status
   dev-guard reset

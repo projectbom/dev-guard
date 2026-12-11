@@ -32,6 +32,7 @@ import { WorktreeBoundaryFilter } from "../dist/worktree-boundary.js";
 import { CacheDirFilter, compileWatchExclude, detectCacheDirSync, matchWatchExclude } from "../dist/watch-scope.js";
 import { assessGitObserver, fileWatcherState, readWatchProcessRecord } from "../dist/watch-process.js";
 import { readProjectEvents } from "../dist/project-state.js";
+import { readRuntimeState } from "../dist/runtime-state.js";
 import { devguardPaths } from "../dist/paths.js";
 import { fixtureEnv } from "./support/fixture-env.js";
 
@@ -514,6 +515,47 @@ test("7c. a scope at the directory-watch cap starts with one recursive watch (ma
     await writeFile(join(repo.root, ".local", "wt", "source", "src", "app.ts"), "export const value = 9;\n");
     await sleep(1500);
     assert.doesNotMatch(watch.out.stdout, /change: \.local\/wt\//, "separate Git tree");
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
+test("7d. a burst (a copied source tree, then its removal) is recorded in batches: every path pending, far fewer runtime writes and renders than events", { skip: process.platform !== "darwin" && "the recursive backend is macOS-only", timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo();
+  for (let index = 0; index < 110; index += 1) await mkdir(join(repo.root, "src", "many", `d${index}`), { recursive: true });
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { DEV_GUARD_DIR_WATCH_LIMIT: "100" } });
+  const renders = () => watch.out.stdout.split("Changes detected (").length - 1;
+  try {
+    await waitFor(async () => (await readWatchProcessRecord(repo.root))?.fileWatcher?.backend === "fs.watch-recursive", { timeoutMs: 60_000, what: "recursive backend" });
+    for (let attempt = 0; ; attempt += 1) {
+      await writeFile(join(repo.root, "src", "warm.ts"), `export const seen = ${attempt};\n`);
+      try {
+        await waitFor(() => watch.out.stdout.includes("change: src/warm.ts"), { timeoutMs: 4_000, what: "stream live" });
+        break;
+      } catch (error) {
+        if (attempt >= 7) throw error;
+      }
+    }
+    // Like an agent's `cp -R` of a source tree: 20 directories × 20 files.
+    const copied = [];
+    for (let dir = 0; dir < 20; dir += 1) {
+      await mkdir(join(repo.root, ".local", "copy-burst", `pkg${dir}`), { recursive: true });
+      for (let file = 0; file < 20; file += 1) copied.push(`.local/copy-burst/pkg${dir}/f${file}.ts`);
+    }
+    const rendersBefore = renders();
+    await Promise.all(copied.map((path) => writeFile(join(repo.root, path), "export {};\n")));
+    await waitFor(async () => {
+      const pending = new Set((await readRuntimeState(repo.root)).pendingChangedFiles);
+      return copied.every((path) => pending.has(path));
+    }, { timeoutMs: 30_000, what: "every copied file pending" });
+    const burstRenders = renders() - rendersBefore;
+    assert.ok(burstRenders < copied.length / 4, `${burstRenders} renders for ${copied.length} files: batched, not one per event`);
+    // The removal of the copy is seen too (a deleted path is a change).
+    const before = watch.out.stdout.length;
+    await rm(join(repo.root, ".local", "copy-burst", "pkg0"), { recursive: true, force: true });
+    await waitFor(() => /change: \.local\/copy-burst\/pkg0(\/|$)/m.test(watch.out.stdout.slice(before)), { timeoutMs: 10_000, what: "removal seen" });
+    assert.doesNotMatch(watch.out.stderr, /EMFILE|watch warning/);
   } finally {
     watch.child.kill("SIGINT");
   }

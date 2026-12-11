@@ -1905,23 +1905,30 @@ export async function readHistoryRecords(root: string, limit = 20): Promise<Hist
   return readBoundedJsonlTail<HistoryRecord>(fromRoot(root, historyPath), HISTORY_TAIL_READ_BYTES, limit);
 }
 
-export async function recordRuntimeChange(root: string, path: string, options: { idleAfterMs?: number } = {}): Promise<RuntimeState> {
-  const normalized = normalizeEventPath(root, path);
-  if (!normalized || isIgnoredWatchPath(normalized)) {
+/**
+ * Records one change, or a batch of them with ONE read and ONE write of
+ * runtime.json (the watch batches a burst such as a copied source tree: per
+ * event, a multi-megabyte runtime.json was re-read and rewritten each time).
+ */
+export async function recordRuntimeChange(root: string, path: string | string[], options: { idleAfterMs?: number } = {}): Promise<RuntimeState> {
+  const normalizedPaths = (Array.isArray(path) ? path : [path])
+    .map((entry) => normalizeEventPath(root, entry))
+    .filter((entry) => entry.length > 0 && !isIgnoredWatchPath(entry));
+  if (normalizedPaths.length === 0) {
     return readRuntimeState(root);
   }
   const now = new Date().toISOString();
   const current = await readRuntimeState(root);
-  const pendingChangedFiles = [...new Set([...current.pendingChangedFiles, normalized])].sort();
+  const pendingChangedFiles = [...new Set([...current.pendingChangedFiles, ...normalizedPaths])].sort();
   const wasIdle = !current.lastStatus || current.lastStatus === "idle" || current.lastStatus === "processed";
   const next: RuntimeState = {
     ...current,
     pendingChangedFiles,
     firstChangedAt: current.firstChangedAt ?? now,
     lastChangedAt: now,
-    lastChangedFile: normalized,
+    lastChangedFile: normalizedPaths[normalizedPaths.length - 1],
     lastActivityAt: now,
-    changeCountSinceIdle: wasIdle ? 1 : (current.changeCountSinceIdle ?? 0) + 1,
+    changeCountSinceIdle: wasIdle ? normalizedPaths.length : (current.changeCountSinceIdle ?? 0) + normalizedPaths.length,
     idleDeadlineAt: options.idleAfterMs ? new Date(Date.now() + options.idleAfterMs).toISOString() : current.idleDeadlineAt,
     idleSinceAt: undefined,
     lastStatus: "active"

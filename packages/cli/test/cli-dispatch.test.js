@@ -115,9 +115,13 @@ async function assertNoWrites(run, label) {
 
 test("classifyTopLevel: commands, typos, unsplit command lines and requests", () => {
   for (const command of TOP_LEVEL_COMMANDS) {
-    if (["init", "done", "knowledge", "status", "reset", "telemetry", "self-check", "check", "update", "handoff"].includes(command)) continue;
+    if (["init", "done", "knowledge", "status", "reset", "telemetry", "self-check", "check", "update", "handoff", "mcp"].includes(command)) continue;
     assert.deepEqual(classifyTopLevel([command, "anything"]), { kind: "command", command });
   }
+  // mcp: only `--project <dir>` (a stray word used to be ignored silently).
+  assert.deepEqual(classifyTopLevel(["mcp", "--project", "/abs/project"]), { kind: "command", command: "mcp" });
+  assert.equal(classifyTopLevel(["mcp", "anything"]).kind, "error");
+  assert.equal(classifyTopLevel(["mcp", "--project"]).kind, "error");
   const errors = [
     ["agent status --json"], // zsh: dev-guard $c
     ["agent status --json", "--no-desktop-commander"],
