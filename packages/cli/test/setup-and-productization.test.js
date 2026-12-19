@@ -22,10 +22,14 @@ import { appendBoundedJsonl, rotateJsonlIfNeeded } from "../dist/artifact-retent
 import { resolveAIAssistOptIn } from "../dist/config.js";
 import { computeRolloverAssessment } from "../dist/rollover.js";
 import { validateProjectRoot } from "../dist/setup.js";
+import { agentCliStubPath } from "./support/agent-cli-stubs.js";
 
 process.env.LC_ALL = "en-US";
 process.env.LC_MESSAGES = "en-US";
 process.env.LANG = "en-US";
+// Both clients' completion hooks are asserted: never depend on whether this machine has the
+// claude / codex CLIs installed (a CI runner has neither). See support/agent-cli-stubs.js.
+process.env.PATH = agentCliStubPath();
 
 const execFileAsync = promisify(execFile);
 const CLI = fileURLToPath(new URL("../dist/index.js", import.meta.url));
