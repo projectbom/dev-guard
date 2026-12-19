@@ -106,6 +106,13 @@ export interface GitWorktreeRef {
   kind: GitWorktreeKind;
   /** Display path: project-relative, or `<outside>/<basename>` — never an absolute external path. */
   path: string;
+  /**
+   * Project lineage for commit de-duplication (0.15): an independent clone of
+   * the same project carries the primary repository's id, so a commit made
+   * in the clone and later fetched or pulled into the main checkout is
+   * counted once. Absent = `repo` (main, linked worktrees, older events).
+   */
+  lineage?: string;
 }
 
 export interface GitBackfillSummary {
@@ -256,7 +263,7 @@ export function applyGitActivity(current: FoldedGitState | undefined, payload: G
       worktree.path = ref.path;
       break;
     case "COMMITS_ADDED": {
-      const keys = [...(payload.commits ?? []).map((commit) => commit.sha), ...(payload.more ?? [])].map((sha) => seenCommitKey(ref.repo, sha));
+      const keys = [...(payload.commits ?? []).map((commit) => commit.sha), ...(payload.more ?? [])].map((sha) => seenCommitKey(ref.lineage ?? ref.repo, sha));
       const seen = new Set(git.seenCommits);
       for (const key of keys) {
         if (seen.has(key)) continue;
@@ -356,7 +363,7 @@ function isDuplicate(git: FoldedGitState, worktree: FoldedGitWorktree | undefine
       const shas = [...(payload.commits ?? []).map((commit) => commit.sha), ...(payload.more ?? [])];
       if (shas.length === 0) return true;
       const seen = new Set(git.seenCommits);
-      return shas.every((sha) => seen.has(seenCommitKey(payload.worktree.repo, sha)));
+      return shas.every((sha) => seen.has(seenCommitKey(payload.worktree.lineage ?? payload.worktree.repo, sha)));
     }
     default:
       // Switches/rewrites: the reflog cursor (above) or, without a reflog,

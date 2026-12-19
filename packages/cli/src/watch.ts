@@ -20,6 +20,9 @@ import { formatWatchDashboard, formatWatchDashboardKey } from "./watch-format.js
 import { openDashboardBrowser, startDashboardServer, type DashboardServerHandle } from "./dashboard.js";
 import { defaultWatchConfig, loadWatchConfig, type WatchConfig } from "./config.js";
 import { formatPreparation, prepareWatchProject, validateProjectRoot } from "./prepare.js";
+import { sweepStaleArtifacts } from "./storage-hygiene.js";
+import { ensureProjectKnowledge } from "./knowledge.js";
+
 import { logMemSnapshot, logTopReads, memDebugEnabled } from "./mem-debug.js";
 import { isWriteBackingOff } from "./write-health.js";
 import { GIT_WATCH_DEFAULTS, startGitWatch, type GitWatchLoop } from "./git-watch.js";
@@ -27,6 +30,17 @@ import { WorktreeBoundaryFilter, classifyGitEntry, type WorktreeBoundaryKind } f
 import { NEAR_LIMIT_RATIO, WATCH_PROCESS_SCHEMA_VERSION, acquireWatchLock, WATCH_RECORD_REFRESH_MS, fileWatcherErrorSummary, fileWatcherState, loadedBuild, observerHealthFromStats, writeWatchProcessRecord, type FileWatcherHealthRecord } from "./watch-process.js";
 import { CacheDirFilter, compileWatchExclude, matchWatchExclude, type CacheEvidence, type WatchExcludeSet } from "./watch-scope.js";
 import { installSpawnFdReserve } from "./spawn-fd-reserve.js";
+
+/** How often the Git observer searches the project for independent clones on its own. */
+const GIT_CLONE_SCAN_MS = 10 * 60_000;
+
+/** What the Git observer does with a separate tree — stated exactly, never more than it does. */
+function separateTreeObserverNote(kind: WorktreeBoundaryKind, observerOn: boolean): string {
+  if (!observerOn) return " (Git observer off: not observed)";
+  return kind === "LINKED"
+    ? " (the Git observer records its commits)"
+    : " (the Git observer records its commits only if it is a clone of this project — same origin or shared history; another repository is skipped)";
+}
 
 const HEARTBEAT_FAILURE_BACKOFF_MS = 5_000;
 /** Test/diagnostic hook (like DEV_GUARD_GIT_POLL_MS): a shorter interval, never below 100 ms. */
@@ -36,6 +50,9 @@ const intervalFromEnv = (name: string, fallback: number): number => {
 };
 /** How often separate Git trees kept out of the file watcher are re-checked (a `.git` removed in place). */
 const SEPARATE_TREE_RECHECK_MS = intervalFromEnv("DEV_GUARD_SEPARATE_TREE_RECHECK_MS", 30_000);
+// A persistent (launchd) watch runs for days: Project Knowledge is re-checked
+// against its fingerprint while idle, not only at watch start.
+const KNOWLEDGE_RECHECK_MS = intervalFromEnv("DEV_GUARD_KNOWLEDGE_RECHECK_MS", 30 * 60_000);
 /** A watcher rebuild (new tree found while watching, or one became a plain directory) at most this often. */
 const WATCHER_REBUILD_MIN_INTERVAL_MS = intervalFromEnv("DEV_GUARD_WATCHER_REBUILD_MIN_MS", 30_000);
 const WATCHER_REBUILD_DEBOUNCE_MS = Math.min(2_000, WATCHER_REBUILD_MIN_INTERVAL_MS);
@@ -223,6 +240,11 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
 
   logMemSnapshot("runWatch:after-prepare-and-printStartup");
   await ensureDevguardWorkspace(root);
+  // Leftovers no process will use again (storage-hygiene.ts). Silent unless something was removed.
+  const hygiene = await sweepStaleArtifacts(root).catch(() => undefined);
+  if (hygiene && hygiene.tempFilesRemoved + hygiene.rotatedLogsRemoved > 0 && !options.compact) {
+    console.log(`storage: removed ${hygiene.tempFilesRemoved} orphaned temp file(s) and ${hygiene.rotatedLogsRemoved} rotated log(s) older than 30 days (${(hygiene.bytesFreed / 1024 / 1024).toFixed(1)} MB) — no record was touched.`);
+  }
   const strategyReport = await getAgentStrategyReport(root);
   logMemSnapshot("runWatch:after-getAgentStrategyReport");
   const runtimeVerified = strategyReport.strategies.some((strategy) => strategy.name !== "manual" && strategy.runtimeVerified);
@@ -460,7 +482,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       if (!options.compact && !reportedBoundaries.has(boundary.dir)) {
         if (reportedBoundaries.size >= 256) reportedBoundaries.clear();
         reportedBoundaries.add(boundary.dir);
-        console.log(`change ignored: ${boundary.dir}/ is a separate Git ${boundary.kind === "LINKED" ? "worktree" : "repository"} — not a change of this project's task${options.gitObserver ? " (the Git observer records its commits)" : ""}`);
+        console.log(`change ignored: ${boundary.dir}/ is a separate Git ${boundary.kind === "LINKED" ? "worktree" : "repository"} — not a change of this project's task${separateTreeObserverNote(boundary.kind, options.gitObserver)}`);
       }
       // Found only now (it appeared while the watch was already inside it):
       // rebuild the file watcher so the tree stops being watched at all.
@@ -603,7 +625,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
   };
   const onSeparateTree = (dir: string, kind: WorktreeBoundaryKind) => {
     if (!trackSeparateTree(dir, kind) || options.compact) return;
-    console.log(`not watched: ${dir}/ is a separate Git ${kind === "LINKED" ? "worktree" : "repository"} — its edits are not this project's task${options.gitObserver ? " (the Git observer records its commits)" : ""}`);
+    console.log(`not watched: ${dir}/ is a separate Git ${kind === "LINKED" ? "worktree" : "repository"} — its edits are not this project's task${separateTreeObserverNote(kind, options.gitObserver)}`);
   };
   const reportedExclusions = new Set<string>();
   const onExcluded = (dir: string, why: WatchExclusion) => {
@@ -699,6 +721,8 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     }
   };
   let lastSeparateTreeCheckAt = Date.now();
+  let lastKnowledgeCheckAt = Date.now();
+  let knowledgeCheckRunning = false;
   const recheckSeparateTrees = async () => {
     lastSeparateTreeCheckAt = Date.now();
     for (const dir of [...separateTrees.keys()]) {
@@ -729,6 +753,13 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     const fallbackMs = Number(process.env.DEV_GUARD_UNCOMMITTED_FALLBACK_MS);
     gitWatch = startGitWatch(root, {
       intervalMs: options.gitPollMs,
+      // Independent clones in the project: the separate Git trees the file
+      // watcher already found (immediately), plus the observer's own bounded
+      // search every few minutes. Only clones of THIS project are observed.
+      observerOptions: {
+        cloneDirsProvider: () => [...separateTrees.entries()].filter(([, kind]) => kind === "CLONE").map(([dir]) => dir),
+        cloneScanMs: GIT_CLONE_SCAN_MS
+      },
       log: options.compact ? undefined : (line) => console.log(line),
       warn: (line) => console.error(`watch warning: ${line}`),
       uncommitted: {
@@ -747,7 +778,7 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
     });
     if (!options.compact) {
       const signals = gitWatch.signals?.enabled ? "edit signals (one watch per separate worktree)" : "a slow periodic check";
-      console.log(`Git observer: on — every ${options.gitPollMs / 1000}s: main + linked worktrees, commits, branch switches, HEAD rewrites; uncommitted changes of separate worktrees via \`git status\` on ${signals}. Observations only — never a task, completion or validation.`);
+      console.log(`Git observer: on — every ${options.gitPollMs / 1000}s: main + linked worktrees and independent clones of this project inside it (same origin or shared history), commits, branch switches, HEAD rewrites; uncommitted changes of separate worktrees via \`git status\` on ${signals}. Observations only — never a task, completion or validation.`);
     }
   } else {
     console.log(`Git observer: off (${options.gitObserverSource === "flag" ? "--no-git-observer" : options.gitObserverSource === "env" ? "DEV_GUARD_GIT_OBSERVER=0" : "watch.gitObserver=false"}) — commits and edits in separate worktrees are not observed.`);
@@ -928,6 +959,20 @@ export async function runWatch(root: string, args: string[]): Promise<void> {
       }
       if (runtimeStatusCache.status === "active") {
         await printState("active");
+      }
+      if (!isAutoFinalizing && !knowledgeCheckRunning && runtimeStatusCache.status !== "active" && Date.now() - lastKnowledgeCheckAt >= KNOWLEDGE_RECHECK_MS) {
+        lastKnowledgeCheckAt = Date.now();
+        knowledgeCheckRunning = true;
+        // Only DevGuard's own generated file is replaced; a failed refresh keeps the previous Knowledge.
+        void ensureProjectKnowledge(root)
+          .then((result) => {
+            if (result.generated) console.log(`Project Knowledge refreshed (${result.status.staleFiles.slice(0, 3).join(", ") || "project files changed"}).`);
+            else if (result.warning) console.error(`watch warning: Project Knowledge not refreshed: ${result.warning}; the previous Knowledge stays in use.`);
+          })
+          .catch((error) => console.error(`watch warning: Project Knowledge check failed: ${errorMessage(error)}`))
+          .finally(() => {
+            knowledgeCheckRunning = false;
+          });
       }
       if ((separateTrees.size > 0 || excludedDirs.size > 0) && Date.now() - lastSeparateTreeCheckAt >= SEPARATE_TREE_RECHECK_MS) {
         await recheckSeparateTrees();

@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { approvalState, UNKNOWN_ATTRIBUTION, type AgentAttribution, type AgentTransport, type AttributionSource, type FoldedTaskActivity, type PolicyMode } from "./agent-governance.js";
 import type { FoldedState, FoldedTask } from "./project-state.js";
+import { redactSensitive } from "./privacy.js";
 import type { ObservedThreadIdentity } from "./thread-ownership.js";
 
 /**
@@ -13,7 +14,13 @@ import type { ObservedThreadIdentity } from "./thread-ownership.js";
  * record.
  */
 
-export type SessionStatus = "IDLE" | "RUNNING" | "WAITING_APPROVAL" | "VALIDATING" | "COMPLETED" | "BLOCKED" | "INTERRUPTED" | "DISCONNECTED" | "UNKNOWN";
+/**
+ * COMPLETED / FAILED / STOPPED / BLOCKED: closed, by its last outcome (PASS or
+ * none / FAIL / STOPPED / BLOCKED). RESUMED: left open, then continued by a
+ * later task. RECONCILED: settled without `done` by `dev-guard ledger
+ * reconcile` (interrupted or abandoned — never completed).
+ */
+export type SessionStatus = "IDLE" | "RUNNING" | "WAITING_APPROVAL" | "VALIDATING" | "COMPLETED" | "FAILED" | "STOPPED" | "BLOCKED" | "RESUMED" | "RECONCILED" | "INTERRUPTED" | "DISCONNECTED" | "UNKNOWN";
 export type CapabilityLevel = "FULL" | "PARTIAL" | "UNAVAILABLE" | "UNKNOWN";
 
 export interface CapabilityMatrix {
@@ -187,12 +194,15 @@ export function deriveSessions(input: DeriveSessionsInput): SessionsOverview {
   const recent = tasks.slice(-(input.limit ?? 12));
   const laterStart = new Map<string, FoldedTask>();
   for (let index = 0; index < tasks.length - 1; index += 1) laterStart.set(tasks[index].taskId, tasks[index + 1]);
+  const continuedBy = new Map<string, FoldedTask>();
+  for (const task of tasks) if (task.continues && !continuedBy.has(task.continues)) continuedBy.set(task.continues, task);
   const sessions = recent.map((task) => sessionFor(task, {
     activity: activityByTask.get(task.taskId),
     pendingApprovals: approvals.filter((approval) => approval.taskId === task.taskId && approvalState(approval, now) === "PENDING").length,
     validations: folded.validations.filter((validation) => validation.taskId === task.taskId && validation.binding !== "UNBOUND"),
     isOpen: !task.closedAt && (task.taskId === input.openTaskId || Boolean(activityByTask.get(task.taskId))),
     replacedBy: !task.closedAt && task.taskId !== input.openTaskId ? laterStart.get(task.taskId) : undefined,
+    continuedBy: continuedBy.get(task.taskId),
     capability: input.capability,
     now
   })).reverse();
@@ -209,6 +219,7 @@ function sessionFor(task: FoldedTask, context: {
   validations: FoldedState["validations"];
   isOpen: boolean;
   replacedBy?: FoldedTask;
+  continuedBy?: FoldedTask;
   capability: CapabilityInputs;
   now: number;
 }): SessionView {
@@ -219,9 +230,15 @@ function sessionFor(task: FoldedTask, context: {
   const outcome = task.outcomes.at(-1)?.status;
   let status: SessionStatus;
   let statusNote: string | undefined;
-  if (task.closedAt) {
-    status = outcome === "BLOCKED" ? "BLOCKED" : "COMPLETED";
+  if (task.reconciled) {
+    status = "RECONCILED";
+    statusNote = `settled as ${task.reconciled.state.toLowerCase()} at ${task.reconciled.at} without \`done\` (${task.reconciled.reason}); not completed`;
+  } else if (task.closedAt) {
+    status = outcome === "BLOCKED" ? "BLOCKED" : outcome === "FAIL" ? "FAILED" : outcome === "STOPPED" ? "STOPPED" : "COMPLETED";
     statusNote = outcome ? `closed with outcome ${outcome}${outcome === "PASS" || outcome === "FAIL" ? " (agent-reported)" : ""}` : "closed without a recorded outcome";
+  } else if (context.continuedBy && context.continuedBy.startedAt > task.startedAt) {
+    status = "RESUMED";
+    statusNote = `left open, then continued by task ${context.continuedBy.taskId} (${context.continuedBy.startedAt}); this one was never closed`;
   } else if (context.activity?.disconnectedAt && context.activity.disconnectedAt >= (context.activity.lastAt ?? "")) {
     status = "DISCONNECTED";
     statusNote = `the agent's connection closed at ${context.activity.disconnectedAt}; the task is still open, not completed`;
@@ -253,7 +270,8 @@ function sessionFor(task: FoldedTask, context: {
     sessionId: task.taskId,
     taskId: task.taskId,
     ...(task.continues ? { continuationId: task.continues } : {}),
-    task: task.task.length > 140 ? `${task.task.slice(0, 139)}…` : task.task,
+    // Task text an older version stored unmasked is masked on the way out (privacy.ts).
+    task: redactSensitive(task.task.length > 140 ? `${task.task.slice(0, 139)}…` : task.task),
     status,
     ...(statusNote ? { statusNote } : {}),
     agent,

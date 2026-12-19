@@ -2,6 +2,7 @@ import { appendFile, mkdir, open, readFile, stat, writeFile } from "node:fs/prom
 import { dirname, join } from "node:path";
 import { recordFileRead } from "./mem-debug.js";
 import { perfMark } from "./perf-debug.js";
+import { redactGeneratedDocument } from "./privacy.js";
 
 export async function readTextFile(path: string, fallback = ""): Promise<string> {
   try {
@@ -201,7 +202,9 @@ export async function writeTextFile(path: string, content: string): Promise<void
   perfMark(`writeTextFile:${path}:mkdir-start`);
   await mkdir(dirname(path), { recursive: true });
   perfMark(`writeTextFile:${path}:mkdir-done`);
-  await writeFile(path, content, "utf8");
+  // Generated reports/prompts/context never carry sensitive values (privacy.ts),
+  // including ones an older version stored in the ledger.
+  await writeFile(path, redactGeneratedDocument(path, content), "utf8");
   perfMark(`writeTextFile:${path}:write-done`);
 }
 

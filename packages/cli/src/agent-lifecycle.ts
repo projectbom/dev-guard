@@ -3,6 +3,7 @@ import { access, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { devguardPaths } from "./paths.js";
+import { projectPrivacyOptions, redactSensitive } from "./privacy.js";
 import { agentGitActivity, readGitObserverAssessment } from "./git-activity-status.js";
 import type { UntaskedWorktreeWork } from "./git-attribution.js";
 import { foldEvents, isContinueRequest, readProjectEvents, TASK_OUTCOME_STATUSES, type FoldedState } from "./project-state.js";
@@ -198,7 +199,8 @@ export async function startAgentTask(input: StartAgentTaskInput): Promise<StartA
 
 /** How a start relates to the task already open (see StartTransition). Never compares text except for a retry before any record. */
 export async function decideAgentStart(root: string, runtime: RuntimeState, input: Pick<StartAgentTaskInput, "task" | "explicitInputs" | "continueCurrentTask" | "caller" | "now" | "execution">): Promise<StartDecision> {
-  const requested = input.task.trim();
+  // Masked exactly as prepareTaskContext stores it, so a re-send compares equal.
+  const requested = redactSensitive(input.task.trim(), projectPrivacyOptions(root));
   // Open by the ledger, not by runtime.json alone: a task already closed
   // (TASK_CLOSED / its finalization) is never open, even if a runtime task
   // was left behind for it — so it is never continued in place, retried or

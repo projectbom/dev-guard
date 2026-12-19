@@ -356,7 +356,7 @@ export async function mcpExecution(
     });
     const [contextRoot, projectReal] = await Promise.all([realpath(context.projectRoot).catch(() => context.projectRoot), realpath(project).catch(() => project)]);
     if (contextRoot !== projectReal) {
-      throw new Error(`workingDirectory ${named} is not a working tree of this project's repository (it belongs to ${contextRoot}). Nothing was recorded.`);
+      throw new Error(`workingDirectory ${named} is not a working tree of this project's repository (it belongs to ${contextRoot}). Nothing was recorded. An independent clone (its own .git) is a separate repository: isolate work with \`git worktree add\` from this project instead.`);
     }
     return context.execution;
   }
@@ -419,6 +419,18 @@ export async function resolveMcpProject(serverRoot: string, requestedRoot?: stri
     if (linked?.execution && linked.execution.absPath === candidateRealRoot) {
       await access(fromRoot(linked.projectRoot, devguardPaths.codeIndex)).catch(() => undefined);
       return { root: linked.projectRoot, execution: linked.execution };
+    }
+    // An independent clone inside the project (its own .git directory): a
+    // separate repository DevGuard never records tasks for — say so, with
+    // the way to keep the work attributable.
+    const [cloneTop, serverTop] = await Promise.all([gitToplevel(candidateRealRoot), gitToplevel(configuredRealRoot)]);
+    if (cloneTop === candidateRealRoot && serverTop && cloneTop !== serverTop) {
+      throw await rootError(
+        `${candidateRealRoot} is an independent Git clone inside this project (its own repository), not this project's working tree: DevGuard records tasks only for the project's main working tree and its linked worktrees. Nothing was recorded.`,
+        configuredRealRoot,
+        candidateRealRoot,
+        "Isolate work with a linked worktree instead (`git worktree add <dir> <branch>`, then pass it as workingDirectory), or call without projectRoot to record in the project itself. The Git observer still records the clone's commits when it is a clone of this project."
+      );
     }
     throw await rootError(
       `DevGuard is not set up in ${candidateRealRoot} (no ${devguardPaths.runtime}).`,

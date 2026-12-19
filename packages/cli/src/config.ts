@@ -1,4 +1,5 @@
 import { defaultConfig, type AIConfig, type AIProviderName, type DevGuardConfig } from "@dev-guard/core";
+import { CODE_INDEX_LIMITS } from "./code-index-policy.js";
 import { fromRoot, readJsonFile, readTextFile, writeTextFile } from "./fs.js";
 import { normalizeLocale } from "./locale.js";
 import { compileWatchExclude } from "./watch-scope.js";
@@ -53,7 +54,16 @@ export const defaultWatchConfig: Required<WatchConfig> = {
 };
 
 // Internal: config.json may have both DevGuardConfig fields and a `watch` section.
-type ConfigFileShape = DevGuardConfig & { watch?: WatchConfig; locale?: string; policy?: PolicyConfig; remote?: RemoteConfig };
+type ConfigFileShape = DevGuardConfig & {
+  watch?: WatchConfig;
+  locale?: string;
+  policy?: PolicyConfig;
+  remote?: RemoteConfig;
+  /** Code index budget (0.15): default 2000 files, clamped to 200–20000 (code-index-policy.ts). */
+  codeIndex?: { maxFiles?: number };
+  /** Record-time masking (0.15): `maskUuids` also masks UUIDs (privacy.ts). */
+  privacy?: { maskUuids?: boolean };
+};
 
 /** `.devguard/config.json` → `remote` (remote-mcp.ts). Off unless set. */
 export interface RemoteConfig {
@@ -350,6 +360,22 @@ function applyConfigValue(config: ConfigFileShape, key: string, value: string): 
   if (key.startsWith("policy.")) return applyPolicyConfigValue(config, key.slice("policy.".length), value);
   if (key.startsWith("remote.")) return applyRemoteConfigValue(config, key.slice("remote.".length), value);
 
+  if (key === "codeIndex.maxFiles") {
+    if (value === "default" || value === "unset") {
+      const { codeIndex: _drop, ...rest } = config;
+      return rest;
+    }
+    const maxFiles = Number(value);
+    if (!Number.isInteger(maxFiles) || maxFiles < CODE_INDEX_LIMITS.minMaxFiles || maxFiles > CODE_INDEX_LIMITS.maxMaxFiles) {
+      throw new Error(`codeIndex.maxFiles must be an integer from ${CODE_INDEX_LIMITS.minMaxFiles} to ${CODE_INDEX_LIMITS.maxMaxFiles} (or "default").`);
+    }
+    return { ...config, codeIndex: { ...(config.codeIndex ?? {}), maxFiles } };
+  }
+  if (key === "privacy.maskUuids") {
+    if (value !== "true" && value !== "false") throw new Error("privacy.maskUuids must be true or false.");
+    return { ...config, privacy: { ...(config.privacy ?? {}), maskUuids: value === "true" } };
+  }
+
   if (key === "locale") {
     const locale = normalizeLocale(value);
     if (!locale) {
@@ -397,7 +423,7 @@ function applyConfigValue(config: ConfigFileShape, key: string, value: string): 
       "watch.dashboard, watch.autoComplete, watch.autoCompleteDelay, watch.stableAfter, " +
       "watch.poll, watch.depth, watch.compact, watch.includeLockfiles, watch.exclude, watch.gitObserver, " +
       "policy.mode, policy.protectedBranches, policy.requireApproval, policy.block, policy.massDeleteThreshold, policy.allow, policy.writableOutside, policy.approvalTtlMinutes, policy.approvalMaxUses, " +
-      "remote.host, remote.port, remote.allowedOrigins"
+      "remote.host, remote.port, remote.allowedOrigins, codeIndex.maxFiles, privacy.maskUuids"
     );
   }
 

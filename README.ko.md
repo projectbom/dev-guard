@@ -547,6 +547,9 @@ Verdict:
 - `update`, `update --write`
 - `doctor`, `telemetry`
 - `self`, `self-check`
+- `doctor --mcp`: DevGuard MCP 등록마다 어느 프로젝트에 기록하는지 확인 (다른 프로젝트를 가리키는 등록, 한 프로젝트에 고정된 사용자 전역 등록은 오류)
+- `ledger tasks`, `ledger reconcile [--apply]`: 전체 작업 상태 확인, 오래 열린 작업을 이벤트 추가로 정리 (기본은 미리보기, 아무것도 삭제하지 않음)
+- `privacy scan`: 0.15 이전 기록에 남은 비밀값·이메일 개수 (새 기록은 기록 시점에 마스킹)
 
 ## 상세 문서
 

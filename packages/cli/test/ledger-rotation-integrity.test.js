@@ -598,3 +598,22 @@ test("15. the developer checkout is untouched by this file", async () => {
   const devAfter = await Promise.all(GUARDED.map((name) => sha256(join(DEV_REPO, name))));
   assert.deepEqual(devAfter, devBefore);
 });
+
+test("0.15: tasks closed by `ledger reconcile` are never reopened by a rotation; untouched open tasks stay open", async () => {
+  const { root, ledger } = await project();
+  const tick = clock();
+  const b = builders(tick);
+  const rec = recorder(root);
+  await seed(root, rec, b);
+  const reconcile = (taskId, state) => ({ type: "TASK_RECONCILED", provenance: "DERIVED", taskId, lineageId: taskId, timestamp: tick(), payload: { state, reason: "fixture: no activity, never closed" } });
+  await rec.append(reconcile("open_0", "ABANDONED"), reconcile("open_1", "INTERRUPTED"));
+  await rotate(ledger, root, rec, b.started("trigger", "Trigger rotation"));
+  const { rotated } = await assertSameAsReference(root, rec.all, "after reconciliation and a rotation");
+  // A reconciled task is settled history: a rotation may retire it (as counts), but never reopens it.
+  for (const [taskId, state] of [["open_0", "ABANDONED"], ["open_1", "INTERRUPTED"]]) {
+    assert.ok(!openTasks(rotated).includes(taskId), `${taskId} never reopened`);
+    const task = rotated.tasks.find((entry) => entry.taskId === taskId);
+    if (task) assert.equal(task.reconciled?.state, state, `${taskId} kept with its label`);
+  }
+  assert.equal(openTasks(rotated).length, 8 + 1, "open_2…open_9 and the trigger stay open");
+});

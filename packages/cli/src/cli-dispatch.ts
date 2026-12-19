@@ -37,6 +37,7 @@ export const TOP_LEVEL_COMMANDS = [
   "doctor",
   "telemetry",
   "ledger",
+  "privacy",
   "report",
   "review",
   "fix-prompt",

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { runPrivacy } from "./privacy-scan.js";
 import { existsSync } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -219,6 +220,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "privacy") {
+    await runPrivacy(root, process.argv.slice(3));
+    return;
+  }
+
   if (command === "report") {
     await runReport(root, process.argv.slice(3));
     return;
@@ -417,9 +423,12 @@ All commands:
                   [--poll] [--include-lockfiles] [--compact|--ultra]
                   [--no-git-observer] [--git-poll-interval <s>]
   dev-guard dashboard [--port <port>] [--no-open]
-  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run] [--governance [--json]]
+  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run] [--governance [--json]] [--mcp [--json]]
   dev-guard telemetry                 task event counts + drift telemetry summary
   dev-guard ledger [repair [--apply]] [--json]
+  dev-guard ledger tasks [--older-than <days>] [--json]
+  dev-guard ledger reconcile [--apply] [--older-than <days>] [--json]
+  dev-guard privacy scan [--json]
                                       ledger generations, last rotation, read-only repair dry run
   dev-guard report [--compact] [--copy] [--json] [--since <ref>]
   dev-guard review [--heuristic] [--fix-prompt] [--copy] [--output <file>] [--copy-fix]

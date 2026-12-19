@@ -9,6 +9,7 @@ import { ensureAgentInstructions, type AgentInstructionInstallSummary } from "./
 import { generateProjectKnowledge, getProjectKnowledgeRefreshStatus, readProjectKnowledge, type ProjectKnowledgeRefreshStatus } from "./knowledge.js";
 import { installHooks, refreshGeneratedHookScripts } from "./hooks.js";
 import { devguardPaths } from "./paths.js";
+import { CODE_INDEX_LIMITS } from "./code-index-policy.js";
 import { ensureCodeIndex, readRuntimeState, writeRuntimeState, type SetupStatus, type SetupStatusStep } from "./runtime-state.js";
 import { ensureMcpSetup, type McpSetupResult } from "./mcp-setup.js";
 import { enumerateProjectFiles } from "./project-files.js";
@@ -107,7 +108,7 @@ export async function prepareProject(root: string, options: PrepareOptions = {})
     label: "Code Index",
     status: indexResult.warning ? "warning" : indexResult.generated ? "done" : "skipped",
     changed: indexResult.generated,
-    detail: indexResult.warning ?? `${indexResult.filesIndexed} files indexed`
+    detail: indexResult.warning ?? `${indexResult.filesIndexed} files indexed${indexResult.toppedUp ? ` (+${indexResult.toppedUp} added)` : ""}${indexResult.pruned ? " (pruned to the index policy)" : ""}`
   });
   await markStep(root, startedAt, setupSteps, "code_index", indexResult.warning ? "warning" : "done", indexResult.warning);
 
@@ -347,7 +348,7 @@ export async function planProjectSetup(root: string): Promise<SetupPlanEntry[]> 
     });
   }
 
-  const index = await readJsonFile<{ files?: Record<string, unknown> }>(fromRoot(root, devguardPaths.codeIndex), {});
+  const index = await readJsonFile<{ files?: Record<string, unknown> }>(fromRoot(root, devguardPaths.codeIndex), {}, { maxBytes: CODE_INDEX_LIMITS.loadCeilingBytes });
   const indexed = Object.keys(index.files ?? {}).length;
   plan.push({ key: "code_index", label: "Code Index", action: indexed > 0 ? "unchanged" : "create", detail: indexed > 0 ? `${indexed} files indexed` : devguardPaths.codeIndex });
 

@@ -406,6 +406,9 @@ export interface GitWatchStats {
   lastUncommittedCheckAt?: string;
   /** Separate worktrees whose latest check showed uncommitted changes. */
   dirtyWorktrees: number;
+  /** Independent clones of this project observed by the last poll, and other repositories skipped. */
+  clones?: number;
+  foreignClones?: number;
   signals?: WorktreeChangeSignalStats;
 }
 
@@ -432,6 +435,7 @@ export class GitWatchLoop {
   private stopped = false;
   private sinceFullPoll = 0;
   private lastWarning: string | undefined;
+  private readonly reportedClones = new Set<string>();
 
   constructor(readonly root: string, private readonly options: GitWatchOptions = {}) {
     this.intervalMs = Math.max(1, options.intervalMs ?? GIT_WATCH_DEFAULTS.intervalMs);
@@ -592,6 +596,20 @@ export class GitWatchLoop {
       const failedChecks = [...this.failedChecks.values()];
       this.stats.lastIncomplete = !result.complete || failedChecks.length > 0;
       delete this.stats.lastError;
+      // Independent clones: one line per clone the first time it is seen,
+      // observed (same project) or skipped (another repository).
+      for (const clone of result.discovery.clones ?? []) {
+        if (this.reportedClones.has(clone.path)) continue;
+        this.reportedClones.add(clone.path);
+        this.options.log?.(`git: independent clone ${clone.path}/ observed as this project (${clone.evidence === "origin" ? "same origin" : clone.evidence === "local-origin" ? "cloned from this project" : "shared history"}) — its commits are recorded once, never twice with the main checkout`);
+      }
+      for (const foreign of result.discovery.foreign ?? []) {
+        if (this.reportedClones.has(foreign.path)) continue;
+        this.reportedClones.add(foreign.path);
+        this.options.log?.(`git: ${foreign.path}/ is another repository (${foreign.reason}) — not observed, nothing of it is recorded`);
+      }
+      this.stats.clones = (result.discovery.clones ?? []).length;
+      this.stats.foreignClones = (result.discovery.foreign ?? []).length;
       if (result.written) {
         this.stats.eventsWritten += result.applied;
         this.options.log?.(`git: ${result.applied} activity event(s) recorded (${[...new Set(result.events.map((event) => event.payload.mode))].join("/")})`);

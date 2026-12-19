@@ -4,6 +4,8 @@
 
 `dev-guard watch` is the entry point for AI-agent work. The first run prepares the project (Code Index, Project Knowledge, MCP, agent instructions, completion hooks) automatically; later runs start immediately. In a Git repository it first appends `.devguard/` and `devguard.backup-*/` to `.gitignore` when Git does not already ignore them — appending only, never reordering or removing lines, never ignoring `AGENTS.md` / `CLAUDE.md` / MCP config, and never changing the Git index (an already-tracked `.devguard/` gets a warning). Preparation enumerates the project once (`git ls-files --cached --others --exclude-standard` inside git, a directory walk otherwise), reads file contents only within fixed budgets sampled across workspace packages, and re-verifies the MCP server only when its config changed. Automatic completion is agent-specific and must be runtime verified.
 
+While it runs, the watch also (0.15): re-checks Project Knowledge against its fingerprint every 30 minutes while idle (`DEV_GUARD_KNOWLEDGE_RECHECK_MS`) and regenerates only DevGuard's own file when the project's structure or manifests changed; hands the independent clones it finds inside the project to the Git Observer, which records the commits of clones of this project once and skips other repositories (see [verified-project-state.md](./verified-project-state.md#independent-clones-015)); and at start removes orphaned temp files of dead writers and rotated logs untouched for 30 days, printing one line when it did.
+
 ```bash
 dev-guard watch
 ```

@@ -1,5 +1,18 @@
 # Changelog
 
+## DevGuard v0.15.0-rc.0 (release candidate, not published)
+
+`@dev-guard/cli` 0.15.0-rc.0 / `@dev-guard/core` 0.11.0 (unchanged). Precision fixes from the 2026-12-18 dogfood audit; no new dependencies, process or ledger file. Details, measurements and limits: [docs/release-notes-v0.15.0.md](./docs/release-notes-v0.15.0.md).
+
+- **Git Observer: independent clones are observed.** The watch now hands the clones it finds to the observer (before, clone discovery never ran outside tests, while the log claimed it did). Classification uses Git evidence: same normalized `origin`, local-path origin chain, or shared root commit; other repositories are skipped and logged once. A commit present in both a clone and the main checkout is recorded once (shared lineage).
+- **Code Index: bounded and never discarded.** Admission policy (source/config > Markdown > data JSON under source dirs; evidence/artifact JSON and `watch.exclude` never) and a budget (`codeIndex.maxFiles`, default 2000). An oversized pre-0.15 index (53.5 MB on the dogfood project, which exceeded the 50 MB limit and silently disabled code ranking) is pruned in place and written compact; restarts top up at most 400 source files instead of rebuilding.
+- **Quality verdict agrees with the verified state.** This task's FAIL/STOPPED/BLOCKED outcome or failed check → BLOCKED; an earlier task's unresolved stop → NEEDS_REVIEW; changed code with no check of this task → NEEDS_REVIEW ("not verified"); earlier tasks' checks never count. Heuristics kept as `changeSetVerdict`.
+- **Task state.** Statuses `FAILED`, `STOPPED`, `RESUMED`, `RECONCILED` alongside the existing ones; `dev-guard ledger tasks`; `dev-guard ledger reconcile [--apply]` closes long-inactive open tasks by appending `TASK_RECONCILED` (never deletes; current task, approvals, running checks and recent work untouched; a later `done` wins).
+- **Privacy.** Record-time masking of keys, tokens, credentials and personal emails in the ledger, history, change log, `runtime.json` and generated documents; pre-0.15 records kept byte-for-byte; `dev-guard privacy scan` (counts only); `privacy.maskUuids` opt-in.
+- **MCP binding.** `dev-guard doctor --mcp` finds cross-project and pinned user-level registrations, shadowed entries, missing registrations and development-checkout builds, each with its fix (exit 1 on error).
+- **Project Knowledge freshness.** Idle re-check every 30 minutes in the watch; `prepare_task_context` warns when Knowledge is stale or the checkout is ≥ 20 commits behind its upstream (local refs).
+- **Hygiene.** `qaResults` bounded to 400 (current task always kept; runtime.json 4.0 → 2.4 MB on the dogfood copy); orphaned temp files and 30-day-old rotated logs removed at watch start; no "0s" durations for unknown check times.
+
 ## DevGuard v0.14.0-rc.0 (release candidate, not published)
 
 `@dev-guard/cli` 0.14.0-rc.0 / `@dev-guard/core` 0.11.0 (unchanged). Universal agents and execution governance. Details, verification and limits: [docs/release-notes-v0.14.0.md](./docs/release-notes-v0.14.0.md) and [docs/universal-agents.md](./docs/universal-agents.md).
