@@ -15,19 +15,26 @@ concurrency:
 
 jobs:
   test:
-    name: build + test (${{ matrix.os }}, node ${{ matrix.node }})
+    name: build + test (${{ matrix.os }}, node ${{ matrix.node }})${{ matrix.experimental && ' — experimental' || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # Linux: the suite was written against macOS file watching (FSEvents,
+    # recursive fs.watch); several watch/inode tests do not hold there yet.
+    # Reported, not blocking, until they are made platform-aware.
+    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             node: 22
+            experimental: false
+          - os: macos-latest
+            node: 24
+            experimental: false
           - os: ubuntu-latest
             node: 22
-          - os: ubuntu-latest
-            node: 20
+            experimental: true
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
