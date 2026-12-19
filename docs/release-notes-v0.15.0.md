@@ -2,6 +2,8 @@
 
 `@dev-guard/cli` 0.15.0-rc.0 / `@dev-guard/core` 0.11.0 (unchanged, not republished). No new dependencies, no new process, no new ledger file. Existing `.devguard` state, settings and MCP/hook registrations keep working; nothing is migrated in place except the Code Index (pruned, see below).
 
+**Upgrading from npm `latest` (0.13.0):** 0.14.0-rc.0 was never published, so this release candidate also contains everything in [v0.14.0](./release-notes-v0.14.0.md) (universal agents and execution governance). Read both notes.
+
 This release fixes the structural problems found by the 2026-12-18 audit of a large dogfood monorepo (≈ 16.6K dirty files, 490 tasks, independent clones and linked worktrees, Codex and Claude Code). Every fix is generic: nothing is specific to that project.
 
 ## Fixes
@@ -90,3 +92,7 @@ Test suite: 614 tests, all passing (596 before: 17 new in `v015-precision.test.j
 - Clone classification needs a local `origin` URL or shared history. A clone without `origin` whose history was rewritten from the root is treated as another repository (fail-closed). So is a clone whose `origin` is a local bare repository (for example a local mirror): a bare repository is not followed as a working tree, so its commits are not observed.
 - Codex passes only an allowlist of environment variables to MCP servers. With a custom `CODEX_HOME`, the DevGuard MCP server looks for Codex transcripts in `~/.codex` and records checks as `UNVERIFIED` (`transcript-unavailable`) instead of `OBSERVED`. Add `env_vars = ["CODEX_HOME"]` to `[mcp_servers.dev-guard]` in that case. The default `~/.codex` needs nothing.
 - Upstream lag is measured against local refs: it is as fresh as the last `git fetch`.
+
+## Publishing
+
+Release candidate: npm dist-tag `next` (`latest` stays 0.13.0), GitHub pre-release `v0.15.0-rc.0` on the approved commit. Procedure and checks: [releasing.md](./releasing.md) and `node scripts/release-preflight.mjs --tag next --expect-sha1 <sha1>`.

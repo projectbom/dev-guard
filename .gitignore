@@ -7,3 +7,5 @@ dist
 .devguard/
 devguard.backup-*/
 *.tgz
+# Release working files (docs/releasing.md).
+.release/

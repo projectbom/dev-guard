@@ -155,7 +155,7 @@ A global `dev-guard` that runs a checkout's `dist/` picks up a rebuild for every
    - optionally, Secure MCP Tunnel with the user's OpenAI Platform tunnel.
 2. Tag and publish, only with explicit approval:
    - npm `latest` is 0.13.0. A release candidate goes out under a prerelease dist-tag, so `npm i -g @dev-guard/cli` keeps installing 0.13.0:
-     `cd packages/cli && pnpm publish --tag next --access public` (pnpm rewrites `workspace:*` to core 0.11.0; npm 10 also refuses a prerelease without `--tag`).
+     `cd packages/cli && pnpm publish --tag next --access public` (pnpm rewrites `workspace:*` to core 0.11.0). `--tag next` is mandatory: without it npm publishes under `latest`, prerelease or not. An earlier version of this note said npm refuses that; npm 10.9.0 does not. 0.14.0-rc.0 was never published; its changes ship in 0.15.0-rc.0, and the procedure is now [releasing.md](./releasing.md).
    - Check afterwards: `npm dist-tag ls @dev-guard/cli` shows `latest: 0.13.0` and `next: 0.14.0-rc.0`. A tester installs it with `npm i -g @dev-guard/cli@next`.
    - `latest` moves only with the final 0.14.0: `npm dist-tag add @dev-guard/cli@0.14.0 latest`.
    - Publishing needs a valid npm login (`npm whoami` answered E401 on the release machine on 2026-12-11).

@@ -667,15 +667,13 @@ New projects no longer get `docs/PROJECT_STATE.md`, `docs/CURRENT_TASK.md`, `doc
 
 ## Alpha Status
 
-Current release target: GitHub Alpha at `https://github.com/projectbom/dev-guard`.
-
-Before release, inspect package contents:
+Releases are cut from GitHub (`projectbom/dev-guard`) and published to npm as `@dev-guard/cli`: release candidates under the `next` dist-tag, final releases under `latest`. Before a release, run the read-only preflight. It checks the tarball, CI, the git/gh/npm accounts and the dist-tag policy:
 
 ```bash
-npm pack --dry-run --cache /private/tmp/dev-guard-npm-cache
+node scripts/release-preflight.mjs --tag next --expect-sha1 <sha1>
 ```
 
-`npm publish` is deferred until npm account and package ownership are ready. The dry-run check is a packaging sanity check, not a required publish step for GitHub Alpha.
+The full procedure is [docs/releasing.md](./docs/releasing.md).
 
 Alpha limitations:
 
@@ -698,4 +696,4 @@ Alpha limitations:
 - [Docs update safety](./docs/update.md)
 - [Review, drift, and local heuristics](./docs/review-and-drift.md)
 - [Task AI and prompt generation](./docs/task-ai.md)
-- [Release checklist](./docs/release-checklist.md)
+- [Release checklist](./docs/release-checklist.md) · [Releasing](./docs/releasing.md)
