@@ -1,5 +1,5 @@
 // Child for spawn-fd-reserve.test.js: fills the low fd numbers like a large chokidar watch, then spawns git.
-import { openSync } from "node:fs";
+import { closeSync, openSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 const run = promisify(execFile);
@@ -9,7 +9,19 @@ if (withReserve) {
   installSpawnFdReserve({ force: true });
 }
 const fds = [];
-while (fds.length < 11_000) fds.push(openSync("/dev/null", "r"));
+while (fds.length < 11_000) {
+  try {
+    fds.push(openSync("/dev/null", "r"));
+  } catch (error) {
+    // The machine cannot hold 11,000 fds (open-file limit or the kernel's
+    // per-process cap): the case under test cannot be built here.
+    if (error.code !== "EMFILE" && error.code !== "ENFILE") throw error;
+    const held = fds.length;
+    for (const fd of fds) closeSync(fd); // stdout itself needs a free fd
+    console.log(JSON.stringify({ cannotFill: held }));
+    process.exit(0);
+  }
+}
 const results = [];
 for (let i = 0; i < 5; i += 1) {
   try {
