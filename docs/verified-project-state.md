@@ -31,6 +31,7 @@ prepare_task_context `state` · Quality Report · Project Handoff · Dashboard
 | `USER_DECISION_RECORDED` | USER_DECISION | decision, scope (`TASK`/`LINEAGE`/`PROJECT`), decisions it supersedes, blockers it parks, whether the text is verbatim |
 | `TASK_CLOSED` | OBSERVED | task-owned changed files (≤40 listed, count, fingerprints), carried dirty work as a count + hash |
 | `COMMAND_OBSERVED` | OBSERVED | validation-like commands the task ran but never reported, with exit code |
+| `TASK_RECONCILED` | DERIVED | (0.15, `dev-guard ledger reconcile --apply` only) closes a long-open task as `INTERRUPTED` or `ABANDONED` with the reason, its last activity and the task that replaced it; a later `TASK_CLOSED` of the same task replaces it |
 | `STATE_CHECKPOINT` | DERIVED | the whole current state, written at the end of the live file just before it rotates (2 MiB); `covers` names the last line it includes |
 
 Staleness and supersession are not events: they are derived from the events and the current files every time the projection is computed.
@@ -106,6 +107,18 @@ Nothing is invented: without transcript evidence a result stays `AGENT_REPORTED`
 | `STOPPED` | Execution stopped on purpose because a designed safety/gate condition was reached ("baseline drift detected, stopped before mutation"). |
 | `BLOCKED` | Work cannot continue until an external dependency, approval or prerequisite changes ("production mutation needs approval"). |
 | `UNKNOWN` | The outcome cannot be established reliably. |
+
+### Quality verdict and the verified state (0.15)
+
+The Quality Report's verdict is reconciled with this projection, so its header and its summary can no longer disagree (before 0.15 a report could show a STOPPED/BLOCKED outcome at the top and `PASS` as the verdict, because the verdict came from change-set heuristics only):
+
+- the change-set heuristics are kept as `changeSetVerdict` and labelled "Change-set review (heuristics)";
+- the outcome of **this task** (or of the task it directly continues): `FAIL`/`STOPPED`/`BLOCKED` → `BLOCKED`, `UNKNOWN` → `NEEDS_REVIEW`;
+- an **earlier, unrelated** task's stop still in force → `NEEDS_REVIEW` ("not resolved by this task") — never `PASS` under it, never this task's failure;
+- **this task's** checks: a failed one → `BLOCKED`; unknown or contradicted → `NEEDS_REVIEW`; code changed with no check of this task → `NEEDS_REVIEW` ("not verified" — a suggested command is not a result);
+- checks recorded by earlier tasks are listed as a count ("not this task's verification") and never support this task's verdict.
+
+The same reconciliation runs again when a check is recorded after `done`. The worst of all items wins; nothing raises the verdict above the heuristics.
 
 `STOPPED` says a run ended at a gate; `BLOCKED` says it waits. Neither is presented as an unresolved failure, and neither promises nothing is wrong: an executor defect or unfinished work can be what tripped the gate, so the agent says so in `reason`.
 
@@ -195,3 +208,12 @@ Nothing is migrated destructively. On the first 0.12 call, the ledger starts and
 - **`prepare_task_context`**: a short `gitActivity` block, only once Git work (commits, switches, rewrites) or uncommitted changes in a separate worktree were recorded. It is never linked to the new task.
 - **Linked worktrees and the file watcher.** A change inside a directory with its own `.git` entry (a linked worktree or a nested clone) is not a change of the project's task. The watch ignores it ("change ignored: … is a separate Git worktree") instead of recording it as pending or auto-finalizing on it. Submodules stay watched.
 - **File watcher state.** `dev-guard status` (under `Watcher`), the dashboard and `watch-process.json` report the file watcher as `STARTING`, `READY`, `DEGRADED`, `STOPPED` or `UNKNOWN` (a watch that predates the field). `READY` means the initial traversal finished and every path in scope registered. Any registration error (macOS `EMFILE` above all) means some path is not watched, so it is `DEGRADED` however long the process keeps running, with a notice that points to `watch.exclude`. Verified caches and `watch.exclude` paths are never traversed; status lists the exclusions.
+
+### Independent clones (0.15)
+
+`dev-guard watch` passes the separate Git trees it finds inside the project to the Git Observer, which then classifies each independent clone (its own `.git`, not a linked worktree) once per scan (every 10 minutes, and whenever the set changes):
+
+- **this project**: same normalized `origin` URL (`git@host:org/repo.git`, `https://host/org/repo`, `ssh://…` compare equal); or an `origin` that is a local path leading, within 3 hops, to the project or to an accepted clone; or, with no `origin`, a root commit shared with the project;
+- **another repository**: a different `origin`, or no `origin` and no shared history. It is logged once ("not observed") and nothing of it is recorded.
+
+A clone of this project shares the project's commit **lineage** (`worktree.lineage` on its events): a commit that reaches both the clone and the main checkout (push, pull, fetch) is recorded once, not once per repository. Clone commits are Git facts like any other observation; they never become a task, completion or validation. MCP and `dev-guard agent` still refuse to record a task from inside an independent clone and say why — use `git worktree add` (linked worktrees are first-class execution trees) or pass the project as `workingDirectory`.

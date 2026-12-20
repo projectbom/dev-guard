@@ -121,15 +121,18 @@ test("3. independent clones are found only under explicit discovery roots, bound
   const clones = searched.worktrees.filter((worktree) => worktree.kind === "CLONE");
   assert.deepEqual(clones.map((worktree) => worktree.path), [".local/nested/clone"]);
   assert.notEqual(clones[0].repo, searched.worktrees[0].repo, "a clone is a different repository even with the same commits");
+  assert.equal(clones[0].lineage, searched.worktrees[0].repo, "a clone of this project (local-path origin) shares the project's commit lineage");
+  assert.equal(searched.repos.find((entry) => entry.kind === "CLONE")?.evidence, "local-origin");
   assert.ok(searched.errors.some((error) => error.includes("outside the project")));
   assert.ok(!searched.worktrees.some((worktree) => worktree.path.includes("link-out")));
   assert.equal(searched.clonesScanned, true);
 
-  // Same SHA in two repositories: both are recorded, keyed per repository.
+  // Same SHA in the project and its own clone: one lineage, recorded once
+  // (0.15 — before, the clone's fast-forward counted the commit a second time).
   const result = await observer(repo, { discoveryRoots: [".local"] }).poll();
   const added = ofKind(result.events, "COMMITS_ADDED");
-  assert.equal(added.length, 2);
-  assert.equal(added[0].payload.commits.at(-1).sha, added[1].payload.commits.at(-1).sha);
+  const shared = added.filter((event) => event.payload.commits.some((commit) => commit.subject === "shared commit"));
+  assert.equal(shared.length, 1, "a commit shared by the project and its clone is recorded once");
 
   const tight = await discoverGit(repo.root, { discoveryRoots: [".local"], limits: { maxDirs: 1 } });
   assert.equal(tight.truncated.dirs, true);

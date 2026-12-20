@@ -32,6 +32,7 @@ import {
   type RetiredHistory
 } from "./project-state.js";
 import { verifiedStateMarkdown } from "./verified-state-view.js";
+import { applyProjectReconciliation, planProjectReconciliation, printReconcilePlan } from "./task-reconcile.js";
 
 export interface LedgerFileInfo {
   bytes: number;
@@ -216,10 +217,31 @@ function printRecord(record: LedgerRotationRecord | undefined): void {
 
 export async function runLedger(root: string, args: string[]): Promise<void> {
   const json = args.includes("--json");
-  const sub = args.find((arg) => !arg.startsWith("-"));
-  if (sub && sub !== "repair") {
-    console.error("Usage: dev-guard ledger [repair [--apply]] [--json]");
+  const olderIndex = args.indexOf("--older-than");
+  const olderValue = olderIndex >= 0 ? args[olderIndex + 1] : undefined;
+  const sub = args.find((arg, index) => !arg.startsWith("-") && !(olderIndex >= 0 && index === olderIndex + 1));
+  if (sub && sub !== "repair" && sub !== "tasks" && sub !== "reconcile") {
+    console.error("Usage: dev-guard ledger [repair [--apply] | tasks | reconcile [--apply] [--older-than <days>]] [--json]");
     process.exitCode = 1;
+    return;
+  }
+  if (sub === "tasks" || sub === "reconcile") {
+    const days = olderValue !== undefined ? Number(String(olderValue).replace(/d$/i, "")) : undefined;
+    if (days !== undefined && (!Number.isFinite(days) || days < 0)) {
+      console.error(`dev-guard ledger ${sub}: --older-than needs a number of days (e.g. 7). Nothing was written.`);
+      process.exitCode = 2;
+      return;
+    }
+    const options = days !== undefined ? { olderThanDays: days } : {};
+    if (sub === "reconcile" && args.includes("--apply")) {
+      const result = await applyProjectReconciliation(root, options);
+      if (json) console.log(JSON.stringify({ applied: true, appended: result.appended, ...result.plan }, null, 2));
+      else printReconcilePlan(result.plan, "applied", result.appended);
+      return;
+    }
+    const plan = await planProjectReconciliation(root, options);
+    if (json) console.log(JSON.stringify({ dryRun: sub === "reconcile", ...plan }, null, 2));
+    else printReconcilePlan(plan, sub === "tasks" ? "tasks" : "dry-run");
     return;
   }
   if (!sub) {

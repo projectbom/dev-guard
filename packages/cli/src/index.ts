@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { runPrivacy } from "./privacy-scan.js";
 import { existsSync } from "node:fs";
-import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { access, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { runCheck } from "./check.js";
 import { runConfigure } from "./configure.js";
 import { runDashboard } from "./dashboard.js";
@@ -22,7 +23,13 @@ import { runSetup } from "./setup.js";
 import { runSelf, runSelfCheck, runRecordDecision, runRecordOutcome, runRecordValidation } from "./self.js";
 import { runMcpServer } from "./mcp.js";
 import { runAgentCommand } from "./agent-lifecycle.js";
+import { runApproval, runPolicy } from "./governance-cli.js";
+import { runHook } from "./policy-hook.js";
+import { runRemote } from "./remote-mcp.js";
+import { runExternal } from "./external-adapters.js";
 import { runTaskAI } from "./task-ai.js";
+import { classifyTopLevel } from "./cli-dispatch.js";
+import { readOwnPackageVersion } from "./mcp.js";
 import { runTelemetry } from "./telemetry.js";
 import { runUpdate } from "./update.js";
 import { runWatch } from "./watch.js";
@@ -36,13 +43,21 @@ import { formatWatchDashboard } from "./watch-format.js";
 import { devguardTaskState, gitStatusLines, readGitObserverAssessment, readLiveGitActivity } from "./git-activity-status.js";
 import { readProjectStateCache } from "./project-state.js";
 import { resolveExecutionContext } from "./execution-worktree.js";
+import { resolveCliRoot } from "./project-root.js";
 
 async function main(): Promise<void> {
   const command = process.argv[2];
-  const root = process.env.INIT_CWD || process.cwd();
+  // The working directory decides; an inherited INIT_CWD only re-roots from a
+  // package directory up to its own workspace (see project-root.ts).
+  const root = resolveCliRoot().root;
 
   if (!command || command === "--help" || command === "-h") {
     printHelp();
+    return;
+  }
+
+  if (command === "--version" || command === "-v") {
+    console.log(await readOwnPackageVersion());
     return;
   }
 
@@ -57,6 +72,15 @@ async function main(): Promise<void> {
     } else {
       printHelp();
     }
+    return;
+  }
+
+  // Decided before any I/O: a typo, a stray flag or a command line passed as
+  // one argument is a usage error that writes nothing, never a legacy task.
+  const decision = classifyTopLevel(process.argv.slice(2));
+  if (decision.kind === "error") {
+    process.stderr.write(`${decision.message}\n`);
+    process.exitCode = decision.exitCode;
     return;
   }
 
@@ -104,7 +128,17 @@ async function main(): Promise<void> {
   }
 
   if (command === "mcp") {
-    await runMcpServer(root);
+    // `--project <dir>` (relative to the working directory): for clients
+    // that start the server from their own directory.
+    const projectIndex = process.argv.indexOf("--project", 3);
+    const projectOption = projectIndex !== -1 ? process.argv[projectIndex + 1] : undefined;
+    const project = projectOption ? resolve(root, projectOption) : root;
+    if (projectOption && !(await stat(project).then((entry) => entry.isDirectory()).catch(() => false))) {
+      console.error(`dev-guard mcp: --project ${project} is not a directory. Nothing was run or written.`);
+      process.exitCode = 2;
+      return;
+    }
+    await runMcpServer(project);
     return;
   }
 
@@ -186,6 +220,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "privacy") {
+    await runPrivacy(root, process.argv.slice(3));
+    return;
+  }
+
   if (command === "report") {
     await runReport(root, process.argv.slice(3));
     return;
@@ -234,6 +273,31 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "approval") {
+    await runApproval(root, process.argv.slice(3));
+    return;
+  }
+
+  if (command === "policy") {
+    await runPolicy(root, process.argv.slice(3));
+    return;
+  }
+
+  if (command === "hook") {
+    await runHook(process.argv.slice(3));
+    return;
+  }
+
+  if (command === "remote") {
+    await runRemote(root, process.argv.slice(3));
+    return;
+  }
+
+  if (command === "external") {
+    await runExternal(root, process.argv.slice(3));
+    return;
+  }
+
   if (command === "record-validation") {
     await runRecordValidation(root, process.argv.slice(3));
     return;
@@ -249,13 +313,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (!command.startsWith("-")) {
-    await runSelf(root, process.argv.slice(2));
+  if (decision.kind === "legacy-task") {
+    await runSelf(root, decision.args);
     return;
   }
 
-  printHelp();
-  process.exitCode = 1;
+  // A command in TOP_LEVEL_COMMANDS without a branch above: a dispatch bug.
+  process.stderr.write(`dev-guard: ${command} is not dispatched. Nothing was run or written.\n`);
+  process.exitCode = 2;
 }
 
 function printHelp(): void {
@@ -343,7 +408,7 @@ All commands:
   dev-guard "requirement"
   dev-guard done
   dev-guard handoff [--task "<current task>" [--continue]]
-  dev-guard mcp
+  dev-guard mcp [--project <dir>]
   dev-guard knowledge
   dev-guard status
   dev-guard reset
@@ -358,9 +423,12 @@ All commands:
                   [--poll] [--include-lockfiles] [--compact|--ultra]
                   [--no-git-observer] [--git-poll-interval <s>]
   dev-guard dashboard [--port <port>] [--no-open]
-  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run]
+  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run] [--governance [--json]] [--mcp [--json]]
   dev-guard telemetry                 task event counts + drift telemetry summary
   dev-guard ledger [repair [--apply]] [--json]
+  dev-guard ledger tasks [--older-than <days>] [--json]
+  dev-guard ledger reconcile [--apply] [--older-than <days>] [--json]
+  dev-guard privacy scan [--json]
                                       ledger generations, last rotation, read-only repair dry run
   dev-guard report [--compact] [--copy] [--json] [--since <ref>]
   dev-guard review [--heuristic] [--fix-prompt] [--copy] [--output <file>] [--copy-fix]
@@ -384,10 +452,30 @@ All commands:
                            [--blocked-on <text>] [--next-intent <text>] [--supersedes <id,...>] [--resolves <blk_id,...>]
   dev-guard record-decision --decision "<the user's decision>" [--scope <TASK|LINEAGE|PROJECT>]
                             [--supersedes <decisionId,...>] [--parks <blk_id,...>] [--verbatim]
-  dev-guard agent start --task "<request>" [--input <path>]... [--continue]
+  dev-guard agent start --task "<request>" [--input <path>]... [--continue | --takeover] [--agent-provider <name>] [--client <name>]
   dev-guard agent run [--task-id <id>] [--kind <TEST|BUILD|TYPECHECK|LINT|...>] [--name <name>] -- <command> [args...]
   dev-guard agent finish --status <PASS|FAIL|STOPPED|BLOCKED|UNKNOWN> [--task-id <id>] [--reason <text>]
                          [--blocked-on <text>] [--next-intent <text>] [--resolves <blk_id,...>]
+  dev-guard agent exec [--task-id <id>] [--approval <apr_id>] -- <command> [args...]
+                                      managed execution path: policy first, result recorded
+  dev-guard agent status [--json] [--no-desktop-commander]
+                                      agent sessions, capability, approvals, policy (read-only)
+  dev-guard agent heartbeat [--task-id <id>]
+  dev-guard agent support [--json|--markdown]
+                                      what each AI client gets, how sure that is, what is set up here
+  dev-guard policy show [--json] | dev-guard policy check -- <command>
+  dev-guard approval list [--all] [--json] | show <id> | grant <id> [--ttl <min>] [--uses <n>] | deny <id> [--reason <text>]
+                                      grant/deny only at your own terminal, never from an agent shell
+  dev-guard install-hooks --agent claude-policy
+  dev-guard install-hooks --agent codex-policy [--uninstall]   (Codex Bash PreToolUse hook; trust it with /hooks in Codex)
+  dev-guard install-hooks --agent desktop-commander [--uninstall]   (zsh shell guard for Desktop Commander's remote device)
+                                      opt-in: Claude Code's Bash tool asks the execution policy first
+  dev-guard remote serve [--port <n>] [--host <addr>] [--allow-non-loopback]
+  dev-guard remote token create --label <name> [--scope agent|read] [--ttl-days <n>] | list | revoke <id>
+  dev-guard remote stdio [--project <dir>] [--scope agent|read] [--label <name>]   (for a relay: OpenAI tunnel-client's MCP command)
+  dev-guard remote status [--json]
+  dev-guard external record --service <s> --action <a> --status <SUCCEEDED|FAILED|UNKNOWN> [--target <t>] [--ref <id>] [--detail <text>]
+  dev-guard external observe --adapter fixture --file <path> | dev-guard external adapters
 
 Commands:
   watch                   Start here: prepares the project when needed (first run), then monitors the AI coding session

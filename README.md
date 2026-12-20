@@ -393,6 +393,9 @@ Advanced and legacy commands still exist, but they are no longer the main workfl
 - `prompt`, `task-ai`, natural-language command: prompt/task generation
 - `update`, `update --write`: managed docs update preview/write
 - `doctor`, `telemetry`, `self`, `self-check`: diagnostics and development helpers
+- `doctor --mcp`: which project each DevGuard MCP registration records into (cross-project / pinned user-level entries are errors)
+- `ledger tasks`, `ledger reconcile [--apply]`: every task by status; close long-inactive open tasks by appending events (dry-run first, nothing deleted)
+- `privacy scan`: counts of secrets/emails left in pre-0.15 records (new records are masked when written)
 
 See [docs/commands.md](./docs/commands.md) for details.
 
@@ -686,6 +689,7 @@ Alpha limitations:
 
 - [npm install and update guide](./docs/npm-setup.md)
 - [Command reference](./docs/commands.md)
+- [Universal agents and execution governance](./docs/universal-agents.md)
 - [Architecture](./docs/architecture.md)
 - [Handoff prompt](./docs/handoff.md)
 - [Quality verdicts](./docs/quality.md)

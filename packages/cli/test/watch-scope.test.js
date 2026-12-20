@@ -32,6 +32,7 @@ import { WorktreeBoundaryFilter } from "../dist/worktree-boundary.js";
 import { CacheDirFilter, compileWatchExclude, detectCacheDirSync, matchWatchExclude } from "../dist/watch-scope.js";
 import { assessGitObserver, fileWatcherState, readWatchProcessRecord } from "../dist/watch-process.js";
 import { readProjectEvents } from "../dist/project-state.js";
+import { readRuntimeState } from "../dist/runtime-state.js";
 import { devguardPaths } from "../dist/paths.js";
 import { fixtureEnv } from "./support/fixture-env.js";
 
@@ -427,7 +428,8 @@ test("7. EMFILE while registering watches (injected): the watch never claims REA
     "};",
     "require('node:module').syncBuiltinESMExports();"
   ].join("\n"));
-  const watch = spawnWatch(repo, { args: ["--manual"], env: { NODE_OPTIONS: `--require ${preload}` } });
+  // Pinned to chokidar: on macOS the default (auto) switches to one recursive watch after an EMFILE (test 7b).
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { NODE_OPTIONS: `--require ${preload}`, DEV_GUARD_WATCH_BACKEND: "chokidar" } });
   try {
     await waitFor(() => /file watcher: DEGRADED — \d+ EMFILE/.test(watch.out.stderr), { timeoutMs: 60_000, what: "DEGRADED line" });
     assert.doesNotMatch(watch.out.stdout, /file watcher: READY/, "READY is never claimed");
@@ -442,6 +444,151 @@ test("7. EMFILE while registering watches (injected): the watch never claims REA
     // What could be watched still is.
     await writeFile(join(repo.root, "src", "app.ts"), "export const value = 3;\n");
     await waitFor(() => watch.out.stdout.includes("change: src/app.ts"), { what: "unaffected source still watched" });
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
+test("7b. EMFILE with the default backend (macOS): reported, then the watch switches to one recursive watch — READY, and the paths that failed are seen again", { skip: process.platform !== "darwin" && "the recursive backend is macOS-only", timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo();
+  for (let index = 0; index < 5; index += 1) await touch(join(repo.root, "src", "emfile-sim", `d${index}`, "x.ts"), "export {};\n");
+  const preload = join(repo.parent, "emfile-preload.cjs");
+  await writeFile(preload, [
+    "const fs = require('node:fs');",
+    "const real = fs.watch;",
+    "fs.watch = function (path, ...rest) {",
+    "  if (String(path).includes('emfile-sim')) {",
+    "    const error = new Error(`EMFILE: too many open files, watch '${path}'`);",
+    "    Object.assign(error, { code: 'EMFILE', errno: -24, syscall: 'watch', path: String(path) });",
+    "    throw error;",
+    "  }",
+    "  return real.call(this, path, ...rest);",
+    "};",
+    "require('node:module').syncBuiltinESMExports();"
+  ].join("\n"));
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { NODE_OPTIONS: `--require ${preload}` } });
+  try {
+    await waitFor(() => /switching the file watcher to one recursive watch/.test(watch.out.stderr), { timeoutMs: 60_000, what: "switch announced" });
+    await waitFor(() => /file watcher refreshed: switched to one recursive watch after EMFILE/.test(watch.out.stdout), { timeoutMs: 60_000, what: "rebuild done" });
+    await waitFor(async () => (await readWatchProcessRecord(repo.root))?.fileWatcher?.backend === "fs.watch-recursive", { what: "record names the recursive backend" });
+    const record = await readWatchProcessRecord(repo.root);
+    assert.equal(fileWatcherState(record.fileWatcher), "READY");
+    assert.match(field(await status(repo), "File watcher") ?? "", /^READY — every path in scope is watched — one recursive watch/);
+    // The directory whose watch failed is seen now.
+    await writeFile(join(repo.root, "src", "emfile-sim", "d0", "x.ts"), "export const fixed = 1;\n");
+    await waitFor(() => watch.out.stdout.includes("change: src/emfile-sim/d0/x.ts"), { what: "edit in the formerly failing directory" });
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
+test("7c. a scope at the directory-watch cap starts with one recursive watch (macOS); the ignore rules, depth and watch.exclude still apply", { skip: process.platform !== "darwin" && "the recursive backend is macOS-only", timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo({ exclude: ["data/big"] });
+  for (let index = 0; index < 110; index += 1) await mkdir(join(repo.root, "src", "many", `d${index}`), { recursive: true });
+  await touch(join(repo.root, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+  await touch(join(repo.root, "data", "big", "dump.csv"), "a,b\n");
+  // A cap of 100 (test hook; the smallest it accepts): ~125 directories in scope.
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { DEV_GUARD_DIR_WATCH_LIMIT: "100" } });
+  try {
+    await waitFor(() => /watched with ONE recursive watch instead/.test(watch.out.stdout), { timeoutMs: 60_000, what: "recursive at start" });
+    await waitFor(async () => (await readWatchProcessRecord(repo.root))?.fileWatcher?.backend === "fs.watch-recursive", { what: "record" });
+    assert.doesNotMatch(watch.out.stderr, /EMFILE/);
+    await writeFile(join(repo.root, "node_modules", "pkg", "index.js"), "module.exports = 2;\n");
+    await writeFile(join(repo.root, "data", "big", "dump.csv"), "a,b,c\n");
+    // An FSEvents stream has no "ready" signal and drops what happens before it starts, so
+    // under load the first edit can fall in that window: edit again until one is seen.
+    for (let attempt = 0; ; attempt += 1) {
+      await writeFile(join(repo.root, "src", "many", "d7", "new.ts"), `export const seen = ${attempt};\n`);
+      try {
+        await waitFor(() => watch.out.stdout.includes("change: src/many/d7/new.ts"), { timeoutMs: 4_000, what: "source edit seen" });
+        break;
+      } catch (error) {
+        if (attempt >= 7) throw error;
+      }
+    }
+    await sleep(1500);
+    assert.doesNotMatch(watch.out.stdout, /change: node_modules\//, "ignored directory");
+    assert.doesNotMatch(watch.out.stdout, /change: data\/big\//, "watch.exclude");
+    // A linked worktree (separate Git tree) stays out, as with chokidar.
+    await writeFile(join(repo.root, ".local", "wt", "source", "src", "app.ts"), "export const value = 9;\n");
+    await sleep(1500);
+    assert.doesNotMatch(watch.out.stdout, /change: \.local\/wt\//, "separate Git tree");
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
+test("7d. a burst (a copied source tree, then its removal) is recorded in batches: every path pending, far fewer runtime writes and renders than events", { skip: process.platform !== "darwin" && "the recursive backend is macOS-only", timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo();
+  for (let index = 0; index < 110; index += 1) await mkdir(join(repo.root, "src", "many", `d${index}`), { recursive: true });
+  const watch = spawnWatch(repo, { args: ["--manual"], env: { DEV_GUARD_DIR_WATCH_LIMIT: "100" } });
+  const renders = () => watch.out.stdout.split("Changes detected (").length - 1;
+  try {
+    await waitFor(async () => (await readWatchProcessRecord(repo.root))?.fileWatcher?.backend === "fs.watch-recursive", { timeoutMs: 60_000, what: "recursive backend" });
+    for (let attempt = 0; ; attempt += 1) {
+      await writeFile(join(repo.root, "src", "warm.ts"), `export const seen = ${attempt};\n`);
+      try {
+        await waitFor(() => watch.out.stdout.includes("change: src/warm.ts"), { timeoutMs: 4_000, what: "stream live" });
+        break;
+      } catch (error) {
+        if (attempt >= 7) throw error;
+      }
+    }
+    // Like an agent's `cp -R` of a source tree: 20 directories × 20 files.
+    const copied = [];
+    for (let dir = 0; dir < 20; dir += 1) {
+      await mkdir(join(repo.root, ".local", "copy-burst", `pkg${dir}`), { recursive: true });
+      for (let file = 0; file < 20; file += 1) copied.push(`.local/copy-burst/pkg${dir}/f${file}.ts`);
+    }
+    const rendersBefore = renders();
+    await Promise.all(copied.map((path) => writeFile(join(repo.root, path), "export {};\n")));
+    await waitFor(async () => {
+      const pending = new Set((await readRuntimeState(repo.root)).pendingChangedFiles);
+      return copied.every((path) => pending.has(path));
+    }, { timeoutMs: 30_000, what: "every copied file pending" });
+    const burstRenders = renders() - rendersBefore;
+    assert.ok(burstRenders < copied.length / 4, `${burstRenders} renders for ${copied.length} files: batched, not one per event`);
+    // The removal of the copy is seen too (a deleted path is a change).
+    const before = watch.out.stdout.length;
+    await rm(join(repo.root, ".local", "copy-burst", "pkg0"), { recursive: true, force: true });
+    await waitFor(() => /change: \.local\/copy-burst\/pkg0(\/|$)/m.test(watch.out.stdout.slice(before)), { timeoutMs: 10_000, what: "removal seen" });
+    assert.doesNotMatch(watch.out.stderr, /EMFILE|watch warning/);
+  } finally {
+    watch.child.kill("SIGINT");
+  }
+  assert.equal((await watch.exited).code, 0);
+});
+
+test("7e. a temp file vanishing in the auto-finalize grace window does not cancel the finalize (after an earlier completion)", { timeout: 120_000 }, async () => {
+  const repo = await fixtureRepo();
+  const watch = spawnWatch(repo, { args: ["--stable-after", "1", "--auto-complete-delay", "3"] });
+  const autoDone = () => watch.out.stdout.split("auto: done").length - 1;
+  const settling = () => watch.out.stdout.split("auto: settling done").length - 1;
+  try {
+    // A first completion, so lastProcessedAt is set (the rule that drops a
+    // missing path as the completion's own write applies from then on).
+    for (let attempt = 0; autoDone() === 0; attempt += 1) {
+      await writeFile(join(repo.root, "src", "app.ts"), `export const value = ${10 + attempt};\n`);
+      try {
+        await waitFor(() => autoDone() > 0, { timeoutMs: 15_000, what: "first auto-finalize" });
+      } catch (error) {
+        if (attempt >= 3) throw error;
+      }
+    }
+    await sleep(1500);
+    const doneBefore = autoDone();
+    const settlingBefore = settling();
+    const temp = join(repo.root, "src", ".app.ts.swp-tmp");
+    await writeFile(join(repo.root, "src", "app.ts"), "export const value = 99;\n");
+    await writeFile(temp, "swap\n");
+    // In the grace window (stable reached, finalize timer running): the
+    // temp file disappears, as an editor's or an atomic write's does.
+    await waitFor(() => settling() > settlingBefore, { timeoutMs: 20_000, intervalMs: 20, what: "grace window" });
+    await rm(temp, { force: true });
+    await waitFor(() => autoDone() > doneBefore, { timeoutMs: 20_000, what: "the finalize still ran" });
   } finally {
     watch.child.kill("SIGINT");
   }

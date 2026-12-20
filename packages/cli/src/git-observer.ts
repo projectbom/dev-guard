@@ -49,7 +49,7 @@ import { appendProjectEvents, foldEvents, readProjectEvents, type ProjectEvent }
 
 const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER = 1024 * 1024;
-const READ_ONLY_SUBCOMMANDS = new Set(["rev-parse", "worktree", "log", "merge-base", "for-each-ref", "cat-file", "status"]);
+const READ_ONLY_SUBCOMMANDS = new Set(["rev-parse", "worktree", "log", "merge-base", "for-each-ref", "cat-file", "status", "config", "rev-list"]);
 const WRITE_FLAGS = /^--(?:delete|force|prune|move|remove|repair|add|lock|unlock|output|write)/;
 
 /** Throws unless `args` is a read-only query this module is allowed to run. */
@@ -60,6 +60,9 @@ export function assertReadOnlyGitArgs(args: readonly string[]): void {
   if (sub === "merge-base" && next !== "--is-ancestor") throw new Error("git-observer: merge-base is only used as --is-ancestor");
   // Machine-readable status only (with GIT_OPTIONAL_LOCKS=0 it never refreshes the index).
   if (sub === "status" && !args.some((arg) => arg.startsWith("--porcelain"))) throw new Error("git-observer: status is only used as --porcelain");
+  // Project identity of a clone: its origin URL and its root commits, nothing else.
+  if (sub === "config" && !(next === "--get" && args.length === 3 && /^remote\.[\w.-]+\.url$/.test(args[2] ?? ""))) throw new Error("git-observer: config is only used as --get remote.<name>.url");
+  if (sub === "rev-list" && !(next === "--max-parents=0" && args.length === 3 && args[2] === "HEAD")) throw new Error("git-observer: rev-list is only used as --max-parents=0 HEAD");
   if (args.some((arg) => WRITE_FLAGS.test(arg))) throw new Error("git-observer: refusing a write flag");
 }
 
@@ -238,12 +241,19 @@ export interface DiscoveredWorktree extends GitWorktreeRef {
   /** This worktree's index file (moves on `git add`, commit, checkout). In memory only. */
   indexPath: string;
   repoCwd: string;
+  /** Commit de-duplication lineage: the primary's repo id for a same-project clone (see GitWorktreeRef.lineage). */
+  lineage?: string;
 }
+
+/** Why an independent clone inside the project counts as this project's work. */
+export type CloneEvidence = "origin" | "local-origin" | "root-commit";
 
 export interface DiscoveredRepo {
   repo: string;
   kind: "PRIMARY" | "CLONE";
   path: string;
+  /** CLONE only: how it was identified as the same project. */
+  evidence?: CloneEvidence;
   /** In memory only. */
   commonDir: string;
   cwd: string;
@@ -251,9 +261,17 @@ export interface DiscoveredRepo {
   listFailed?: boolean;
 }
 
+/** An independent clone found inside the project that is NOT this project: never observed. */
+export interface ForeignClone {
+  path: string;
+  reason: string;
+}
+
 export interface GitDiscovery {
   repos: DiscoveredRepo[];
   worktrees: DiscoveredWorktree[];
+  /** Independent clones of other projects (different origin, no shared history): skipped, listed for diagnostics. */
+  foreign: ForeignClone[];
   /** Independent clones were searched (discovery roots given) and the search completed. */
   clonesScanned: boolean;
   truncated: { repos: boolean; worktrees: boolean; dirs: boolean };
@@ -264,6 +282,12 @@ export interface GitDiscovery {
 export interface GitDiscoveryOptions {
   /** Project-relative (or absolute, inside the project) directories to search for independent clones. Default: none. */
   discoveryRoots?: readonly string[];
+  /**
+   * Independent clone directories already known (project-relative or absolute,
+   * inside the project) — e.g. the separate Git trees the file watcher found.
+   * Described directly, without a directory walk.
+   */
+  cloneDirs?: readonly string[];
   limits?: Partial<GitDiscoveryLimits>;
 }
 
@@ -324,9 +348,9 @@ async function adminNames(commonDir: string, limit: number): Promise<Map<string,
   return names;
 }
 
-async function describeRepo(root: string, located: { top: string; commonDir: string }, kind: DiscoveredRepo["kind"], budget: { worktrees: number }, errors: string[]): Promise<{ repo: DiscoveredRepo; worktrees: DiscoveredWorktree[]; truncated: boolean }> {
+async function describeRepo(root: string, located: { top: string; commonDir: string }, kind: DiscoveredRepo["kind"], budget: { worktrees: number }, errors: string[], clone?: { lineage: string; evidence: CloneEvidence }): Promise<{ repo: DiscoveredRepo; worktrees: DiscoveredWorktree[]; truncated: boolean }> {
   const repoId = repoIdFor(root, located.commonDir);
-  const repo: DiscoveredRepo = { repo: repoId, kind, path: displayPath(root, located.top), commonDir: located.commonDir, cwd: located.top };
+  const repo: DiscoveredRepo = { repo: repoId, kind, path: displayPath(root, located.top), commonDir: located.commonDir, cwd: located.top, ...(clone ? { evidence: clone.evidence } : {}) };
   let listed = await runReadOnlyGit(located.top, ["worktree", "list", "--porcelain", "-z"]);
   let nul = true;
   if (!listed.ok) {
@@ -384,7 +408,8 @@ async function describeRepo(root: string, located: { top: string; commonDir: str
       absPath,
       reflogPath,
       indexPath,
-      repoCwd: located.top
+      repoCwd: located.top,
+      ...(clone ? { lineage: clone.lineage } : {})
     });
     budget.worktrees -= 1;
   }
@@ -448,7 +473,7 @@ async function findRepoDirs(root: string, roots: readonly string[], limits: GitD
 export async function discoverGit(root: string, options: GitDiscoveryOptions = {}): Promise<GitDiscovery> {
   const limits = { ...DEFAULT_DISCOVERY_LIMITS, ...options.limits };
   const realRoot = await realOrResolved(root);
-  const discovery: GitDiscovery = { repos: [], worktrees: [], clonesScanned: false, truncated: { repos: false, worktrees: false, dirs: false }, dirsScanned: 0, errors: [] };
+  const discovery: GitDiscovery = { repos: [], worktrees: [], foreign: [], clonesScanned: false, truncated: { repos: false, worktrees: false, dirs: false }, dirsScanned: 0, errors: [] };
   const primary = await locateRepo(realRoot);
   if (!primary) return discovery;
   const budget = { worktrees: limits.maxWorktrees };
@@ -458,34 +483,141 @@ export async function discoverGit(root: string, options: GitDiscoveryOptions = {
   discovery.truncated.worktrees ||= first.truncated;
 
   const roots = options.discoveryRoots ?? [];
-  if (roots.length === 0) return discovery;
-  const walk = await findRepoDirs(realRoot, roots, limits);
+  const known = (options.cloneDirs ?? []).map((dir) => (isAbsolute(dir) ? dir : resolve(realRoot, dir)));
+  if (roots.length === 0 && known.length === 0) return discovery;
+  const walk = roots.length > 0 ? await findRepoDirs(realRoot, roots, limits) : { dirs: [] as string[], scanned: 0, truncatedDirs: false, errors: [] as string[] };
   discovery.dirsScanned = walk.scanned;
   discovery.truncated.dirs = walk.truncatedDirs;
   discovery.errors.push(...walk.errors);
   const knownCommon = new Set([primary.commonDir]);
   const knownPaths = new Set(discovery.worktrees.map((worktree) => worktree.absPath));
-  for (const dir of walk.dirs) {
+  const identity = new CloneIdentity(primary, first.repo.repo);
+  const candidates = [...new Set([...known, ...walk.dirs])].sort();
+  for (const dir of candidates) {
     const real = await realOrResolved(dir);
-    if (knownPaths.has(real)) continue;
+    if (knownPaths.has(real) || !isInside(realRoot, real) || real === realRoot) continue;
     const located = await locateRepo(real);
     if (!located) {
       discovery.errors.push(`not readable as a repository: ${displayPath(realRoot, real)}`);
       continue;
     }
-    if (knownCommon.has(located.commonDir)) continue;
+    // A directory inside a known repository, or a linked worktree of one, is not a clone.
+    if (located.top !== real || knownCommon.has(located.commonDir)) continue;
     if (discovery.repos.length - 1 >= limits.maxRepos) {
       discovery.truncated.repos = true;
       break;
     }
     knownCommon.add(located.commonDir);
-    const described = await describeRepo(realRoot, located, "CLONE", budget, discovery.errors);
+    const verdict = await identity.classify(located);
+    if (!verdict.same) {
+      discovery.foreign.push({ path: displayPath(realRoot, real), reason: verdict.reason });
+      continue;
+    }
+    const described = await describeRepo(realRoot, located, "CLONE", budget, discovery.errors, { lineage: first.repo.repo, evidence: verdict.evidence });
+    identity.accept(located);
     discovery.repos.push(described.repo);
     discovery.worktrees.push(...described.worktrees);
     discovery.truncated.worktrees ||= described.truncated;
   }
   discovery.clonesScanned = !discovery.truncated.dirs && !discovery.truncated.repos;
   return discovery;
+}
+
+// --- clone identity ------------------------------------------------------------
+
+/**
+ * A remote URL reduced to host/path: credentials, scheme, `.git` and case of
+ * the host removed, `git@host:org/repo` and `https://host/org/repo` equal.
+ * A local path (absolute, relative or file://) is returned as undefined: it
+ * names a directory, resolved separately.
+ */
+export function normalizeRemoteUrl(url: string | undefined): string | undefined {
+  const value = url?.trim();
+  if (!value) return undefined;
+  if (/^file:\/\//i.test(value) || value.startsWith("/") || value.startsWith(".") || /^[A-Za-z]:[\\/]/.test(value)) return undefined;
+  let rest = value;
+  const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/\/)(.+)$/.exec(rest);
+  if (scp && !/^[a-z][a-z0-9+.-]*:\/\//i.test(rest)) {
+    rest = `${scp[1].toLowerCase()}/${scp[2]}`;
+  } else {
+    const match = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/(.+)$/i.exec(rest);
+    if (!match) return undefined;
+    rest = `${match[1].toLowerCase()}/${match[2]}`;
+  }
+  return rest.replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+}
+
+/** The local directory a file:// or path remote points at (relative to the clone's top). */
+function localRemotePath(url: string | undefined, cloneTop: string): string | undefined {
+  const value = url?.trim();
+  if (!value) return undefined;
+  if (/^file:\/\//i.test(value)) return decodeURIComponent(value.replace(/^file:\/\//i, ""));
+  if (value.startsWith("/") || value.startsWith(".") || /^[A-Za-z]:[\\/]/.test(value)) return resolve(cloneTop, value);
+  return undefined;
+}
+
+async function originUrl(cwd: string): Promise<string | undefined> {
+  const result = await runReadOnlyGit(cwd, ["config", "--get", "remote.origin.url"]);
+  return result.ok ? result.stdout.trim() || undefined : undefined;
+}
+
+async function rootCommits(cwd: string): Promise<Set<string>> {
+  const result = await runReadOnlyGit(cwd, ["rev-list", "--max-parents=0", "HEAD"]);
+  return new Set(result.ok ? result.stdout.split("\n").map((line) => line.trim()).filter((line) => HEX.test(line)) : []);
+}
+
+/**
+ * Decides whether an independent clone inside the project is this project
+ * (its commits are this project's work) or another one (a vendored or
+ * reference repository, never recorded). In order:
+ *  1. same normalized origin URL as the primary checkout → same;
+ *  2. a local-path origin that leads (up to 3 hops, through clones of
+ *     clones) to the primary checkout or an accepted clone → same;
+ *  3. an origin URL that differs → foreign;
+ *  4. no origin at all: a root commit shared with the primary → same,
+ *     otherwise foreign.
+ * Read-only: `git config --get remote.origin.url` and `git rev-list
+ * --max-parents=0 HEAD`, each at most once per repository.
+ */
+class CloneIdentity {
+  private primaryOrigin: Promise<string | undefined> | undefined;
+  private primaryRoots: Promise<Set<string>> | undefined;
+  private readonly sameTops = new Set<string>();
+  private readonly sameCommon = new Set<string>();
+
+  constructor(private readonly primary: { top: string; commonDir: string }, readonly primaryRepo: string) {
+    this.sameTops.add(primary.top);
+    this.sameCommon.add(primary.commonDir);
+  }
+
+  accept(located: { top: string; commonDir: string }): void {
+    this.sameTops.add(located.top);
+    this.sameCommon.add(located.commonDir);
+  }
+
+  async classify(located: { top: string; commonDir: string }): Promise<{ same: true; evidence: CloneEvidence } | { same: false; reason: string }> {
+    this.primaryOrigin ??= originUrl(this.primary.top).then(normalizeRemoteUrl);
+    const primaryOrigin = await this.primaryOrigin;
+    let cwd = located.top;
+    for (let hop = 0; hop < 3; hop += 1) {
+      const url = await originUrl(cwd);
+      const normalized = normalizeRemoteUrl(url);
+      if (normalized) {
+        if (primaryOrigin && normalized === primaryOrigin) return { same: true, evidence: hop === 0 ? "origin" : "local-origin" };
+        return { same: false, reason: primaryOrigin ? "its origin is a different repository" : "this project has no origin to compare with" };
+      }
+      const local = localRemotePath(url, cwd);
+      if (!local) break; // no origin: decided by shared history below
+      const target = await locateRepo(await realOrResolved(local));
+      if (!target) return { same: false, reason: "its origin is a local path that is not a readable repository" };
+      if (this.sameTops.has(target.top) || this.sameCommon.has(target.commonDir)) return { same: true, evidence: "local-origin" };
+      cwd = target.top;
+    }
+    this.primaryRoots ??= rootCommits(this.primary.top);
+    const [mine, theirs] = await Promise.all([this.primaryRoots, rootCommits(located.top)]);
+    for (const sha of theirs) if (mine.has(sha)) return { same: true, evidence: "root-commit" };
+    return { same: false, reason: "no origin and no history shared with this project" };
+  }
 }
 
 // --- reflog --------------------------------------------------------------------
@@ -729,7 +861,7 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
           backfillTransitions.push({ worktree: worktree.key, pending: { ...item, cursor: { entryId: entry.id, at: entry.at }, order: order++ }, ts: entry.ts });
         }
         for (const commit of items.commits) {
-          const key = seenCommitKey(worktree.repo, commit.sha);
+          const key = seenCommitKey(worktree.lineage ?? worktree.repo, commit.sha);
           if (seen.has(key)) {
             stats.skippedDuplicateCommits += 1;
             continue;
@@ -767,7 +899,7 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
         batch.pending.push({ ...item, cursor, order: 1_000_000 + order++ });
       }
       const fresh = items.commits.filter((commit) => {
-        const key = seenCommitKey(worktree.repo, commit.sha);
+        const key = seenCommitKey(worktree.lineage ?? worktree.repo, commit.sha);
         if (seen.has(key)) {
           stats.skippedDuplicateCommits += 1;
           return false;
@@ -866,7 +998,7 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
         activity: pending.activity,
         mode: pending.mode,
         activityId,
-        worktree: { key: worktree.key, repo: worktree.repo, kind: worktree.kind, path: worktree.path },
+        worktree: { key: worktree.key, repo: worktree.repo, kind: worktree.kind, path: worktree.path, ...(worktree.lineage ? { lineage: worktree.lineage } : {}) },
         observedAt,
         source: pending.source,
         ...pending.fields,
@@ -1009,7 +1141,7 @@ async function headCompare(worktree: DiscoveredWorktree, previous: FoldedGitWork
   if (ancestor !== true) pending.push({ activity: "HEAD_REWRITTEN", mode, identity: identity("rewrite"), source: "HEAD_COMPARE", fields: { oldHead, newHead, head: newHead, operation: "unknown", ...(ancestor === undefined ? { unverified: true } : {}) }, order: nextOrder() });
   const range = await commitsBetween(worktree.repoCwd, ancestor === undefined ? undefined : oldHead, newHead, new Date().toISOString(), 0);
   const commits = (ancestor === undefined ? range?.commits.slice(-1) : range?.commits)?.filter((commit) => {
-    const key = seenCommitKey(worktree.repo, commit.sha);
+    const key = seenCommitKey(worktree.lineage ?? worktree.repo, commit.sha);
     if (seen.has(key)) {
       stats.skippedDuplicateCommits += 1;
       return false;
@@ -1156,6 +1288,14 @@ export interface GitObserverOptions extends GitDiscoveryOptions {
   softGitCalls?: number;
   /** No git call starts after this much time in one poll (0 = none). */
   pollTimeoutMs?: number;
+  /** Independent clone directories known to the caller right now (the watch's separate Git trees). */
+  cloneDirsProvider?: () => readonly string[];
+  /**
+   * Own bounded search for independent clones in the project (directory walk,
+   * DEFAULT_DISCOVERY_LIMITS), at most once per this interval; its result is
+   * reused in between. 0/unset = no own search.
+   */
+  cloneScanMs?: number;
 }
 
 export interface GitPollResult {
@@ -1171,7 +1311,7 @@ export interface GitPollResult {
   gitCalls: number;
   /** Separate worktrees whose uncommitted changes were checked this poll (`probe`). */
   uncommitted: UncommittedProbeResult[];
-  discovery: Pick<GitDiscovery, "clonesScanned" | "truncated" | "dirsScanned" | "errors"> & { repos: number; worktrees: Array<Pick<DiscoveredWorktree, "key" | "kind" | "path" | "status" | "branch" | "detached" | "locked">> };
+  discovery: Pick<GitDiscovery, "clonesScanned" | "truncated" | "dirsScanned" | "errors" | "foreign"> & { repos: number; clones: Array<Pick<DiscoveredRepo, "path" | "evidence">>; worktrees: Array<Pick<DiscoveredWorktree, "key" | "kind" | "path" | "status" | "branch" | "detached" | "locked">> };
   stats: GitObservationStats;
 }
 
@@ -1210,6 +1350,9 @@ export class GitObserver {
   private lastFingerprint: string | undefined;
   /** Worktrees this instance already ran `git status` in: a later change is LIVE. */
   private readonly probedKeys = new Set<string>();
+  private scannedClones: string[] = [];
+  private lastCloneScanAt = Number.NEGATIVE_INFINITY;
+  private lastCloneKey = "";
 
   constructor(readonly root: string, readonly options: GitObserverOptions = {}) {
     if (options.initialState !== undefined) {
@@ -1243,11 +1386,41 @@ export class GitObserver {
    */
   async unchanged(): Promise<boolean> {
     if (!this.lastFingerprint || !this.lastDiscovery || this.options.discoveryRoots?.length) return false;
+    // A clone search is due, or the caller knows of a clone set this poll did not see.
+    if (this.cloneScanDue() || this.cloneKey(this.knownCloneDirs()) !== this.lastCloneKey) return false;
     try {
       return (await gitFingerprint(await realOrResolved(this.root), this.lastDiscovery)) === this.lastFingerprint;
     } catch {
       return false;
     }
+  }
+
+  private knownCloneDirs(): string[] {
+    let provided: readonly string[] = [];
+    try {
+      provided = this.options.cloneDirsProvider?.() ?? [];
+    } catch {
+      provided = [];
+    }
+    return [...new Set([...(this.options.cloneDirs ?? []), ...provided, ...this.scannedClones])].sort();
+  }
+
+  private cloneKey(dirs: readonly string[]): string {
+    return dirs.join("\n");
+  }
+
+  private cloneScanDue(): boolean {
+    const every = this.options.cloneScanMs ?? 0;
+    return every > 0 && (this.options.now?.() ?? new Date()).getTime() - this.lastCloneScanAt >= every;
+  }
+
+  /** The bounded own search, when due (its directories are reused until the next one). */
+  private async refreshClones(): Promise<void> {
+    if (!this.cloneScanDue()) return;
+    this.lastCloneScanAt = (this.options.now?.() ?? new Date()).getTime();
+    const realRoot = await realOrResolved(this.root);
+    const walk = await findRepoDirs(realRoot, ["."], { ...DEFAULT_DISCOVERY_LIMITS, ...this.options.limits }).catch(() => undefined);
+    if (walk) this.scannedClones = walk.dirs;
   }
 
   /**
@@ -1304,7 +1477,7 @@ export class GitObserver {
           activity,
           mode,
           activityId,
-          worktree: { key: worktree.key, repo: worktree.repo, kind: worktree.kind, path: worktree.path },
+          worktree: { key: worktree.key, repo: worktree.repo, kind: worktree.kind, path: worktree.path, ...(worktree.lineage ? { lineage: worktree.lineage } : {}) },
           observedAt,
           source: "GIT_STATUS",
           ...(worktree.head ? { head: worktree.head } : {}),
@@ -1335,8 +1508,10 @@ export class GitObserver {
       ...(signal ? { signal } : {})
     });
     const observedState = this.state;
+    await this.refreshClones();
+    const cloneDirs = this.knownCloneDirs();
     const { discovery, events, stats, fingerprint, uncommitted } = await withGitCallBudget(budget, async () => {
-      const discovery = await discoverGit(this.root, this.options);
+      const discovery = await discoverGit(this.root, { ...this.options, cloneDirs });
       // Taken right after discovery, before any reflog is read: a change made
       // while this poll runs moves the signature, so the next check polls.
       const fingerprint = this.options.discoveryRoots?.length ? undefined : await gitFingerprint(await realOrResolved(this.root), discovery).catch(() => undefined);
@@ -1376,6 +1551,7 @@ export class GitObserver {
     this.firstPollAt ??= now.toISOString();
     this.lastDiscovery = { repos: discovery.repos, worktrees: discovery.worktrees };
     this.lastFingerprint = complete ? fingerprint : undefined;
+    this.lastCloneKey = this.cloneKey(cloneDirs);
     return {
       events,
       applied: kept.length,
@@ -1387,6 +1563,8 @@ export class GitObserver {
       uncommitted,
       discovery: {
         repos: discovery.repos.length,
+        clones: discovery.repos.filter((repo) => repo.kind === "CLONE").map(({ path, evidence }) => ({ path, ...(evidence ? { evidence } : {}) })),
+        foreign: discovery.foreign,
         worktrees: discovery.worktrees.map(({ key, kind, path, status, branch, detached, locked }) => ({ key, kind, path, status, ...(branch ? { branch } : {}), detached, locked })),
         clonesScanned: discovery.clonesScanned,
         truncated: discovery.truncated,

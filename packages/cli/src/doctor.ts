@@ -1,4 +1,8 @@
+import { basename } from "node:path";
+import { diagnoseMcpBinding, printMcpBindingReport } from "./mcp-binding.js";
+import { describeCliRoot, resolveCliRoot } from "./project-root.js";
 import { constants } from "node:fs";
+import { collectGovernanceDiagnostics, printGovernanceDiagnostics } from "./governance-doctor.js";
 import { access, stat } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { loadConfig, resolveAIAssistOptIn } from "./config.js";
@@ -30,6 +34,19 @@ export async function runDoctor(root: string, args: string[] = []): Promise<void
     await runHookDoctor(root, { dryRun: args.includes("--dry-run") });
     return;
   }
+  if (args.includes("--mcp")) {
+    const report = await diagnoseMcpBinding(root);
+    if (args.includes("--json")) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    else printMcpBindingReport(report);
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
+  if (args.includes("--governance") || args.includes("--remote")) {
+    const diag = await collectGovernanceDiagnostics(root);
+    if (args.includes("--json")) process.stdout.write(`${JSON.stringify(diag)}\n`);
+    else printGovernanceDiagnostics(diag);
+    return;
+  }
 
   const initialized = await isDevGuardInitialized(root);
   const [resolved, baseline, projectFiles, runs, telemetry, cacheSize, hookStatus, runtime] = await Promise.all([
@@ -53,6 +70,7 @@ export async function runDoctor(root: string, args: string[] = []): Promise<void
   const aiOptIn = await resolveAIAssistOptIn(root);
 
   console.log("dev-guard doctor");
+  console.log(`Project root: ${describeCliRoot(resolveCliRoot())}`);
   if (!initialized) {
     console.log("Setup: DevGuard has not prepared this project yet. Run dev-guard watch (it prepares the project on first run), or dev-guard setup to prepare without watching.");
   }
@@ -114,6 +132,20 @@ export async function runDoctor(root: string, args: string[] = []): Promise<void
   console.log(`Next: ${baseline ? "run dev-guard check --local before commit" : "create an initial git commit to reduce noisy untracked output"}`);
   console.log(`Hook Next: ${expectedHookNextStep(hookStatus, runtime.pendingChangedFiles.length, runtime.lastStatus)}`);
   console.log("");
+  const binding = await diagnoseMcpBinding(root).catch(() => undefined);
+  if (binding) {
+    const problems = binding.findings.filter((finding) => finding.level !== "OK");
+    console.log(`MCP binding: ${binding.ok ? (problems.length ? `no cross-project binding; ${problems.length} warning(s)` : "every registration records into this project") : "ERROR — a registration records into another project"}${problems.length ? " (dev-guard doctor --mcp)" : ""}`);
+    for (const finding of problems.slice(0, 3)) console.log(`- ${finding.code}: ${finding.message}`);
+    console.log("");
+  }
+  if (initialized) {
+    const governance = await collectGovernanceDiagnostics(root).catch(() => undefined);
+    if (governance) {
+      printGovernanceDiagnostics(governance);
+      console.log("");
+    }
+  }
   await printAgentStrategies(root);
 }
 
@@ -321,7 +353,9 @@ async function printAgentStrategies(root: string): Promise<void> {
   console.log(`- existing notify detected: ${formatStrategyFlag(codexNotify.existingNotifyDetected)}`);
   console.log(`- notify command: ${formatNotifyCommand(codexNotify.notify)}`);
   console.log(`- dispatcher installed: ${formatStrategyFlag(codexNotify.dispatcherInstalled)}`);
-  console.log(`- dispatcher configured: ${formatStrategyFlag(codexNotify.notifyIsDispatcher)}`);
+  // Codex may call the dispatcher through another notify program (e.g. a
+  // client that chains it with --previous-notify): that is configured too.
+  console.log(`- dispatcher configured: ${codexNotify.notifyIsDispatcher ? "yes" : codexNotify.notifyWrapsDispatcher ? `yes (called through ${basename(codexNotify.notify?.[0] ?? "another notify program")} --previous-notify)` : "no"}`);
   console.log(`- dispatcher path: ${codexNotify.dispatcherPath}`);
   console.log(`- notify available: ${formatStrategyFlag(report.codexNotify.available)}`);
   console.log(`- notify installed: ${formatStrategyFlag(report.codexNotify.installed)}`);

@@ -105,8 +105,9 @@ test("E: HTTP handlers are sampled where the framework and route-shaped paths ar
 });
 
 // A workspace repo with more indexable files than the deep Code Index holds
-// (1,200), where the "needle" files sort late inside large directories and
-// therefore stay outside the deep index.
+// (its budget set to 1,200 via codeIndex.maxFiles — the default is 2,000),
+// where the "needle" files sort late inside large directories and therefore
+// stay outside the deep index.
 async function makeOverflowRepo() {
   const root = await tempRoot("devguard-overflow-");
   await put(root, "package.json", JSON.stringify({ name: "mono", workspaces: ["packages/*"] }));
@@ -120,6 +121,7 @@ async function makeOverflowRepo() {
   await put(root, "packages/charts/src/area9/axis-ticks.ts", "export function computeTicks(min: number, max: number) { return [min, max]; }\n");
   await put(root, "packages/core/src/area9/session-store.ts", "export function readSession(id: string) { return id; }\n");
   await commitAll(root);
+  await put(root, ".devguard/config.json", JSON.stringify({ codeIndex: { maxFiles: 1200 } }));
   await ensureCodeIndex(root);
   return root;
 }

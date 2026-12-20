@@ -27,10 +27,24 @@ import { promisify } from "node:util";
 import { PROJECT_CHECKPOINT_MAX_BYTES, PROJECT_EVENTS_RETENTION, ROTATED_SUFFIX, acquireRotateLock } from "./artifact-retention.js";
 import { appendTextFile, fromRoot, writeTextFile } from "./fs.js";
 import { applyGitActivity, compactGitForCheckpoint, projectGitActivity, type FoldedGitState, type GitActivityPayload, type GitActivityView } from "./git-activity.js";
+import {
+  applyAgentEvent,
+  compactAgentsForCheckpoint,
+  type AgentActivityPayload,
+  type AgentAttribution,
+  type ApprovalDeniedPayload,
+  type ApprovalGrantedPayload,
+  type ApprovalRequestedPayload,
+  type ApprovalUsedPayload,
+  type ExternalActivityPayload,
+  type FoldedAgentState,
+  type PolicyDecisionPayload
+} from "./agent-governance.js";
 import { untaskedGitWork, type UntaskedGitWork } from "./git-attribution.js";
 import { commandKey, normalizeCommand, type Verification } from "./observed-commands.js";
 import { worktreeCodeStateHash } from "./execution-worktree.js";
 import { devguardPaths } from "./paths.js";
+import { projectPrivacyOptions, redactDeep } from "./privacy.js";
 import {
   blockerIdFor,
   checkCoverage,
@@ -122,6 +136,10 @@ export interface TaskStartedPayload {
   explicitInputs?: string[];
   /** The linked worktree the task works in (absent = the project's main working tree). */
   execution?: ExecutionRecord;
+  /** Who started the task and how DevGuard knows (agent-governance.ts). Absent on pre-0.14 events. */
+  agent?: AgentAttribution;
+  /** "agent": closed only by its agent's explicit finish (never by watch idle). */
+  finishBy?: "agent";
 }
 
 /** A linked execution worktree as the ledger keeps it: identity and Git position, never an absolute path. */
@@ -178,6 +196,21 @@ export interface UserDecisionPayload {
   parks?: string[];
   /** The text is the user's own words, not the agent's paraphrase. */
   verbatim?: boolean;
+}
+
+/**
+ * An open task settled without `done` (0.15, `dev-guard ledger reconcile`):
+ * it was replaced by later work (INTERRUPTED) or left idle past the
+ * threshold (ABANDONED). Appended, never a deletion: the task, its checks and
+ * outcomes stay; it stops counting as open. A later TASK_CLOSED (a late
+ * `done`) still wins.
+ */
+export interface TaskReconciledPayload {
+  state: "INTERRUPTED" | "ABANDONED";
+  reason: string;
+  lastActivityAt?: string;
+  /** The later task that replaced it (INTERRUPTED). */
+  replacedBy?: string;
 }
 
 export interface TaskClosedPayload {
@@ -288,9 +321,18 @@ export type ProjectEvent =
   | EventEnvelope<"TASK_OUTCOME_RECORDED", TaskOutcomePayload>
   | EventEnvelope<"USER_DECISION_RECORDED", UserDecisionPayload>
   | EventEnvelope<"TASK_CLOSED", TaskClosedPayload>
+  | EventEnvelope<"TASK_RECONCILED", TaskReconciledPayload>
   | EventEnvelope<"COMMAND_OBSERVED", CommandObservedPayload>
   /** Git activity (git-activity.ts): an independent fact stream — never a task, outcome or validation. */
   | EventEnvelope<"GIT_ACTIVITY_OBSERVED", GitActivityPayload>
+  /** Agent governance (agent-governance.ts): sessions, policy, approvals, external services — never a task, outcome or validation. */
+  | EventEnvelope<"AGENT_ACTIVITY", AgentActivityPayload>
+  | EventEnvelope<"POLICY_DECISION", PolicyDecisionPayload>
+  | EventEnvelope<"APPROVAL_REQUESTED", ApprovalRequestedPayload>
+  | EventEnvelope<"APPROVAL_GRANTED", ApprovalGrantedPayload>
+  | EventEnvelope<"APPROVAL_DENIED", ApprovalDeniedPayload>
+  | EventEnvelope<"APPROVAL_USED", ApprovalUsedPayload>
+  | EventEnvelope<"EXTERNAL_ACTIVITY", ExternalActivityPayload>
   | EventEnvelope<"STATE_CHECKPOINT", StateCheckpointPayload>;
 
 export type ProjectEventType = ProjectEvent["type"];
@@ -320,8 +362,13 @@ export interface FoldedTask {
   explicitInputs?: string[];
   /** Linked execution worktree key (absent = main working tree). */
   worktree?: string;
+  /** Who started it (agent-governance.ts). */
+  agent?: AgentAttribution;
+  finishBy?: "agent";
   closedAt?: string;
   closed?: TaskClosedPayload;
+  /** Settled by `dev-guard ledger reconcile` (closedAt is then the reconcile time; `closed` stays absent). */
+  reconciled?: TaskReconciledPayload & { at: string; eventId: string };
   outcomes: FoldedOutcome[];
   /** Event id of the later outcome / explicit reference that superseded this task's outcome. */
   outcomeSupersededBy?: string;
@@ -371,6 +418,8 @@ export interface FoldedState {
   commands: FoldedCommand[];
   /** Git activity, kept apart from task state (absent until the first Git event). */
   git?: FoldedGitState;
+  /** Agent governance facts (absent until the first such event). */
+  agents?: FoldedAgentState;
   /** Settled history kept only as counts (absent until something was retired). */
   retired?: RetiredHistory;
   events: number;
@@ -421,6 +470,8 @@ export function foldEvents(events: readonly ProjectEvent[], start: FoldedState =
         state.commands = restored.commands;
         if (restored.git) state.git = restored.git;
         else delete state.git;
+        if (restored.agents) state.agents = restored.agents;
+        else delete state.agents;
         if (restored.retired) state.retired = restored.retired;
         else delete state.retired;
         taskById.clear();
@@ -440,6 +491,8 @@ export function foldEvents(events: readonly ProjectEvent[], start: FoldedState =
         if (event.payload.ownerThread) task.ownerThread = event.payload.ownerThread;
         if (event.payload.explicitInputs?.length) task.explicitInputs = event.payload.explicitInputs;
         if (event.payload.execution?.worktree) task.worktree = event.payload.execution.worktree;
+        if (event.payload.agent) task.agent = event.payload.agent;
+        if (event.payload.finishBy) task.finishBy = event.payload.finishBy;
         break;
       }
       case "TASK_CLOSED": {
@@ -447,6 +500,16 @@ export function foldEvents(events: readonly ProjectEvent[], start: FoldedState =
         const task = ensureTask(event.taskId, event.timestamp, event.lineageId);
         task.closedAt = event.timestamp;
         task.closed = event.payload;
+        delete task.reconciled; // a real close (late done) supersedes a reconciliation
+        break;
+      }
+      case "TASK_RECONCILED": {
+        if (!event.taskId) break;
+        const task = taskById.get(event.taskId);
+        // Only an open task is reconciled; a closed one keeps its real close.
+        if (!task || task.closedAt) break;
+        task.closedAt = event.timestamp;
+        task.reconciled = { ...event.payload, at: event.timestamp, eventId: event.eventId };
         break;
       }
       case "VALIDATION_RECORDED": {
@@ -496,6 +559,17 @@ export function foldEvents(events: readonly ProjectEvent[], start: FoldedState =
       case "GIT_ACTIVITY_OBSERVED": {
         // Only `state.git`: no ensureTask, no outcome, no validation.
         state.git = applyGitActivity(state.git, event.payload, event.eventId);
+        break;
+      }
+      case "AGENT_ACTIVITY":
+      case "POLICY_DECISION":
+      case "APPROVAL_REQUESTED":
+      case "APPROVAL_GRANTED":
+      case "APPROVAL_DENIED":
+      case "APPROVAL_USED":
+      case "EXTERNAL_ACTIVITY": {
+        // Only `state.agents`: no ensureTask, no outcome, no validation.
+        state.agents = applyAgentEvent(state.agents, event);
         break;
       }
     }
@@ -1308,14 +1382,19 @@ export async function appendProjectEvents(root: string, events: NewEvent[]): Pro
     timestamp: event.timestamp ?? new Date().toISOString(),
     ...event
   }) as ProjectEvent);
+  // Privacy (privacy.ts): every new fact is masked before it reaches the
+  // append-only file. A checkpoint is derived from lines already on disk and
+  // stays byte-faithful to them (rotation and repair compare refolds).
+  const privacy = projectPrivacyOptions(root);
+  const persisted = stamped.map((event) => (event.type === "STATE_CHECKPOINT" ? event : ({ ...event, payload: redactDeep(event.payload, privacy) } as ProjectEvent)));
   const run = appendQueue.then(async () => {
     const path = fromRoot(root, devguardPaths.projectEvents);
-    await appendTextFile(path, stamped.map((event) => `${JSON.stringify(event)}\n`).join(""));
+    await appendTextFile(path, persisted.map((event) => `${JSON.stringify(event)}\n`).join(""));
     await rotateProjectLedger(root).catch(() => undefined);
   });
   appendQueue = run.catch(() => undefined);
   await run;
-  return stamped;
+  return persisted;
 }
 
 /** Ledger JSONL → events (torn or foreign lines skipped). */
@@ -1568,6 +1647,7 @@ function compactState(folded: FoldedState, mode: "COMPACT" | "LOSSLESS", now: Cu
   }
   state.commands = keepCommands(state, CHECKPOINT_KEEP_COMMANDS);
   if (state.git) state.git = compactGitForCheckpoint(state.git);
+  if (state.agents) state.agents = compactAgentsForCheckpoint(state.agents);
   if (retiredTotal(retired) > 0 || retired.blockers.resolved + retired.blockers.superseded > 0) state.retired = addRetired(state.retired, retired);
   return state;
 }
@@ -2190,7 +2270,9 @@ export async function rebuildProjectState(root: string, options: Omit<ComputePro
 }
 
 export async function writeProjectStateCache(root: string, view: ProjectStateView): Promise<void> {
-  await writeTextFile(fromRoot(root, devguardPaths.projectStateCurrent), `${JSON.stringify(view, null, 1)}\n`);
+  // Older ledger lines may hold unmasked text: the projection written for
+  // other readers never carries it further.
+  await writeTextFile(fromRoot(root, devguardPaths.projectStateCurrent), `${JSON.stringify(redactDeep(view, projectPrivacyOptions(root)), null, 1)}\n`);
 }
 
 export async function readProjectStateCache(root: string): Promise<ProjectStateView | undefined> {

@@ -16,6 +16,10 @@ export const devguardPaths = {
   taskTelemetry: `${DEVGUARD_DIR}/telemetry.jsonl`,
   /** Exclusive-create finalization lock — see acquireFinalizeLock in runtime-state.ts. */
   finalizeLock: `${DEVGUARD_DIR}/finalize.lock`,
+  /** Exclusive-create lock for using an approval (governance.ts consumeApproval). */
+  approvalLock: `${DEVGUARD_DIR}/approvals.lock`,
+  /** Remote MCP credentials: hashes only, mode 0600 (remote-mcp.ts). */
+  remoteTokens: `${DEVGUARD_DIR}/remote/tokens.json`,
   hooksDir: `${DEVGUARD_DIR}/hooks`,
   logsDir: `${DEVGUARD_DIR}/logs`,
   reportsDir: `${DEVGUARD_DIR}/reports`,

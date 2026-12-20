@@ -1,7 +1,8 @@
+import type { AgentAttribution } from "./agent-governance.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { dirname, join, relative } from "node:path";
-import { mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import {
   analyzeDiff,
@@ -36,6 +37,11 @@ import { estimateRangeTokens, estimateTextTokens, isStructuredDocument, planRefe
 import { collectExecutionLineage, planExecutionLineage, type ExecutionLineage, type LineageSources } from "./execution-lineage.js";
 import { hashThreadId, identityFromShellEnv, observeThreadPressure, resolveCodexTaskOwner, taskBoundaryHeadroom, threadUserNotice, toOwner, type BoundaryHeadroom, type ObservedThreadIdentity, type ProviderName, type ProviderThreadOwner, type ThreadPressure } from "./thread-ownership.js";
 import { perfFlush, perfMark, perfReport, perfSpan } from "./perf-debug.js";
+import { compileWatchExclude, matchWatchExclude } from "./watch-scope.js";
+import { ownTaskQaResults, reconcileQualityReport } from "./quality-reconcile.js";
+import { assessKnowledgeFreshness, knowledgeFreshnessWarning } from "./knowledge-freshness.js";
+import { projectPrivacyOptions, redactDeep, redactSensitive } from "./privacy.js";
+import { CODE_INDEX_LIMITS, codeIndexTier, enforceCodeIndexPolicy, resolveCodeIndexMaxFiles, selectInitialCodeIndexFiles } from "./code-index-policy.js";
 import { rankShallowCandidates } from "./shallow-index.js";
 import { detectLegacyGlobalInstructions, legacyInstructionWarnings } from "./instruction-authority.js";
 import { isPersistentWriteError, noteWriteFailure, noteWriteSuccess } from "./write-health.js";
@@ -466,6 +472,8 @@ export interface PrepareTaskContextInput {
   observeCodexOwner?: boolean;
   /** Shell lifecycle adapter: the task is closed only by its agent's explicit finish (see BeforeAgentTask.finishBy). */
   finishBy?: "agent";
+  /** Who is starting the task and how DevGuard knows it (agent-governance.ts); recorded on TASK_STARTED. */
+  agent?: AgentAttribution;
   /** The linked worktree the caller works in (see BeforeAgentTask.execution); absent = main working tree. */
   execution?: ExecutionWorktree;
 }
@@ -651,6 +659,14 @@ export interface QualityCheckItem {
 
 export interface QualityReport {
   verdict: QualityVerdict;
+  /** The change-set heuristics' own verdict, before reconciliation with the task outcome and checks (quality-reconcile.ts). */
+  changeSetVerdict?: QualityVerdict;
+  /** The task this report closes (absent for untasked rounds and pre-0.15 reports). */
+  taskId?: string;
+  /** The task changed code files (a check is then expected before PASS). */
+  codeChanged?: boolean;
+  /** Which checks the QA Summary counts as this task's, and how many earlier-task checks it set aside. */
+  evidenceScope?: { taskId?: string; earlierTaskChecks: number };
   summary: string[];
   why: string[];
   relatedFiles: string[];
@@ -1134,6 +1150,24 @@ export interface ValidationRecordContext {
   taskId?: string;
 }
 
+/**
+ * `runtime.qaResults` is a cache of the latest result per check identity; the
+ * ledger keeps every VALIDATION_RECORDED event. Before 0.15 it was never
+ * pruned (4,000+ entries, 3 MB of runtime.json rewritten on every update).
+ * Kept: every entry of the current task, then the newest by completion.
+ */
+export const QA_RESULTS_KEEP = 400;
+
+export function boundQaResults(qaResults: Record<string, QAExecutionResult>, currentSessionId: string | undefined, keep: number = QA_RESULTS_KEEP): Record<string, QAExecutionResult> {
+  const entries = Object.entries(qaResults);
+  if (entries.length <= keep) return qaResults;
+  const ranked = entries
+    .map(([key, entry], order) => ({ key, entry, order, mine: Boolean(currentSessionId && entry.sessionId === currentSessionId) }))
+    .sort((a, b) => (a.mine === b.mine ? (Date.parse(b.entry.completedAt) || 0) - (Date.parse(a.entry.completedAt) || 0) || a.order - b.order : a.mine ? -1 : 1));
+  const kept = new Set(ranked.slice(0, Math.max(keep, ranked.filter((item) => item.mine).length)).map((item) => item.key));
+  return Object.fromEntries(entries.filter(([key]) => kept.has(key)));
+}
+
 export async function recordQAExecutionResult(root: string, result: QAExecutionResult, caller?: ObservedThreadIdentity, context: ValidationRecordContext = {}): Promise<QAExecutionResult> {
   const current = await readRuntimeState(root);
   const sessionId = current.sessionId ?? generateSessionId();
@@ -1162,8 +1196,12 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   // the files that support this check (see recordValidationFacts).
   await ensureProjectLedger(root, current).catch(() => undefined);
   const facts = await recordValidationFacts(root, current, result, caller, codeStateHash, followUpOfCompletedTask, execution).catch(() => undefined);
+  const privacy = projectPrivacyOptions(root);
   const stamped: QAExecutionResult = {
     ...result,
+    ...(result.summary ? { summary: redactSensitive(result.summary, privacy) } : {}),
+    ...(result.reason ? { reason: redactSensitive(result.reason, privacy) } : {}),
+    ...(result.command ? { command: redactSensitive(result.command, privacy) } : {}),
     sessionId: result.sessionId ?? sessionId,
     taskBinding: result.taskBinding ?? ((hasActiveTask && !crossBound) || followUpOfCompletedTask ? "BOUND" : "UNBOUND"),
     ...(otherTree
@@ -1191,7 +1229,7 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   const key = `${validationIdentityKey(resolveValidationKind(stamped), stamped.name)}${execution ? `@${execution.key}` : ""}`;
   const existing = current.qaResults?.[key];
   const shouldReplace = !existing || Date.parse(stamped.completedAt) >= Date.parse(existing.completedAt);
-  const qaResults = shouldReplace ? { ...(current.qaResults ?? {}), [key]: stamped } : current.qaResults ?? {};
+  const qaResults = boundQaResults(shouldReplace ? { ...(current.qaResults ?? {}), [key]: stamped } : current.qaResults ?? {}, stamped.sessionId);
   await writeRuntimeState(root, { ...current, qaResults, sessionId });
   if (shouldReplace) {
     await recordTaskTelemetry(root, {
@@ -1578,7 +1616,11 @@ async function refreshVerifiedState(root: string, runtime: RuntimeState): Promis
   const report = await readJsonFile<QualityReport | null>(fromRoot(root, devguardPaths.qualityReportState), null);
   if (report) {
     const locale = await refreshRuntimeLocale(root);
-    await writeTextFile(fromRoot(root, qualityReportPath), withVerifiedStateSection(renderQualityReport(report, locale), verifiedStateMarkdown(view, locale))).catch(() => undefined);
+    // A later outcome / check / decision re-reconciles the verdict (quality-reconcile.ts),
+    // and Handoff reads the same reconciled report.
+    const reconciled = reconcileQualityReport(report, view);
+    await writeTextFile(fromRoot(root, devguardPaths.qualityReportState), JSON.stringify(reconciled, null, 2)).catch(() => undefined);
+    await writeTextFile(fromRoot(root, qualityReportPath), withVerifiedStateSection(renderQualityReport(reconciled, locale), verifiedStateMarkdown(view, locale))).catch(() => undefined);
     await generateProjectHandoff(root, { verifiedState: view }).catch(() => undefined);
   }
   return view;
@@ -1902,23 +1944,30 @@ export async function readHistoryRecords(root: string, limit = 20): Promise<Hist
   return readBoundedJsonlTail<HistoryRecord>(fromRoot(root, historyPath), HISTORY_TAIL_READ_BYTES, limit);
 }
 
-export async function recordRuntimeChange(root: string, path: string, options: { idleAfterMs?: number } = {}): Promise<RuntimeState> {
-  const normalized = normalizeEventPath(root, path);
-  if (!normalized || isIgnoredWatchPath(normalized)) {
+/**
+ * Records one change, or a batch of them with ONE read and ONE write of
+ * runtime.json (the watch batches a burst such as a copied source tree: per
+ * event, a multi-megabyte runtime.json was re-read and rewritten each time).
+ */
+export async function recordRuntimeChange(root: string, path: string | string[], options: { idleAfterMs?: number } = {}): Promise<RuntimeState> {
+  const normalizedPaths = (Array.isArray(path) ? path : [path])
+    .map((entry) => normalizeEventPath(root, entry))
+    .filter((entry) => entry.length > 0 && !isIgnoredWatchPath(entry));
+  if (normalizedPaths.length === 0) {
     return readRuntimeState(root);
   }
   const now = new Date().toISOString();
   const current = await readRuntimeState(root);
-  const pendingChangedFiles = [...new Set([...current.pendingChangedFiles, normalized])].sort();
+  const pendingChangedFiles = [...new Set([...current.pendingChangedFiles, ...normalizedPaths])].sort();
   const wasIdle = !current.lastStatus || current.lastStatus === "idle" || current.lastStatus === "processed";
   const next: RuntimeState = {
     ...current,
     pendingChangedFiles,
     firstChangedAt: current.firstChangedAt ?? now,
     lastChangedAt: now,
-    lastChangedFile: normalized,
+    lastChangedFile: normalizedPaths[normalizedPaths.length - 1],
     lastActivityAt: now,
-    changeCountSinceIdle: wasIdle ? 1 : (current.changeCountSinceIdle ?? 0) + 1,
+    changeCountSinceIdle: wasIdle ? normalizedPaths.length : (current.changeCountSinceIdle ?? 0) + normalizedPaths.length,
     idleDeadlineAt: options.idleAfterMs ? new Date(Date.now() + options.idleAfterMs).toISOString() : current.idleDeadlineAt,
     idleSinceAt: undefined,
     lastStatus: "active"
@@ -2584,6 +2633,11 @@ export async function processDoneEvent(root: string, options: { completionSource
       documentationSummary
     });
   }
+  // One verdict: the change-set review reconciled with this task's outcome and checks (quality-reconcile.ts).
+  qualityReport = reconcileQualityReport(
+    { ...qualityReport, ...(runtime.currentTask && runtime.sessionId ? { taskId: runtime.sessionId } : {}), codeChanged: documentFiles.some((file) => /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|rb|php|cs|swift|sql|sh)$/i.test(file)) },
+    verifiedState
+  );
   historyRecord.qualityVerdict = qualityReport.verdict;
   await appendChangeLog(root, {
     timestamp,
@@ -2643,7 +2697,7 @@ export async function processDoneEvent(root: string, options: { completionSource
       })
     : undefined;
   await Promise.all([
-    perfSpan("done:write:history", () => appendBoundedJsonl(fromRoot(root, historyPath), `${JSON.stringify(historyRecord)}\n`, HISTORY_RETENTION)),
+    perfSpan("done:write:history", () => appendBoundedJsonl(fromRoot(root, historyPath), `${JSON.stringify(redactDeep(historyRecord, projectPrivacyOptions(root)))}\n`, HISTORY_RETENTION)),
     // The main tree's "already finalized" list: a linked worktree's files are not main's.
     taskExecution ? Promise.resolve() : perfSpan("done:write:finalizedFiles", () => writeTextFile(fromRoot(root, devguardPaths.finalizedFiles), JSON.stringify({ updatedAt: timestamp, files: changedFiles }))),
     perfSpan("done:write:lastRunReport", () => writeTextFile(fromRoot(root, reportPath), reportMarkdown)),
@@ -3007,7 +3061,9 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
   const { root, task, persistTask = true, continueCurrentTask = false, caller, observeCodexOwner = false } = input;
   await ensureDevguardWorkspace(root);
   perfMark("prepare:ensureWorkspace-done");
-  const requestedText = task.trim();
+  // Privacy (privacy.ts): the task text is masked once, here, before it is
+  // stored anywhere (runtime, ledger, history, prompts) or compared.
+  const requestedText = redactSensitive(task.trim(), projectPrivacyOptions(root));
   if (!requestedText) throw new Error("--task requires a non-empty task description.");
   const current = await readRuntimeState(root);
   // Closed-task invariant (resolveCurrentTaskState): a continue of a task
@@ -3211,7 +3267,8 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
     // Instruction Authority first: an obsolete user-level "read DevGuard
     // markdown first" block is why agents pass stale handoff files as inputs.
     const instructionWarnings = legacyInstructionWarnings(await detectLegacyGlobalInstructions().catch(() => []));
-    const warnings = [...instructionWarnings, ...explicitResolution.warnings, ...preparedTaskWarnings(structuredFiles, codeIndex)];
+    const knowledgeWarning = knowledgeFreshnessWarning(await assessKnowledgeFreshness(root, { checkFingerprint: false }).catch(() => ({ exists: false, fingerprintStale: false, staleInputs: [] })));
+    const warnings = [...instructionWarnings, ...explicitResolution.warnings, ...preparedTaskWarnings(structuredFiles, codeIndex), ...(knowledgeWarning ? [knowledgeWarning] : [])];
     const resumeCost = await measureResumeBundleCost(root);
     perfMark("prepare:measureResumeBundleCost-done");
     const owner = await ownerPromise;
@@ -3239,7 +3296,7 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
       await ensureProjectLedger(root, current).catch(() => undefined);
       if (!isContinuing) {
         const continuesBy = current.sessionId ? (continuedGoal || continuesClosed ? "continue-request" as const : sameWorkstream ? "workstream" as const : undefined) : undefined;
-        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs, ownerThread: owner?.threadIdHash, ...(execution ? { execution: executionRecord(execution) } : {}) }).catch(() => undefined);
+        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs, ownerThread: owner?.threadIdHash, ...(execution ? { execution: executionRecord(execution) } : {}), ...(input.agent ? { agent: input.agent } : {}), ...(currentTask.finishBy ? { finishBy: currentTask.finishBy } : {}) }).catch(() => undefined);
       }
     }
     const verifiedState = await computeProjectState(root, execution
@@ -3565,7 +3622,7 @@ async function taskExplicitInputs(root: string, taskId: string | undefined): Pro
   return foldEvents(await readProjectEvents(root)).tasks.find((task) => task.taskId === taskId)?.explicitInputs ?? [];
 }
 
-async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[]; ownerThread?: string; execution?: ExecutionRecord }): Promise<void> {
+async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[]; ownerThread?: string; execution?: ExecutionRecord; agent?: AgentAttribution; finishBy?: "agent" }): Promise<void> {
   const folded = input.previousTaskId ? foldEvents(await readProjectEvents(root)) : undefined;
   const lineageId = input.previousTaskId ? folded?.tasks.find((task) => task.taskId === input.previousTaskId)?.lineageId ?? input.previousTaskId : input.taskId;
   await appendProjectEvents(root, [{
@@ -3579,7 +3636,9 @@ async function recordTaskStarted(root: string, input: { taskId: string; text: st
       ...(input.previousTaskId ? { continues: input.previousTaskId, continuesBy: input.continuesBy } : {}),
       ...(input.ownerThread ? { ownerThread: input.ownerThread } : {}),
       ...(input.explicitInputs?.length ? { explicitInputs: input.explicitInputs.slice(0, 30) } : {}),
-      ...(input.execution ? { execution: input.execution } : {})
+      ...(input.execution ? { execution: input.execution } : {}),
+      ...(input.agent ? { agent: input.agent } : {}),
+      ...(input.finishBy ? { finishBy: input.finishBy } : {})
     }
   }]);
 }
@@ -3893,18 +3952,46 @@ export async function generateReadMap(root: string, preloaded?: ResumeRawInputs,
   return readMapPath;
 }
 
-export async function ensureCodeIndex(root: string, enumeration?: ProjectFileList): Promise<{ path: string; generated: boolean; filesIndexed: number; warning?: string }> {
+/** Files a start adds to an existing index that has room (bounded: a start stays fast). */
+const CODE_INDEX_TOPUP_PER_RUN = 400;
+
+export async function ensureCodeIndex(root: string, enumeration?: ProjectFileList): Promise<{ path: string; generated: boolean; filesIndexed: number; toppedUp?: number; pruned?: boolean; warning?: string }> {
   await ensureDevguardWorkspace(root);
-  const current = await readJsonFile<CodeIndex>(fromRoot(root, codeIndexPath), {
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    files: {}
-  });
+  const loaded = await loadCodeIndex(root);
+  const current = loaded.index;
   if (Object.keys(current.files).length > 0) {
-    return { path: codeIndexPath, generated: false, filesIndexed: Object.keys(current.files).length };
+    // An index written by an older version (unbounded, pretty-printed) is
+    // pruned and rewritten compact once — its reusable entries survive.
+    // With room under the budget, the files the initial build would pick
+    // (sources first) that are still missing are added, a bounded batch per
+    // start: the index converges without a full rebuild.
+    let changed = loaded.pruned || loaded.legacyFormat;
+    let toppedUp = 0;
+    const room = loaded.maxFiles - Object.keys(current.files).length;
+    if (enumeration && room > 0) {
+      try {
+        const wanted = await listInitialCodeIndexFiles(root, enumeration, loaded.maxFiles, loaded.isExcluded);
+        // Source code only: documents and data enter through the initial
+        // build and task changes, so a start never rewrites the index just
+        // because an instruction file appeared after the first build.
+        const missing = wanted.filter((file) => !current.files[file] && codeIndexTier(file) === "SOURCE" && !/\.json$/i.test(file)).slice(0, Math.min(room, CODE_INDEX_TOPUP_PER_RUN));
+        const contents = await mapWithConcurrency(missing, 16, (file) => readIndexableFileContent(root, file));
+        missing.forEach((file, index) => {
+          const content = contents[index];
+          if (!content?.trim()) return;
+          current.files[file] = buildCodeIndexFile(file, content);
+          toppedUp += 1;
+        });
+        changed ||= toppedUp > 0;
+      } catch {
+        // A failed top-up leaves the existing index as it was.
+      }
+    }
+    if (changed) await writeCodeIndex(root, current);
+    return { path: codeIndexPath, generated: false, filesIndexed: Object.keys(current.files).length, ...(toppedUp > 0 ? { toppedUp } : {}), ...(loaded.pruned ? { pruned: true } : {}) };
   }
   try {
-    const files = await listInitialCodeIndexFiles(root, enumeration);
+    const files = await listInitialCodeIndexFiles(root, enumeration, loaded.maxFiles, loaded.isExcluded);
     const next: CodeIndex = {
       schemaVersion: 1,
       generatedAt: new Date().toISOString(),
@@ -3917,7 +4004,7 @@ export async function ensureCodeIndex(root: string, enumeration?: ProjectFileLis
       const content = contents[index];
       if (content?.trim()) next.files[file] = buildCodeIndexFile(file, content);
     });
-    await writeTextFile(fromRoot(root, codeIndexPath), `${JSON.stringify(next, null, 2)}\n`);
+    await writeCodeIndex(root, next);
     return { path: codeIndexPath, generated: true, filesIndexed: Object.keys(next.files).length };
   } catch (error) {
     return {
@@ -3982,21 +4069,18 @@ function hasStaleCardBlockLabel(entry: CodeIndexFile, content: string): boolean 
 /** Returns the Code Index as it stands after hydration, so the caller does not parse it again. */
 async function hydrateCodeIndex(root: string): Promise<CodeIndex> {
   const hydrateStart = performance.now();
-  const current = await readJsonFile<CodeIndex>(fromRoot(root, codeIndexPath), {
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    files: {}
-  });
+  const loaded = await loadCodeIndex(root);
+  const current = loaded.index;
   const stats = { indexEntries: 0, entriesReused: 0, entriesRehydrated: 0, filesRead: 0, bytesRead: 0, tokenExtractions: 0 };
   if (Object.keys(current.files).length === 0) return current;
-  const entries = Object.values(current.files).slice(0, 1200).filter((entry) => isIndexableSourceFile(entry.path));
+  const entries = Object.values(current.files).filter((entry) => isIndexableSourceFile(entry.path));
   stats.indexEntries = entries.length;
   const next: CodeIndex = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     files: { ...current.files }
   };
-  let changed = false;
+  let changed = loaded.pruned || loaded.legacyFormat;
   await mapWithConcurrency(entries, 8, async (entry) => {
     const path = fromRoot(root, entry.path);
     if (!(await fileExists(path))) {
@@ -4019,7 +4103,7 @@ async function hydrateCodeIndex(root: string): Promise<CodeIndex> {
     stats.entriesRehydrated += 1;
     changed = true;
   });
-  if (changed) await writeTextFile(fromRoot(root, codeIndexPath), `${JSON.stringify(next, null, 2)}\n`);
+  if (changed) await writeCodeIndex(root, next);
   perfReport("Code Index Hydration", {
     entries: stats.indexEntries,
     reused: stats.entriesReused,
@@ -4211,7 +4295,7 @@ export async function loadResumeRawInputs(root: string, runtimeOverride?: Runtim
     runtimeOverride ?? readRuntimeState(root),
     readHistoryRecords(root, 5),
     readTextFile(fromRoot(root, devguardPaths.projectKnowledge)),
-    codeIndexOverride ?? readJsonFile<CodeIndex>(fromRoot(root, codeIndexPath), { schemaVersion: 1, generatedAt: "", files: {} })
+    codeIndexOverride ?? loadCodeIndex(root).then((loaded) => loaded.index)
   ]);
   return { locale, state, runtime, records, projectKnowledge, codeIndex };
 }
@@ -6910,18 +6994,19 @@ export function classifyAreas(files: string[]): string[] {
 }
 
 async function updateCodeIndex(root: string, changedFiles: string[], documentationSummary: DocumentationSummary): Promise<CodeIndex> {
-  const current = await readJsonFile<CodeIndex>(fromRoot(root, codeIndexPath), {
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    files: {}
-  });
+  const loaded = await loadCodeIndex(root);
+  const current = loaded.index;
   const next: CodeIndex = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     files: { ...current.files }
   };
+  const touched = new Set<string>();
   for (const file of changedFiles) {
-    if (!isIndexableSourceFile(file)) {
+    // Admission (code-index-policy.ts): a changed data/evidence file outside
+    // source directories is never added — the index is a bounded cache of
+    // task targets, not a mirror of every file a task wrote.
+    if (!isIndexableSourceFile(file) || !codeIndexTier(file) || loaded.isExcluded(file)) {
       delete next.files[file];
       continue;
     }
@@ -6939,9 +7024,58 @@ async function updateCodeIndex(root: string, changedFiles: string[], documentati
     const expectedSummary = functionalCodeIndexSummary(file, summary, content);
     if (next.files[file]?.hash === hash && next.files[file]?.summary === expectedSummary) continue;
     next.files[file] = buildCodeIndexFile(file, content, summary, hash);
+    touched.add(file);
   }
-  await writeTextFile(fromRoot(root, codeIndexPath), `${JSON.stringify(next, null, 2)}\n`);
+  const policy = enforceCodeIndexPolicy(next.files, loaded.maxFiles, touched, loaded.isExcluded);
+  next.files = policy.files;
+  if (policy.evicted > 0) perfReport("Code Index Budget", { maxFiles: loaded.maxFiles, evicted: policy.evicted });
+  await writeCodeIndex(root, next);
   return next;
+}
+
+/**
+ * The Code Index as the policy allows it (code-index-policy.ts): read with a
+ * higher size ceiling than generic JSON so an index an older version let
+ * grow past 50 MB is pruned, not discarded and rebuilt from scratch.
+ * `pruned`: entries were dropped (the caller persists the result);
+ * `legacyFormat`: written pretty-printed by an older version.
+ */
+async function loadCodeIndex(root: string): Promise<{ index: CodeIndex; maxFiles: number; pruned: boolean; legacyFormat: boolean; isExcluded: (path: string) => boolean }> {
+  const config = await readJsonFile<{ codeIndex?: { maxFiles?: unknown }; watch?: { exclude?: unknown } }>(fromRoot(root, ".devguard/config.json"), {});
+  const maxFiles = resolveCodeIndexMaxFiles(config);
+  const exclude = compileWatchExclude(config.watch?.exclude);
+  const isExcluded = (path: string) => exclude.paths.length > 0 && matchWatchExclude(exclude, path) !== undefined;
+  const path = fromRoot(root, codeIndexPath);
+  const head = await readFilePrefix(path, 16);
+  const index = await readJsonFile<CodeIndex>(path, { schemaVersion: 1, generatedAt: new Date().toISOString(), files: {} }, { maxBytes: CODE_INDEX_LIMITS.loadCeilingBytes });
+  if (!index || typeof index !== "object" || !index.files || typeof index.files !== "object") {
+    return { index: { schemaVersion: 1, generatedAt: new Date().toISOString(), files: {} }, maxFiles, pruned: false, legacyFormat: false, isExcluded };
+  }
+  const policy = enforceCodeIndexPolicy(index.files, maxFiles, new Set(), isExcluded);
+  if (policy.changed) {
+    perfReport("Code Index Prune", { maxFiles, droppedUnadmitted: policy.droppedUnadmitted, evicted: policy.evicted, kept: Object.keys(policy.files).length });
+  }
+  return { index: policy.changed ? { ...index, files: policy.files } : index, maxFiles, pruned: policy.changed, legacyFormat: /^\{\s*\n/.test(head), isExcluded };
+}
+
+/** Compact JSON: the index is machine-read only (pretty-printing added ~40 % of its size). */
+async function writeCodeIndex(root: string, index: CodeIndex): Promise<void> {
+  await writeTextFile(fromRoot(root, codeIndexPath), `${JSON.stringify(index)}\n`);
+}
+
+async function readFilePrefix(path: string, bytes: number): Promise<string> {
+  try {
+    const handle = await open(path, "r");
+    try {
+      const buffer = Buffer.alloc(bytes);
+      const { bytesRead } = await handle.read(buffer, 0, bytes, 0);
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return "";
+  }
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -6993,7 +7127,7 @@ async function readIndexableFileContent(root: string, file: string): Promise<str
  * workspace package directory gets its own indexing pass regardless of
  * what its parent folder happens to be named.
  */
-async function listInitialCodeIndexFiles(root: string, enumeration?: ProjectFileList): Promise<string[]> {
+async function listInitialCodeIndexFiles(root: string, enumeration?: ProjectFileList, maxFiles: number = CODE_INDEX_LIMITS.defaultMaxFiles, isExcluded: (path: string) => boolean = () => false): Promise<string[]> {
   const projectFiles = enumeration ?? (await enumerateProjectFiles(root));
   const staticRoots = ["app", "pages", "components", "src", "lib", "hooks", "utils", "packages", "docs"];
   const discoveredRoots = await discoverWorkspaceSourceRoots(root, projectFiles).catch(() => [] as string[]);
@@ -7011,7 +7145,7 @@ async function listInitialCodeIndexFiles(root: string, enumeration?: ProjectFile
   const rootSet = new Set(roots);
   const perRoot = new Map<string, string[]>();
   for (const file of projectFiles.files) {
-    if (!isIndexableSourceFile(file)) continue;
+    if (!isIndexableSourceFile(file) || !codeIndexTier(file) || isExcluded(file)) continue;
     const group = groupOf(file);
     if (!rootSet.has(group)) continue;
     const bucket = perRoot.get(group) ?? [];
@@ -7023,9 +7157,23 @@ async function listInitialCodeIndexFiles(root: string, enumeration?: ProjectFile
     const rest = rootDir === "." ? file : file.slice(rootDir.length + 1);
     return rest.includes("/") ? rest.slice(0, rest.indexOf("/")) : ".";
   };
-  const sampled = [...perRoot.entries()].flatMap(([rootDir, bucket]) => spreadAcross(bucket, 300, subdirOf(rootDir)));
-  const budget = 1200 - files.size;
-  for (const file of spreadAcross(sampled, budget, groupOf)) files.add(file);
+  // Source code first, then documents, then data (code-index-policy.ts), so
+  // a monorepo's sources are never crowded out by its docs and evidence.
+  const budget = maxFiles - files.size;
+  const rootOf = new Map<string, string>();
+  for (const [rootDir, bucket] of perRoot) for (const file of bucket) rootOf.set(file, rootDir);
+  const candidates = [...perRoot.values()].flat();
+  const subdirSpread = (list: string[], perRootLimit: number) => {
+    const byRoot = new Map<string, string[]>();
+    for (const file of list) {
+      const rootDir = rootOf.get(file) ?? ".";
+      const bucket = byRoot.get(rootDir) ?? [];
+      bucket.push(file);
+      byRoot.set(rootDir, bucket);
+    }
+    return [...byRoot.entries()].flatMap(([rootDir, bucket]) => spreadAcross(bucket, perRootLimit, subdirOf(rootDir)));
+  };
+  for (const file of selectInitialCodeIndexFiles(candidates, budget, groupOf, subdirSpread, spreadAcross)) files.add(file);
   return [...files].sort();
 }
 function hashText(content: string): string {
@@ -7470,7 +7618,7 @@ function inferParenBlockEndLine(lines: string[], startIndex: number): number {
 }
 
 async function appendChangeLog(root: string, entry: ChangeLogEntry): Promise<void> {
-  await appendBoundedJsonl(fromRoot(root, changeLogPath), `${JSON.stringify(entry)}\n`, CHANGE_LOG_RETENTION);
+  await appendBoundedJsonl(fromRoot(root, changeLogPath), `${JSON.stringify(redactDeep(entry, projectPrivacyOptions(root)))}\n`, CHANGE_LOG_RETENTION);
 }
 
 function relatedFilesFromCodeIndex(changedFiles: string[], index: CodeIndex): string[] {
@@ -8923,8 +9071,11 @@ function formatAIQualitySection(report: QualityReport, locale: DevGuardLocale): 
   return note.length > 0 ? ["", `## ${reportCopy[locale].aiSummary}`, "", ...note] : [];
 }
 
-function formatQASnapshot(report: QualityReport, locale: DevGuardLocale): string[] {
-  // `Overall` reviews the change set; it is not the task's outcome.
+function formatQASnapshot(fullReport: QualityReport, locale: DevGuardLocale): string[] {
+  // `Overall` is the reconciled verdict (change set + task outcome + this
+  // task's checks, quality-reconcile.ts) — the same one the header states.
+  // Rows show this task's own checks; earlier tasks' checks are counted, not listed.
+  const report = { ...fullReport, qaResults: ownTaskQaResults(fullReport) };
   const overall = report.verdict === "PASS" ? "🟢 PASS" : report.verdict === "BLOCKED" ? "🔴 BLOCKED" : "🟡 NEEDS_REVIEW";
   const labels = locale === "ko-KR"
     ? { overall: "Overall", build: "Build", typecheck: "Typecheck", tests: "Targeted Tests", self: "Self Check", manual: "Manual QA", regression: "Regression Risk", item: "항목", status: "상태" }
@@ -8940,6 +9091,13 @@ function formatQASnapshot(report: QualityReport, locale: DevGuardLocale): string
   ];
   if (qaEntriesByKind(report.qaResults, "RUNTIME_SMOKE").length > 0) {
     rows.push(...formatKindRows(report, "RUNTIME_SMOKE", "Runtime Smoke", locale, undefined, true));
+  }
+  if (report.changeSetVerdict && report.changeSetVerdict !== report.verdict) {
+    rows.splice(1, 0, [locale === "ko-KR" ? "변경 검토(휴리스틱)" : "Change-set review (heuristics)", report.changeSetVerdict === "PASS" ? "🟢 PASS" : report.changeSetVerdict === "BLOCKED" ? "🔴 BLOCKED" : "🟡 NEEDS_REVIEW"]);
+  }
+  const earlier = fullReport.taskId && fullReport.qaResults ? Object.keys(fullReport.qaResults).length - Object.keys(report.qaResults ?? {}).length : 0;
+  if (earlier > 0) {
+    rows.push([locale === "ko-KR" ? "이전 작업의 검증" : "Earlier tasks' checks", locale === "ko-KR" ? `${earlier}건 (이 작업의 검증이 아님 — 판정에 쓰지 않음)` : `${earlier} (not this task's verification — not used for the verdict)`]);
   }
   return [
     `| ${labels.item} | ${labels.status} |`,
@@ -9033,14 +9191,15 @@ function manualQAFallback(report: QualityReport, locale: DevGuardLocale): string
 
 function formatQAStatus(result: QAExecutionResult, locale: DevGuardLocale): string {
   const icon = result.status === "PASS" ? "✅" : result.status === "UNKNOWN" ? "🟡" : "❌";
-  const seconds = Math.max(0, Math.round(result.durationMs / 1000));
+  // Duration only when one was measured: agent-reported checks carry none, and "0s" read as a real timing.
+  const seconds = Number.isFinite(result.durationMs) && result.durationMs > 0 ? `${Math.max(1, Math.round(result.durationMs / 1000))}s, ` : "";
   const time = new Date(result.completedAt).toLocaleString(locale === "ko-KR" ? "ko-KR" : "en-US", {
     dateStyle: "short",
     timeStyle: "short"
   });
   const detail = result.summary || result.reason;
   const suffix = detail ? `, ${detail}` : "";
-  return `${icon} ${result.status} (${seconds}s, ${time}${suffix})`;
+  return `${icon} ${result.status} (${seconds}${time}${suffix})`;
 }
 
 function formatFinalVerdict(report: QualityReport, locale: DevGuardLocale): string[] {

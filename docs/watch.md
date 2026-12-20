@@ -4,6 +4,8 @@
 
 `dev-guard watch` is the entry point for AI-agent work. The first run prepares the project (Code Index, Project Knowledge, MCP, agent instructions, completion hooks) automatically; later runs start immediately. In a Git repository it first appends `.devguard/` and `devguard.backup-*/` to `.gitignore` when Git does not already ignore them — appending only, never reordering or removing lines, never ignoring `AGENTS.md` / `CLAUDE.md` / MCP config, and never changing the Git index (an already-tracked `.devguard/` gets a warning). Preparation enumerates the project once (`git ls-files --cached --others --exclude-standard` inside git, a directory walk otherwise), reads file contents only within fixed budgets sampled across workspace packages, and re-verifies the MCP server only when its config changed. Automatic completion is agent-specific and must be runtime verified.
 
+While it runs, the watch also (0.15): re-checks Project Knowledge against its fingerprint every 30 minutes while idle (`DEV_GUARD_KNOWLEDGE_RECHECK_MS`) and regenerates only DevGuard's own file when the project's structure or manifests changed; hands the independent clones it finds inside the project to the Git Observer, which records the commits of clones of this project once and skips other repositories (see [verified-project-state.md](./verified-project-state.md#independent-clones-015)); and at start removes orphaned temp files of dead writers and rotated logs untouched for 30 days, printing one line when it did.
+
 ```bash
 dev-guard watch
 ```
@@ -213,7 +215,14 @@ Lockfiles are excluded by default from watch events, but git diff analysis in `d
 
 ## EMFILE Recovery
 
-If you see `EMFILE: too many open files`, try:
+On macOS every directory watch of one process shares a single FSEvents stream capped at 4,096 paths; past the cap every watch fails with `EMFILE`. Since 0.14 the watch handles this itself:
+
+- **At start.** When the directories in scope reach the cap, the watch uses **one recursive watch of the project root** instead of one watch per directory. The same ignore rules (`watch.exclude`, verified caches, linked worktrees, `node_modules`, `--depth`) are applied to every event, so nothing extra reaches the task.
+- **While running.** If `EMFILE` still happens (a large tree appears later), the watcher is rebuilt once with the recursive watch, and the watch state returns to `READY`.
+- `dev-guard status` and the dashboard show it as "one recursive watch of the project root (no per-directory limit)".
+- `DEV_GUARD_WATCH_BACKEND=chokidar` keeps the per-directory watcher; `fs-recursive` forces the recursive one; `auto` is the default. Other platforms keep the per-directory watcher.
+
+If you still see `EMFILE: too many open files`, try:
 
 ```bash
 dev-guard watch --poll
