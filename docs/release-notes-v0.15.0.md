@@ -2,6 +2,8 @@
 
 `@dev-guard/cli` 0.15.0-rc.0 / `@dev-guard/core` 0.11.0 (unchanged, not republished). No new dependencies, no new process, no new ledger file. Existing `.devguard` state, settings and MCP/hook registrations keep working; nothing is migrated in place except the Code Index (pruned, see below).
 
+**Upgrading from npm `latest` (0.13.0):** 0.14.0-rc.0 was never published, so this release candidate also contains everything in [v0.14.0](./release-notes-v0.14.0.md) (universal agents and execution governance). Read both notes.
+
 This release fixes the structural problems found by the 2026-12-18 audit of a large dogfood monorepo (≈ 16.6K dirty files, 490 tasks, independent clones and linked worktrees, Codex and Claude Code). Every fix is generic: nothing is specific to that project.
 
 ## Fixes
@@ -90,3 +92,26 @@ Test suite: 614 tests, all passing (596 before: 17 new in `v015-precision.test.j
 - Clone classification needs a local `origin` URL or shared history. A clone without `origin` whose history was rewritten from the root is treated as another repository (fail-closed). So is a clone whose `origin` is a local bare repository (for example a local mirror): a bare repository is not followed as a working tree, so its commits are not observed.
 - Codex passes only an allowlist of environment variables to MCP servers. With a custom `CODEX_HOME`, the DevGuard MCP server looks for Codex transcripts in `~/.codex` and records checks as `UNVERIFIED` (`transcript-unavailable`) instead of `OBSERVED`. Add `env_vars = ["CODEX_HOME"]` to `[mcp_servers.dev-guard]` in that case. The default `~/.codex` needs nothing.
 - Upstream lag is measured against local refs: it is as fresh as the last `git fetch`.
+
+## Release candidate limits
+
+Read these before installing `@dev-guard/cli@next`.
+
+- **Linux is not a supported platform yet.** On GitHub-hosted Ubuntu (node 22), 5 tests fail:
+  - the Codex notify-payload log bound;
+  - rotation with several concurrent appenders;
+  - two single-watch end-to-end tests;
+  - cache-directory evidence.
+
+  The same 5 fail on the 0.14.0-rc.0 commit, so they are not regressions. CI reports the Ubuntu job without blocking on it. The suite and the watch backends (FSEvents, recursive `fs.watch`) were written against macOS.
+- **macOS file-watch tests are timing-sensitive on hosted runners.** In one of eight macOS CI jobs on the release commits, 5 watch tests (watch-scope 6, 7b, 7c, 7d and the dashboard soak) timed out within the same two minutes waiting for file events. Re-running that job on the same commit passed. Every other job passed with only the fd-limit test skipped. On a loaded machine, a change can reach the watch late. It is not lost: the next `done` or Git check still sees it.
+- **Clients that are not verified.** Status comes from `dev-guard agent support`:
+  - Verified with a real client: Codex CLI and Claude Code.
+  - Partly verified: Codex app (verified from dogfood; session identity partial), ChatGPT + Desktop Commander (context, lifecycle and handoff verified; risky-action blocking not tested with a real session), and generic CLI agents.
+  - `SUPPORTED_NOT_TESTED` (built to the documented interface, never run against the real client): Codex IDE extension, ChatGPT custom MCP connector, Claude Desktop, Claude connectors and other MCP clients.
+  - No client gets execution control. Policy and risky-action blocking are `PARTIAL` at best, and `UNAVAILABLE` for connector-only clients.
+- **Upgrade from 0.13.0 or 0.14:** see [Upgrade notes](#upgrade-notes) and [Known limits](#known-limits). Restart MCP servers and the watch after installing.
+
+## Publishing
+
+Release candidate: npm dist-tag `next` (`latest` stays 0.13.0), GitHub pre-release `v0.15.0-rc.0` on the approved commit. Procedure and checks: [releasing.md](./releasing.md) and `node scripts/release-preflight.mjs --tag next --expect-sha1 <sha1>`.
