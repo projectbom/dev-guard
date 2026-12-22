@@ -1,6 +1,8 @@
 # DevGuard v0.16.0 — Throughput (release candidate)
 
-`@dev-guard/cli` 0.16.0-rc.0 / `@dev-guard/core` 0.12.0-rc.0 (core changed: diff-intent clustering). No new dependencies, no new process. Existing `.devguard` state, settings, approvals, ledger history and MCP/hook registrations keep working; nothing is migrated. New files appear only when used: `.devguard/state/lanes/<taskId>.json` (parallel tasks) and `.devguard/state/leases/*.json` (resource leases). Older DevGuard versions ignore the new `RESOURCE_LEASE` ledger events.
+`@dev-guard/cli` 0.16.0-rc.1 / `@dev-guard/core` 0.12.0-rc.0 (core changed: diff-intent clustering).
+
+> **rc.1 supersedes rc.0** (rc.0 was tagged on GitHub but never published to npm). The registry-install smoke before the CLI publish found that `dev-guard lease release` took the project's current task for the caller's: with parallel tasks, the agent of a linked worktree or a parallel lane could release a lease — even an ORPHANED one — held by the current task. The caller's task is now the open task working in that shell's own working tree (several there: `--task-id` names it, and a named task counts only when it works in that tree). Core is unchanged (0.12.0-rc.0). Benchmarks below were measured on rc.0; the fix does not touch those paths. No new dependencies, no new process. Existing `.devguard` state, settings, approvals, ledger history and MCP/hook registrations keep working; nothing is migrated. New files appear only when used: `.devguard/state/lanes/<taskId>.json` (parallel tasks) and `.devguard/state/leases/*.json` (resource leases). Older DevGuard versions ignore the new `RESOURCE_LEASE` ledger events.
 
 **Upgrading from npm `latest` (0.13.0):** read [v0.14.0](./release-notes-v0.14.0.md) and [v0.15.0](./release-notes-v0.15.0.md) too.
 
