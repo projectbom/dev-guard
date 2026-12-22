@@ -1,5 +1,5 @@
 import { listParallelTasks, touchParallelTask } from "./parallel-tasks.js";
-import { acquireLeases, listLeases, type LeaseStatus } from "./resource-leases.js";
+import { acquireLeases, leaseResourcesOf, listLeases, type LeaseStatus } from "./resource-leases.js";
 import { readFile, realpath } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, relative, resolve } from "node:path";
@@ -72,16 +72,18 @@ export async function gateCommand(input: GateInput): Promise<GateResult> {
   });
   if (leased.ok) return { ...gate, ...(leased.acquired.length ? { leases: leased.acquired.map((lease) => lease.resource) } : {}) };
   const holders = leased.conflicts.map((lease) => ({ resource: lease.resource, status: lease.status, ...(lease.taskId ? { taskId: lease.taskId } : {}), command: lease.command, since: lease.acquiredAt }));
-  const described = holders.map((entry) => `${entry.resource} (${entry.status}${entry.taskId ? `, task ${entry.taskId}` : ""})`).join(", ");
+  const described = holders.length
+    ? holders.map((entry) => `${entry.resource} (${entry.status}${entry.taskId ? `, task ${entry.taskId}` : ""})`).join(", ")
+    : `the lease of ${leaseResourcesOf(services).map((entry) => entry.resource).join(", ")} (the lease store is busy with another DevGuard process)`;
   if (gate.evaluation.mode === "observe") {
-    process.stderr.write(`dev-guard ${input.path.replace("-", " ")}: ${described} is held by another task — observe mode runs it anyway (no lease taken)\n`);
+    process.stderr.write(`dev-guard ${input.path.replace("-", " ")}: ${described} ${holders.length ? "is held by another task" : "could not be taken"} — observe mode runs it anyway (no lease taken)\n`);
     return gate;
   }
   const orphaned = holders.some((entry) => entry.status === "ORPHANED");
   refuse({
     refused: "resource_busy",
     holders,
-    error: `Another task holds ${described}: its run on that target has not been seen to end. This command was not run.`,
+    error: holders.length ? `Another task holds ${described}: its run on that target has not been seen to end. This command was not run.` : `DevGuard could not take ${described}. This command was not run.`,
     next: orphaned
       ? "The holder is gone and whether its change took effect is unknown. Ask the user to check the target, then release it in their own terminal: dev-guard lease release <resource> --effect succeeded|failed|unknown"
       : "Wait for that run to finish (dev-guard lease list), then run this command again."

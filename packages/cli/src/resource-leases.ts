@@ -131,7 +131,8 @@ export interface AcquireInput {
 
 export type AcquireResult =
   | { ok: true; acquired: ResourceLease[] }
-  | { ok: false; conflicts: Array<ResourceLease & { status: LeaseStatus }> };
+  /** `busy`: the lease store stayed locked by another DevGuard process; nothing was taken (never treated as acquired). */
+  | { ok: false; conflicts: Array<ResourceLease & { status: LeaseStatus }>; busy?: boolean };
 
 /**
  * Takes every lease the command needs, or none: a resource held by another
@@ -146,7 +147,7 @@ export async function acquireLeases(root: string, input: AcquireInput): Promise<
   if (!release) {
     // Another DevGuard process is changing leases right now: report what is known instead of guessing.
     const held = (await Promise.all(wanted.map((entry) => readLease(root, entry.resource)))).filter((lease): lease is ResourceLease => Boolean(lease) && lease!.taskId !== input.taskId);
-    return held.length ? { ok: false, conflicts: held.map((lease) => ({ ...lease, status: leaseStatus(lease) })) } : { ok: true, acquired: [] };
+    return { ok: false, conflicts: held.map((lease) => ({ ...lease, status: leaseStatus(lease) })), busy: true };
   }
   try {
     const conflicts: Array<ResourceLease & { status: LeaseStatus }> = [];

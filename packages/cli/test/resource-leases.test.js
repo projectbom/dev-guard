@@ -171,3 +171,19 @@ test("main integration: a push to a protected branch reads the remote tip first 
   assert.equal(current.code, 0, current.stderr);
   assert.doesNotMatch(current.stderr, /integrated first/);
 });
+
+test("leases: concurrent acquisition by separate processes — exactly one task wins; the same task re-acquiring is not a conflict", { timeout: 120_000 }, async () => {
+  const repo = await fixture({ mode: "guard", requireApproval: [] });
+  const moduleUrl = new URL("../dist/resource-leases.js", import.meta.url).href;
+  const script = `const { acquireLeases } = await import(${JSON.stringify(moduleUrl)});
+const r = await acquireLeases(process.argv[1], { taskId: process.argv[2], actions: [{ action: "DB_MIGRATION", target: "prisma" }], command: "prisma migrate deploy", path: "agent-exec", holderPid: process.pid });
+process.stdout.write(JSON.stringify({ ok: r.ok, busy: r.busy ?? false }));`;
+  const contenders = Array.from({ length: 6 }, (_, index) => execFileAsync(process.execPath, ["--input-type=module", "-e", script, repo.root, `sess_contender-${index}-task`], { env: fixtureEnv({}) }).then((result) => JSON.parse(result.stdout)));
+  const results = await Promise.all(contenders);
+  assert.equal(results.filter((entry) => entry.ok).length, 1, JSON.stringify(results));
+  assert.ok(results.filter((entry) => !entry.ok).every((entry) => entry.busy === false), "losers saw the winner's lease, not a timeout");
+  const [lease] = await listLeases(repo.root);
+  assert.equal((await leaseEvents(repo)).filter((event) => event.payload.op === "ACQUIRED").length, 1, "one ACQUIRED event");
+  const again = await acquireLeases(repo.root, { taskId: lease.taskId, actions: [{ action: "DB_MIGRATION", target: "prisma" }], command: "retry", path: "agent-exec", holderPid: process.pid });
+  assert.equal(again.ok, true, "the holding task taking its own resource again is not a conflict");
+});
