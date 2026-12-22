@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { copyFile, rm, stat, utimes } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -114,8 +114,10 @@ export async function computeWorkingTreeContentHash(cwd: string): Promise<string
   } catch {
     return undefined;
   }
-  const tempIndexPath = join(tmpdir(), `devguard-idx-${randomUUID()}`);
+  const cache = await contentHashCache(cwd, hasHead);
+  const tempIndexPath = cache ? `${cache.indexPath}.${randomUUID()}.tmp` : join(tmpdir(), `devguard-idx-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: tempIndexPath };
+  let keep = false;
   try {
     // Seeding the temp index from a copy of the real index (instead of
     // `read-tree HEAD`) keeps git's stat cache: `add -A` then re-hashes only
@@ -124,17 +126,100 @@ export async function computeWorkingTreeContentHash(cwd: string): Promise<string
     // is the same working-tree content (HEAD and index differ only in what
     // `add -A` overwrites anyway), except for a gitignored path tracked in
     // just one of them (force-added or `rm --cached`). Falls back to HEAD.
-    if (!(await seedFromRealIndex(cwd, tempIndexPath)) && hasHead) {
+    //
+    // Untracked files are in no real index, so they were re-hashed on every
+    // call: seconds on a tree with thousands of them. The temp index of the
+    // last call is kept (see contentHashCache) and seeds the next one while
+    // the real index and HEAD are unchanged; it then differs from a fresh
+    // seed only by untracked entries, which `add -A` refreshes.
+    const fromCache = cache?.valid ? await seedIndexCopy(cache.indexPath, tempIndexPath) : false;
+    if (!fromCache && !(await seedFromRealIndex(cwd, tempIndexPath)) && hasHead) {
       await execFileAsync("git", ["read-tree", "HEAD"], { cwd, env });
     }
     await execFileAsync("git", ["add", "-A", "--", "."], { cwd, env });
     await execFileAsync("git", ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", ...CONTENT_HASH_EXCLUDE_PATHSPECS], { cwd, env });
-    const { stdout } = await execFileAsync("git", ["write-tree"], { cwd, env });
+    if (fromCache) await dropNewlyIgnoredEntries(cwd, env);
+    const { stdout } = await execFileAsync("git", ["write-tree"], { cwd, env, maxBuffer: 1 << 20 });
+    if (cache) keep = await saveContentHashCache(cache, tempIndexPath);
     return stdout.trim() || undefined;
   } catch {
     return undefined;
   } finally {
-    await rm(tempIndexPath, { force: true }).catch(() => undefined);
+    if (!keep) await rm(tempIndexPath, { force: true }).catch(() => undefined);
+  }
+}
+
+interface ContentHashCache {
+  indexPath: string;
+  metaPath: string;
+  key: string;
+  valid: boolean;
+}
+
+/**
+ * The kept temp index of computeWorkingTreeContentHash, in this working
+ * tree's own Git dir (a linked worktree has its own). Valid only for the
+ * same real index content and HEAD it was built on: a stage, commit,
+ * checkout or reset invalidates it.
+ */
+async function contentHashCache(cwd: string, hasHead: boolean): Promise<ContentHashCache | undefined> {
+  try {
+    const [indexPath, head] = await Promise.all([
+      git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).then((value) => value.trim()),
+      hasHead ? git(cwd, ["rev-parse", "HEAD"]).then((value) => value.trim()) : Promise.resolve("none")
+    ]);
+    if (!indexPath) return undefined;
+    // Keyed by the real index's content, not its mtime: a `git status` that
+    // merely rewrites an unchanged index must not throw the cache away.
+    const realIndex = await readFile(indexPath).catch(() => undefined);
+    const key = `v1|${head}|${realIndex ? createHash("sha1").update(realIndex).digest("hex") : "no-index"}`;
+    const cachePath = `${indexPath}.devguard-content-hash`;
+    const meta = await readFile(`${cachePath}.key`, "utf8").catch(() => "");
+    const cached = meta === key ? await stat(cachePath).catch(() => undefined) : undefined;
+    return { indexPath: cachePath, metaPath: `${cachePath}.key`, key, valid: Boolean(cached?.isFile()) };
+  } catch {
+    return undefined;
+  }
+}
+
+async function saveContentHashCache(cache: ContentHashCache, tempIndexPath: string): Promise<boolean> {
+  try {
+    // Key first, then the index: a reader that sees the new key with the
+    // old index only seeds from a stale-but-valid stat cache (add -A fixes it).
+    await writeFile(`${cache.metaPath}.${process.pid}.tmp`, cache.key);
+    await rename(`${cache.metaPath}.${process.pid}.tmp`, cache.metaPath);
+    await rename(tempIndexPath, cache.indexPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function seedIndexCopy(from: string, to: string): Promise<boolean> {
+  try {
+    await copyFile(from, to);
+    const info = await stat(from);
+    await utimes(to, info.atime, info.mtime);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Entries a cached seed can carry that a fresh one would not: a file that
+ * was untracked when cached and is gitignored now (`add -A` never drops an
+ * indexed path for being ignored). Those not in the real index are removed.
+ */
+async function dropNewlyIgnoredEntries(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const list = async (withEnv?: NodeJS.ProcessEnv) =>
+    (await execFileAsync("git", ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"], { cwd, ...(withEnv ? { env: withEnv } : {}), maxBuffer: 1 << 28 })).stdout.split("\0").filter(Boolean);
+  const ignoredInTemp = await list(env);
+  if (ignoredInTemp.length === 0) return;
+  const ignoredInReal = new Set(await list());
+  const drop = ignoredInTemp.filter((path) => !ignoredInReal.has(path));
+  for (let index = 0; index < drop.length; index += 500) {
+    await execFileAsync("git", ["rm", "--cached", "-q", "--ignore-unmatch", "--", ...drop.slice(index, index + 500).map((path) => `:(literal)${path}`)], { cwd, env });
   }
 }
 

@@ -2318,9 +2318,22 @@ export async function processDoneEvent(root: string, options: { completionSource
   }
   // Worktree-aware: the task's code is its execution worktree's (a linked
   // worktree that is gone is UNKNOWN — never the main tree's state).
-  const taskExecution = runtime.currentTask?.execution;
+  // With no task open, a late completion of a task closed in a linked
+  // worktree (typically the agent's Stop hook right after its own `done`)
+  // is judged in THAT worktree: the main tree's dirty files are not its
+  // lineage. Before 0.16 it fell through to the main tree and finalized
+  // every main-tree dirty file as the task's "follow-up" — minutes of CPU on
+  // a 16K-file tree, and a wrong change set.
+  const closedLinked = !runtime.currentTask ? await closedLinkedLineage(root, runtime.sessionId) : undefined;
+  const taskExecution: (Pick<ExecutionWorktree, "key" | "admin" | "path"> & Partial<Pick<ExecutionWorktree, "detached" | "branch">>) | undefined = runtime.currentTask?.execution ?? closedLinked?.execution;
   const code = await resolveCodeRoot(root, taskExecution);
   const codeRoot = code.codeRoot ?? root;
+  if (closedLinked && !code.codeRoot) {
+    // Its worktree is gone: nothing of that lineage is left to finalize.
+    await recordTaskTelemetry(root, { event: "COMPLETION_SIGNAL_RECEIVED", sessionId: runtime.sessionId, completionSource, alreadyProcessed: true, ...(ownership.verdict === "not-applicable" ? {} : { ownership: ownership.verdict }) });
+    perfFlush();
+    return buildAlreadyProcessedResult(await readProjectState(root));
+  }
   const [currentChangeState, codeStateHash] = await Promise.all([
     gatherTaskChangeState(root, runtime, code),
     code.codeRoot ? computeWorkingTreeContentHash(code.codeRoot) : Promise.resolve(undefined)
@@ -2370,9 +2383,9 @@ export async function processDoneEvent(root: string, options: { completionSource
     // dirty tree. Nothing moved (e.g. the code state hash changed only
     // through files outside the dirty set) is a no-op, not a follow-up.
     const completed = postLockProjectState.postCompletionBaseline;
-    // A closed linked-worktree task's follow-ups happen in that worktree, not in what this round sees.
-    if (!runtime.currentTask && completed && !completed.execution && completed.sessionId === runtime.sessionId) {
-      const delta = await changedSinceCompletion(root, changedFiles, completed);
+    // A closed linked-worktree task's follow-ups happen in that worktree (codeRoot is it then, see closedLinkedLineage).
+    if (!runtime.currentTask && completed && completed.sessionId === runtime.sessionId && (completed.execution ? completed.execution.key === closedLinked?.execution.key : true)) {
+      const delta = await changedSinceCompletion(codeRoot, changedFiles, completed);
       followUpDelta = { ...delta, foreign: [...delta.changed, ...delta.reverted].filter((file) => !ownedByTask(completed.taskFiles ?? [], file)), ownerThreadHash: completed.ownerThreadHash, taskFiles: completed.taskFiles };
       if (followUpDelta.changed.length === 0 && followUpDelta.reverted.length === 0) {
         await recordSignal(true);
@@ -2820,6 +2833,16 @@ export async function processDoneEvent(root: string, options: { completionSource
     drift
   };
   } // end finalizeOnce
+}
+
+/**
+ * The closed task of this session lineage, when it worked in a linked
+ * worktree and no task is open: its late completions belong to that tree.
+ */
+async function closedLinkedLineage(root: string, sessionId: string | undefined): Promise<{ execution: NonNullable<PostCompletionBaseline["execution"]> } | undefined> {
+  if (!sessionId) return undefined;
+  const completed = (await readProjectState(root)).postCompletionBaseline;
+  return completed?.execution && completed.sessionId === sessionId ? { execution: completed.execution } : undefined;
 }
 
 async function buildPostCompletionBaseline(root: string, changedFiles: string[], identity: { sessionId: string; codeStateHash?: string; ownerThreadHash?: string; taskFiles: string[]; followUpOpen: boolean; execution?: PostCompletionBaseline["execution"]; finishBy?: "agent" }): Promise<PostCompletionBaseline> {
@@ -5098,15 +5121,21 @@ function readMapTargets(summary: DocumentationSummary | undefined, files: string
 }
 
 function sortReadMapCandidates(files: string[], summary: DocumentationSummary, index: CodeIndex): string[] {
-  return [...new Set(files)].sort((a, b) => {
-    // Negative intent is structural, not a score: files the task explicitly
-    // excludes always come after every non-excluded candidate.
-    const excludedDelta = Number(Boolean(negatedTermInPath(a, summary))) - Number(Boolean(negatedTermInPath(b, summary)));
-    if (excludedDelta !== 0) return excludedDelta;
-    const aChange = summary.fileChanges.find((change) => change.file === a);
-    const bChange = summary.fileChanges.find((change) => change.file === b);
-    return readMapCandidateScore(b, summary, index, bChange) - readMapCandidateScore(a, summary, index, aChange) || a.localeCompare(b);
-  });
+  // Each candidate is scored ONCE (the score tokenizes the task and the
+  // file's index entry), not inside the comparator, which ran it O(n log n)
+  // times: seconds of every `done` on a large Code Index.
+  const changes = new Map<string, DocumentationFileChange>();
+  for (const change of summary.fileChanges) if (!changes.has(change.file)) changes.set(change.file, change);
+  return [...new Set(files)]
+    .map((file) => ({
+      file,
+      // Negative intent is structural, not a score: files the task explicitly
+      // excludes always come after every non-excluded candidate.
+      excluded: Number(Boolean(negatedTermInPath(file, summary))),
+      score: readMapCandidateScore(file, summary, index, changes.get(file))
+    }))
+    .sort((a, b) => a.excluded - b.excluded || b.score - a.score || a.file.localeCompare(b.file))
+    .map((entry) => entry.file);
 }
 
 function readMapCandidateScore(file: string, summary: DocumentationSummary, index: CodeIndex, change?: DocumentationFileChange): number {
@@ -5578,8 +5607,10 @@ function indexedReadCandidates(file: CodeIndexFile, taskSummary?: DocumentationS
   // (regex-heavy) token derivation ONCE instead of inside codeMapRangeScore,
   // which this comparator calls O(n log n) times per file.
   const taskCtx = codeMapRangeTaskContext(taskSummary, fileSummary);
-  const sorted = [...taskSpecific, ...file.blocks, ...file.symbols].sort((a, b) => {
-    const score = codeMapRangeScore(file, b, taskCtx) - codeMapRangeScore(file, a, taskCtx);
+  const ranges = [...taskSpecific, ...file.blocks, ...file.symbols];
+  const scores = new Map(ranges.map((range) => [range, codeMapRangeScore(file, range, taskCtx)]));
+  const sorted = ranges.sort((a, b) => {
+    const score = scores.get(b)! - scores.get(a)!;
     if (score !== 0) return score;
     const priority = codeMapSymbolPriority(file.path, a) - codeMapSymbolPriority(file.path, b);
     return priority !== 0 ? priority : a.startLine - b.startLine;
