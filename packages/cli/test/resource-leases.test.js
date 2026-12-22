@@ -187,3 +187,42 @@ process.stdout.write(JSON.stringify({ ok: r.ok, busy: r.busy ?? false }));`;
   const again = await acquireLeases(repo.root, { taskId: lease.taskId, actions: [{ action: "DB_MIGRATION", target: "prisma" }], command: "retry", path: "agent-exec", holderPid: process.pid });
   assert.equal(again.ok, true, "the holding task taking its own resource again is not a conflict");
 });
+
+test("leases: with parallel tasks, an agent shell's own task is the one working in its own tree — a linked worktree's or lane's agent cannot release the current task's lease", { timeout: 180_000 }, async () => {
+  const repo = await fixture({ mode: "guard", requireApproval: [] });
+  const git = (cwd, ...args) => execFileAsync("git", args, { cwd, env: fixtureEnv(gitIdentity) });
+  const a = await cli(repo, ["agent", "start", "--task", "Ship the banner fix."]);
+  assert.equal(a.code, 0, a.stderr);
+  const taskA = a.json.adapter.taskId;
+  // Task A's deploy crashed: its lease is ORPHANED.
+  const gone = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
+  await new Promise((resolve) => gone.on("exit", resolve));
+  await acquireLeases(repo.root, { taskId: taskA, actions: [{ action: "PRODUCTION_DEPLOY", target: "vercel" }], command: "vercel --prod", path: "agent-exec", holderPid: gone.pid });
+  // Task B works in parallel in a linked worktree.
+  const wt = join(repo.root, "..", "wt-b");
+  await git(repo.root, "worktree", "add", "-q", "-b", "feat-b", wt);
+  const b = await cli({ ...repo, root: wt }, ["agent", "start", "--parallel", "--task", "Ship the pricing page."]);
+  assert.equal(b.code, 0, b.stdout + b.stderr);
+  const fromB = await cli({ ...repo, root: wt }, ["lease", "release", "deploy:vercel", "--effect", "unknown"], { CODEX_THREAD_ID: "thread-b" });
+  assert.equal(fromB.json?.refused, "agent_shell", fromB.stdout + fromB.stderr);
+  const claimed = await cli({ ...repo, root: wt }, ["lease", "release", "deploy:vercel", "--effect", "unknown", "--task-id", taskA], { CODEX_THREAD_ID: "thread-b" });
+  assert.equal(claimed.json?.refused, "agent_shell", "naming a task that does not work in this tree does not make it yours");
+  // A read-only lane in A's own tree: two tasks there, so the shell must say which.
+  const c = await cli(repo, ["agent", "start", "--parallel", "--read-only", "--task", "Review the banner fix."]);
+  assert.equal(c.code, 0, c.stdout + c.stderr);
+  const ambiguous = await cli(repo, ["lease", "release", "deploy:vercel", "--effect", "unknown"], { CODEX_THREAD_ID: "thread-c" });
+  assert.equal(ambiguous.json?.refused, "agent_shell");
+  assert.match(ambiguous.json.error, /--task-id/);
+  const asC = await cli(repo, ["lease", "release", "deploy:vercel", "--effect", "unknown", "--task-id", c.json.adapter.taskId], { CODEX_THREAD_ID: "thread-c" });
+  assert.equal(asC.json?.refused, "agent_shell");
+  assert.ok(await readLease(repo.root, "deploy:vercel"), "still held after every refused attempt");
+  // Task A's own agent, naming itself in its own tree, may release it — audited as A's.
+  const asA = await cli(repo, ["lease", "release", "deploy:vercel", "--effect", "failed", "--task-id", taskA], { CODEX_THREAD_ID: "thread-a" });
+  assert.equal(asA.json?.released, true, asA.stdout + asA.stderr);
+  const released = (await leaseEvents(repo)).at(-1).payload;
+  assert.equal(released.op, "RELEASED");
+  assert.equal(released.reason, "MANUAL");
+  assert.equal(released.effect, "FAILED");
+  assert.equal(released.statusAtRelease, "ORPHANED");
+  assert.deepEqual(await listLeases(repo.root), []);
+});

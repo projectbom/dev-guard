@@ -470,7 +470,7 @@ All commands:
                                       what each AI client gets, how sure that is, what is set up here
   dev-guard policy show [--json] | dev-guard policy check -- <command>
   dev-guard approval list [--all] [--json] | show <id> | grant <id> [--ttl <min>] [--uses <n>] | deny <id> [--reason <text>]
-  dev-guard lease list [--json] | release <resource> --effect succeeded|failed|unknown [--note <text>]
+  dev-guard lease list [--json] | release <resource> --effect succeeded|failed|unknown [--note <text>] [--task-id <id>]
                                       deploy/database/infra targets held by a task (an ORPHANED lease is released by a person)
                                       grant/deny only at your own terminal, never from an agent shell
   dev-guard install-hooks --agent claude-policy
