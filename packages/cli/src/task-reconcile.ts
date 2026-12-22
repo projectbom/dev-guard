@@ -18,6 +18,7 @@
  * a check running. The default is a dry run.
  */
 import { deriveSessions, type SessionView } from "./agent-sessions.js";
+import { removeParallelTask } from "./parallel-tasks.js";
 import { appendProjectEvents, foldEvents, readProjectEvents, type FoldedState, type TaskReconciledPayload } from "./project-state.js";
 import { readRuntimeState, resolveCurrentTaskState } from "./runtime-state.js";
 
@@ -130,6 +131,8 @@ export async function applyProjectReconciliation(root: string, options: { olderT
     provenance: "DERIVED" as const,
     payload: { state: candidate.state, reason: candidate.reason, lastActivityAt: candidate.lastActivityAt, ...(candidate.replacedBy ? { replacedBy: candidate.replacedBy } : {}) }
   })));
+  // A settled parallel task is no longer open: its lane record goes too.
+  await Promise.all(plan.candidates.map((candidate) => removeParallelTask(root, candidate.taskId).catch(() => undefined)));
   return { plan, appended: plan.candidates.length };
 }
 

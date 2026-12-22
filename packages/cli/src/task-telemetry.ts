@@ -56,6 +56,8 @@ export type TaskTelemetryEventType =
   | "HOOK_DONE_TRIGGERED";
 
 export interface TaskTelemetryEvent {
+  /** The task ran as a parallel task (parallel-tasks.ts). */
+  parallel?: boolean;
   timestamp: string;
   event: TaskTelemetryEventType;
   /** Session/task lineage id — see RuntimeState.sessionId. */

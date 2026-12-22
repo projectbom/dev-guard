@@ -20,6 +20,7 @@
  * views of the projection, never its source. Nothing here calls a model.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { availableParallelism } from "node:os";
 import { execFile } from "node:child_process";
 import { readdir, readFile, rename, stat, statfs, unlink } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
@@ -41,8 +42,10 @@ import {
   type PolicyDecisionPayload
 } from "./agent-governance.js";
 import { untaskedGitWork, type UntaskedGitWork } from "./git-attribution.js";
+import { perfMark } from "./perf-debug.js";
 import { commandKey, normalizeCommand, type Verification } from "./observed-commands.js";
-import { worktreeCodeStateHash } from "./execution-worktree.js";
+import { listLinkedWorktrees, worktreeCodeStateHash } from "./execution-worktree.js";
+import { computeWorkingTreeContentHash } from "./git.js";
 import { devguardPaths } from "./paths.js";
 import { projectPrivacyOptions, redactDeep } from "./privacy.js";
 import {
@@ -140,6 +143,8 @@ export interface TaskStartedPayload {
   agent?: AgentAttribution;
   /** "agent": closed only by its agent's explicit finish (never by watch idle). */
   finishBy?: "agent";
+  /** A parallel task (parallel-tasks.ts): it ran beside the current task without replacing it. Absent before 0.16. */
+  parallel?: "edit" | "read-only";
 }
 
 /** A linked execution worktree as the ledger keeps it: identity and Git position, never an absolute path. */
@@ -333,7 +338,24 @@ export type ProjectEvent =
   | EventEnvelope<"APPROVAL_DENIED", ApprovalDeniedPayload>
   | EventEnvelope<"APPROVAL_USED", ApprovalUsedPayload>
   | EventEnvelope<"EXTERNAL_ACTIVITY", ExternalActivityPayload>
-  | EventEnvelope<"STATE_CHECKPOINT", StateCheckpointPayload>;
+  | EventEnvelope<"STATE_CHECKPOINT", StateCheckpointPayload>
+  /** Resource leases (resource-leases.ts): audit of who held a deploy/database/infra target — never a task, outcome or validation. */
+  | EventEnvelope<"RESOURCE_LEASE", ResourceLeasePayload>;
+
+export interface ResourceLeasePayload {
+  op: "ACQUIRED" | "RELEASED";
+  resource: string;
+  actions: string[];
+  command: string;
+  path: string;
+  holderPid: number;
+  reason?: "RUN_ENDED" | "MANUAL";
+  exitCode?: number;
+  effect?: "SUCCEEDED" | "FAILED" | "UNKNOWN";
+  note?: string;
+  releasedByTask?: string;
+  statusAtRelease?: "HELD" | "ORPHANED";
+}
 
 export type ProjectEventType = ProjectEvent["type"];
 type NewEvent = Omit<ProjectEvent, "schemaVersion" | "eventId" | "timestamp"> & { timestamp?: string; eventId?: string };
@@ -365,6 +387,8 @@ export interface FoldedTask {
   /** Who started it (agent-governance.ts). */
   agent?: AgentAttribution;
   finishBy?: "agent";
+  /** Ran as a parallel task (parallel-tasks.ts). */
+  parallel?: "edit" | "read-only";
   closedAt?: string;
   closed?: TaskClosedPayload;
   /** Settled by `dev-guard ledger reconcile` (closedAt is then the reconcile time; `closed` stays absent). */
@@ -493,6 +517,7 @@ export function foldEvents(events: readonly ProjectEvent[], start: FoldedState =
         if (event.payload.execution?.worktree) task.worktree = event.payload.execution.worktree;
         if (event.payload.agent) task.agent = event.payload.agent;
         if (event.payload.finishBy) task.finishBy = event.payload.finishBy;
+        if (event.payload.parallel) task.parallel = event.payload.parallel;
         break;
       }
       case "TASK_CLOSED": {
@@ -2243,18 +2268,49 @@ export interface ComputeProjectStateOptions {
   worktreeCodeStates?: Record<string, string | undefined>;
 }
 
+/** Linked worktrees hashed at once by the projection (each is one `git add -A` pass in its own temp index). */
+const WORKTREE_HASH_CONCURRENCY = Math.max(2, Math.min(8, availableParallelism() - 2));
+
 export async function computeProjectState(root: string, options: ComputeProjectStateOptions = {}): Promise<ProjectStateView> {
   const folded = foldEvents(await readProjectEvents(root));
+  perfMark("projection:folded");
   const fingerprints = await fingerprintFiles(root, filesNeededForProjection(folded));
+  perfMark("projection:fingerprints");
   const codeStateHash = options.codeStateHash ?? (needsWorktreeHash(folded) && options.resolveCodeStateHash ? await options.resolveCodeStateHash().catch(() => undefined) : undefined);
   const openTask = options.openTask;
   const judgeOpenTask = openTask && folded.validations.some((entry) => entry.taskId === openTask.taskId && !entry.supersededBy && entry.scope.mode === "SCOPED");
   const touched = judgeOpenTask ? await openTask.touched().catch(() => undefined) : undefined;
   const workspace = await readWorkspacePackages(root).catch(() => undefined);
   const worktreeCodeStates: Record<string, string | undefined> = {};
-  for (const key of linkedWorktreesNeeded(folded)) {
-    worktreeCodeStates[key] = options.worktreeCodeStates && key in options.worktreeCodeStates ? options.worktreeCodeStates[key] : await worktreeCodeStateHash(root, key).catch(() => undefined);
+  // Validations name the worktrees they ran in; most of those worktrees are
+  // long gone. Git's worktree records are read once (not one `rev-parse` per
+  // key), and only the worktrees that still exist are hashed, a few at a time.
+  const needed = linkedWorktreesNeeded(folded);
+  const toHash: string[] = [];
+  for (const key of needed) {
+    if (options.worktreeCodeStates && key in options.worktreeCodeStates) worktreeCodeStates[key] = options.worktreeCodeStates[key];
+    else toHash.push(key);
   }
+  if (toHash.length) {
+    const linked = await listLinkedWorktrees(root).catch(() => undefined);
+    const byKey = new Map((linked ?? []).map((entry) => [entry.key, entry.absPath]));
+    const admins = new Set((linked ?? []).map((entry) => entry.admin));
+    let next = 0;
+    const worker = async () => {
+      while (next < toHash.length) {
+        const key = toHash[next++];
+        const absPath = byKey.get(key);
+        const admin = key.slice(key.indexOf("/") + 1);
+        worktreeCodeStates[key] = absPath
+          ? await computeWorkingTreeContentHash(absPath).catch(() => undefined)
+          // Not found by key: gone — unless Git still has that admin entry under another key spelling, then ask the precise way.
+          : !linked || admins.has(admin) ? await worktreeCodeStateHash(root, key).catch(() => undefined) : undefined;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(WORKTREE_HASH_CONCURRENCY, toHash.length) }, worker));
+    perfMark(`projection:worktree-hashes(${toHash.length} needed, ${toHash.filter((key) => byKey.has(key)).length} exist)`);
+  }
+  perfMark("projection:inputs-ready");
   const view = projectFoldedState(folded, { fingerprints, codeStateHash, worktreeCodeStates, ...(workspace ? { workspace } : {}), ...(openTask && touched ? { openTask: { taskId: openTask.taskId, touched } } : {}) });
   const rotation = await readLedgerRotationRecord(root);
   if (rotation && rotation.status !== "OK") {

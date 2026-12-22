@@ -145,3 +145,67 @@ export function assertPolicyChangeAllowed(env: NodeJS.ProcessEnv): void {
   const markers = agentShellMarkers(env);
   if (markers.length) throw new Error(`Refused: policy settings are changed only by a person, not from a shell an AI agent started (${markers.join(", ")}).`);
 }
+
+/**
+ * `dev-guard lease list [--json]` | `dev-guard lease release <resource> --effect succeeded|failed|unknown [--note <text>]`.
+ * A lease whose holder is gone (ORPHANED) is never released on time alone:
+ * a person checks the target and releases it here, saying what the effect
+ * was; an agent shell may release only a lease its own task holds.
+ */
+export async function runLease(root: string, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const { listLeases, readLease, releaseLease, leaseStatus } = await import("./resource-leases.js");
+  try {
+    const { project } = await projectRoot(root);
+    if (!sub || sub === "list") {
+      const leases = await listLeases(project);
+      if (rest.includes("--json") || !process.stdout.isTTY) {
+        process.stdout.write(`${JSON.stringify({ leases })}\n`);
+        return;
+      }
+      if (!leases.length) {
+        console.log("No resource leases held.");
+        return;
+      }
+      for (const lease of leases) {
+        console.log(`${lease.resource}  ${lease.status}  since ${lease.acquiredAt}${lease.taskId ? `  task ${lease.taskId}` : ""}`);
+        console.log(`  ${lease.command}  [${lease.path}, pid ${lease.holderPid}@${lease.host}]`);
+        if (lease.status === "ORPHANED") console.log(`  → check the target, then: dev-guard lease release ${lease.resource} --effect succeeded|failed|unknown`);
+      }
+      return;
+    }
+    if (sub === "release") {
+      const resource = rest.find((arg) => !arg.startsWith("--"));
+      const value = (flag: string) => {
+        const index = rest.indexOf(flag);
+        return index === -1 ? undefined : rest[index + 1];
+      };
+      if (!resource) throw new Error("Usage: dev-guard lease release <resource> --effect succeeded|failed|unknown [--note <text>]");
+      const lease = await readLease(project, resource);
+      if (!lease) {
+        process.stdout.write(`${JSON.stringify({ ok: true, released: false, note: `No lease on ${resource}.` })}\n`);
+        return;
+      }
+      const effectText = (value("--effect") ?? "").toUpperCase();
+      if (!["SUCCEEDED", "FAILED", "UNKNOWN"].includes(effectText)) throw new Error("Say what the holder's change did: --effect succeeded|failed|unknown (check the target first).");
+      const markers = agentShellMarkers(process.env);
+      const runtime = await readRuntimeState(project);
+      const ownTask = Boolean(lease.taskId && runtime.sessionId === lease.taskId);
+      if (markers.length && !ownTask) {
+        process.stdout.write(`${JSON.stringify({ ok: false, refused: "agent_shell", error: `Refused: this shell was started by an AI agent (${markers.join(", ")}) and the lease belongs to another task. Ask the user to release it in their own terminal.` })}\n`);
+        process.exitCode = 3;
+        return;
+      }
+      if (leaseStatus(lease) === "HELD" && !ownTask && !rest.includes("--force")) {
+        throw new Error(`${resource} is still HELD by a live process (pid ${lease.holderPid}). Wait for it, or pass --force after confirming that run is not changing the target.`);
+      }
+      const released = await releaseLease(project, resource, { reason: "MANUAL", effect: effectText as "SUCCEEDED" | "FAILED" | "UNKNOWN", ...(value("--note") ? { note: value("--note")! } : {}), ...(ownTask ? { taskId: runtime.sessionId } : {}) });
+      process.stdout.write(`${JSON.stringify({ ok: true, released: Boolean(released), resource, effect: effectText })}\n`);
+      return;
+    }
+    throw new Error(`Unknown lease command: ${sub}. Use list or release.`);
+  } catch (error) {
+    process.stderr.write(`dev-guard lease: ${(error as Error).message}\n`);
+    process.exitCode = 1;
+  }
+}

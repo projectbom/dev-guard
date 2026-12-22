@@ -218,7 +218,8 @@ export async function consumeApproval(root: string, input: { candidateHash: stri
   }
 }
 
-async function acquireLock(path: string): Promise<(() => Promise<void>) | undefined> {
+/** A short exclusive file lock (approvals, leases); a holder that crashed is taken over after LOCK_STALE_MS. */
+export async function acquireLock(path: string): Promise<(() => Promise<void>) | undefined> {
   await mkdir(dirname(path), { recursive: true });
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {

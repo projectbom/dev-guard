@@ -267,10 +267,10 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
         "Call once when a task ends (before `dev-guard done`, or right after it in the same thread) with its structured outcome: PASS, FAIL, STOPPED (a designed safety gate stopped it; a defect may still be behind it), BLOCKED (waiting on an external dependency or approval), or UNKNOWN. This is the task's current state for the next agent — not a report: keep reason/blockedOn/nextIntent to a sentence each. Pass blk_ ids this task settled in `resolves`. Recorded as AGENT_REPORTED.",
       inputSchema: recordTaskOutcomeInputSchema
     },
-    async ({ status, reason, blockedOn, nextIntent, supersedes, resolves, projectRoot }) => {
+    async ({ status, reason, blockedOn, nextIntent, supersedes, resolves, projectRoot }, extra) => {
       try {
         const project = await resolveMcpProjectRoot(root, projectRoot);
-        const recorded = await recordTaskOutcome({ root: project, status, reason, blockedOn, nextIntent, supersedes, resolves });
+        const recorded = await recordTaskOutcome({ root: project, status, reason, blockedOn, nextIntent, supersedes, resolves, caller: callerOf(extra) });
         return { content: [{ type: "text", text: JSON.stringify(recorded) }] };
       } catch (error) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify(mcpErrorPayload(error), null, 2) }] };

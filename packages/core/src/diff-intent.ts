@@ -28,14 +28,15 @@ export function inferDiffIntentClusters(input: {
 }): InferredDiffIntentClusters {
   const changedFiles = normalizeFiles(input.changedFiles);
   const clusters = clusterChangedFiles(changedFiles, input.diffText ?? "", input.codeGraph ?? []);
-  const intents = clusters.map((cluster) =>
-    inferSingleDiffIntent({
+  const intents = clusters.map((cluster) => {
+    const members = new Set(cluster.files);
+    return inferSingleDiffIntent({
       changedFiles: cluster.files,
-      changeFiles: input.changeFiles?.filter((file) => cluster.files.includes(file.path)),
+      changeFiles: input.changeFiles?.filter((file) => members.has(file.path)),
       diffText: buildClusterDiff(input.diffText ?? "", cluster.files),
       codeGraph: input.codeGraph
-    })
-  );
+    });
+  });
   const allIntents = intents.length > 0
     ? dedupeIntents(intents)
     : [
@@ -178,13 +179,16 @@ function inferSingleDiffIntent(input: {
     addScore(scores, "app_architecture_refactor", 45);
     evidence.push("app API/UI architecture change");
   }
-  if (input.codeGraph?.some((entry) => changedFiles.includes(entry.file) && entry.importedBy.length > 0)) {
+  const changedSet = new Set(changedFiles);
+  const graphByFile = new Map<string, CodeGraphEntry>();
+  for (const entry of input.codeGraph ?? []) if (!graphByFile.has(entry.file)) graphByFile.set(entry.file, entry);
+  if (input.codeGraph?.some((entry) => changedSet.has(entry.file) && entry.importedBy.length > 0)) {
     addScore(scores, "graph_adjacency", 10);
     evidence.push("code graph reverse dependencies found");
   }
 
   for (const file of changedFiles) {
-    const graph = input.codeGraph?.find((entry) => entry.file === file);
+    const graph = graphByFile.get(file);
     for (const candidate of graph?.importedBy.slice(0, 3) ?? []) {
       supportingFiles.add(candidate);
     }
@@ -220,7 +224,7 @@ function inferSingleDiffIntent(input: {
     evidence: [...new Set([...evidence, ...symbols.slice(0, 4).map((symbol) => `symbol:${symbol}`)])].slice(0, 8),
     changedFiles,
     riskSignals,
-    supportingFiles: [...supportingFiles].filter((file) => !changedFiles.includes(file)).slice(0, 8)
+    supportingFiles: [...supportingFiles].filter((file) => !changedSet.has(file)).slice(0, 8)
   };
 }
 
@@ -334,6 +338,9 @@ function inferTargetCommand(changedFiles: string[], text: string): string | unde
 
 function clusterChangedFiles(changedFiles: string[], diffText: string, codeGraph: CodeGraphEntry[]): Array<{ key: string; files: string[] }> {
   const byKey = new Map<string, Set<string>>();
+  const changed = new Set(changedFiles);
+  const graphByFile = new Map<string, CodeGraphEntry>();
+  for (const entry of codeGraph) if (!graphByFile.has(entry.file)) graphByFile.set(entry.file, entry);
   for (const file of changedFiles) {
     const fileDiff = buildClusterDiff(diffText, [file]);
     const category = fileCategory(file);
@@ -344,9 +351,9 @@ function clusterChangedFiles(changedFiles: string[], diffText: string, codeGraph
     bucket.add(file);
     byKey.set(key, bucket);
 
-    const graph = codeGraph.find((entry) => entry.file === file);
+    const graph = graphByFile.get(file);
     for (const adjacent of [...(graph?.imports ?? []), ...(graph?.importedBy ?? [])]) {
-      if (changedFiles.includes(adjacent) && fileCategory(adjacent) === fileCategory(file)) {
+      if (changed.has(adjacent) && fileCategory(adjacent) === fileCategory(file)) {
         bucket.add(adjacent);
       }
     }
@@ -444,22 +451,87 @@ function isFormattingOnly(intent: InferredDiffIntent): boolean {
 }
 
 function buildClusterDiff(diffText: string, files: string[]): string {
-  if (!diffText.trim() || files.length === 0) {
+  const index = diffIndexFor(diffText);
+  if (index.blank || files.length === 0) {
     return diffText;
   }
-  const fileSet = new Set(files);
-  const sections = diffText.split(/\n(?=diff --git )/g);
-  const selected = sections.filter((section) => {
-    const match = section.match(/^diff --git a\/(.+?) b\/(.+?)(?:\n|$)/);
-    if (!match) {
-      return files.some((file) => section.includes(file));
-    }
-    return fileSet.has(match[1]) || fileSet.has(match[2]);
-  });
-  const untracked = diffText
-    .split("\n")
-    .filter((line) => /^Untracked file: /.test(line) && files.some((file) => line.includes(file)));
+  const picked = new Set<number>();
+  for (const file of files) {
+    for (const position of index.sectionsByPath.get(file) ?? []) picked.add(position);
+  }
+  // A section with no `diff --git` header (rare: text ahead of the first
+  // diff) keeps its substring match, as before.
+  for (const position of index.headerless) {
+    if (files.some((file) => index.sections[position].includes(file))) picked.add(position);
+  }
+  const selected = [...picked].sort((a, b) => a - b).map((position) => index.sections[position]);
+  const untracked = [...new Set(files)].flatMap((file) => index.untrackedByPath.get(file) ?? []);
   return [...selected, ...untracked].join("\n\n") || diffText;
+}
+
+/**
+ * One parse of a diff text, shared by every per-file and per-cluster lookup
+ * of the same text: sections by their `diff --git` paths and the
+ * `Untracked file: <path>` lines by path. Looking a file up used to re-split
+ * the whole diff and substring-scan every untracked line, once per changed
+ * file: O(files x diff size), minutes on a tree with thousands of dirty
+ * files. The untracked summary that follows the last diff section is its
+ * own block here, never part of that section.
+ */
+interface DiffIndex {
+  text: string;
+  blank: boolean;
+  sections: string[];
+  sectionsByPath: Map<string, number[]>;
+  headerless: number[];
+  untrackedByPath: Map<string, string[]>;
+}
+
+let lastDiffIndex: DiffIndex | undefined;
+
+const UNTRACKED_LINE = /^Untracked file: (.+?)(?: - [^\n]*)?$/;
+
+function diffIndexFor(diffText: string): DiffIndex {
+  if (lastDiffIndex && lastDiffIndex.text === diffText) return lastDiffIndex;
+  const index: DiffIndex = { text: diffText, blank: !diffText.trim(), sections: [], sectionsByPath: new Map(), headerless: [], untrackedByPath: new Map() };
+  if (!index.blank) {
+    const addUntracked = (line: string): boolean => {
+      const match = UNTRACKED_LINE.exec(line);
+      if (!match) return false;
+      const list = index.untrackedByPath.get(match[1]) ?? [];
+      list.push(line);
+      index.untrackedByPath.set(match[1], list);
+      return true;
+    };
+    for (const raw of diffText.split(/\n(?=diff --git )/g)) {
+      let section = raw;
+      // The untracked summary is appended after the diffs (separated by a
+      // blank line): split it off whichever section it trails.
+      const marker = section.startsWith("Untracked file: ") ? 0 : section.indexOf("\nUntracked file: ");
+      if (marker >= 0) {
+        const tail = section.slice(marker === 0 ? 0 : marker + 1).split("\n");
+        if (tail.every((line) => line === "" || UNTRACKED_LINE.test(line))) {
+          for (const line of tail) addUntracked(line);
+          section = section.slice(0, marker).replace(/\n+$/, "");
+          if (!section) continue;
+        }
+      }
+      const position = index.sections.length;
+      index.sections.push(section);
+      const match = section.match(/^diff --git a\/(.+?) b\/(.+?)(?:\n|$)/);
+      if (!match) {
+        index.headerless.push(position);
+        continue;
+      }
+      for (const path of new Set([match[1], match[2]])) {
+        const list = index.sectionsByPath.get(path) ?? [];
+        list.push(position);
+        index.sectionsByPath.set(path, list);
+      }
+    }
+  }
+  lastDiffIndex = index;
+  return index;
 }
 
 function inferScope(changedFiles: string[], text: string, targetCommand?: string): string[] {

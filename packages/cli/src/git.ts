@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { copyFile, rm, stat, utimes } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -114,8 +114,10 @@ export async function computeWorkingTreeContentHash(cwd: string): Promise<string
   } catch {
     return undefined;
   }
-  const tempIndexPath = join(tmpdir(), `devguard-idx-${randomUUID()}`);
+  const cache = await contentHashCache(cwd, hasHead);
+  const tempIndexPath = cache ? `${cache.indexPath}.${randomUUID()}.tmp` : join(tmpdir(), `devguard-idx-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: tempIndexPath };
+  let keep = false;
   try {
     // Seeding the temp index from a copy of the real index (instead of
     // `read-tree HEAD`) keeps git's stat cache: `add -A` then re-hashes only
@@ -124,17 +126,100 @@ export async function computeWorkingTreeContentHash(cwd: string): Promise<string
     // is the same working-tree content (HEAD and index differ only in what
     // `add -A` overwrites anyway), except for a gitignored path tracked in
     // just one of them (force-added or `rm --cached`). Falls back to HEAD.
-    if (!(await seedFromRealIndex(cwd, tempIndexPath)) && hasHead) {
+    //
+    // Untracked files are in no real index, so they were re-hashed on every
+    // call: seconds on a tree with thousands of them. The temp index of the
+    // last call is kept (see contentHashCache) and seeds the next one while
+    // the real index and HEAD are unchanged; it then differs from a fresh
+    // seed only by untracked entries, which `add -A` refreshes.
+    const fromCache = cache?.valid ? await seedIndexCopy(cache.indexPath, tempIndexPath) : false;
+    if (!fromCache && !(await seedFromRealIndex(cwd, tempIndexPath)) && hasHead) {
       await execFileAsync("git", ["read-tree", "HEAD"], { cwd, env });
     }
     await execFileAsync("git", ["add", "-A", "--", "."], { cwd, env });
     await execFileAsync("git", ["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", ...CONTENT_HASH_EXCLUDE_PATHSPECS], { cwd, env });
-    const { stdout } = await execFileAsync("git", ["write-tree"], { cwd, env });
+    if (fromCache) await dropNewlyIgnoredEntries(cwd, env);
+    const { stdout } = await execFileAsync("git", ["write-tree"], { cwd, env, maxBuffer: 1 << 20 });
+    if (cache) keep = await saveContentHashCache(cache, tempIndexPath);
     return stdout.trim() || undefined;
   } catch {
     return undefined;
   } finally {
-    await rm(tempIndexPath, { force: true }).catch(() => undefined);
+    if (!keep) await rm(tempIndexPath, { force: true }).catch(() => undefined);
+  }
+}
+
+interface ContentHashCache {
+  indexPath: string;
+  metaPath: string;
+  key: string;
+  valid: boolean;
+}
+
+/**
+ * The kept temp index of computeWorkingTreeContentHash, in this working
+ * tree's own Git dir (a linked worktree has its own). Valid only for the
+ * same real index content and HEAD it was built on: a stage, commit,
+ * checkout or reset invalidates it.
+ */
+async function contentHashCache(cwd: string, hasHead: boolean): Promise<ContentHashCache | undefined> {
+  try {
+    const [indexPath, head] = await Promise.all([
+      git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).then((value) => value.trim()),
+      hasHead ? git(cwd, ["rev-parse", "HEAD"]).then((value) => value.trim()) : Promise.resolve("none")
+    ]);
+    if (!indexPath) return undefined;
+    // Keyed by the real index's content, not its mtime: a `git status` that
+    // merely rewrites an unchanged index must not throw the cache away.
+    const realIndex = await readFile(indexPath).catch(() => undefined);
+    const key = `v1|${head}|${realIndex ? createHash("sha1").update(realIndex).digest("hex") : "no-index"}`;
+    const cachePath = `${indexPath}.devguard-content-hash`;
+    const meta = await readFile(`${cachePath}.key`, "utf8").catch(() => "");
+    const cached = meta === key ? await stat(cachePath).catch(() => undefined) : undefined;
+    return { indexPath: cachePath, metaPath: `${cachePath}.key`, key, valid: Boolean(cached?.isFile()) };
+  } catch {
+    return undefined;
+  }
+}
+
+async function saveContentHashCache(cache: ContentHashCache, tempIndexPath: string): Promise<boolean> {
+  try {
+    // Key first, then the index: a reader that sees the new key with the
+    // old index only seeds from a stale-but-valid stat cache (add -A fixes it).
+    await writeFile(`${cache.metaPath}.${process.pid}.tmp`, cache.key);
+    await rename(`${cache.metaPath}.${process.pid}.tmp`, cache.metaPath);
+    await rename(tempIndexPath, cache.indexPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function seedIndexCopy(from: string, to: string): Promise<boolean> {
+  try {
+    await copyFile(from, to);
+    const info = await stat(from);
+    await utimes(to, info.atime, info.mtime);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Entries a cached seed can carry that a fresh one would not: a file that
+ * was untracked when cached and is gitignored now (`add -A` never drops an
+ * indexed path for being ignored). Those not in the real index are removed.
+ */
+async function dropNewlyIgnoredEntries(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const list = async (withEnv?: NodeJS.ProcessEnv) =>
+    (await execFileAsync("git", ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"], { cwd, ...(withEnv ? { env: withEnv } : {}), maxBuffer: 1 << 28 })).stdout.split("\0").filter(Boolean);
+  const ignoredInTemp = await list(env);
+  if (ignoredInTemp.length === 0) return;
+  const ignoredInReal = new Set(await list());
+  const drop = ignoredInTemp.filter((path) => !ignoredInReal.has(path));
+  for (let index = 0; index < drop.length; index += 500) {
+    await execFileAsync("git", ["rm", "--cached", "-q", "--ignore-unmatch", "--", ...drop.slice(index, index + 500).map((path) => `:(literal)${path}`)], { cwd, env });
   }
 }
 
@@ -162,24 +247,104 @@ async function seedFromRealIndex(cwd: string, tempIndexPath: string): Promise<bo
  * directories are omitted. One `git hash-object` call for all files; on any
  * git failure returns {} (callers treat a missing hash as "unknown").
  */
+/** execFile with text on stdin; rejects on a non-zero exit like execFile. */
+function execFileWithInput(file: string, args: string[], input: string, options: { cwd: string; maxBuffer: number }): Promise<{ stdout: string }> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(file, args, { cwd: options.cwd, stdio: ["pipe", "pipe", "ignore"] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    child.stdout.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > options.maxBuffer) child.kill();
+      else chunks.push(chunk);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => (code === 0 && size <= options.maxBuffer ? resolvePromise({ stdout: Buffer.concat(chunks).toString("utf8") }) : reject(new Error(`${file} ${args[0]} exited ${code}`))));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(input);
+  });
+}
+
+/** Where a tree keeps its file-hash cache: inside its own Git dir, so every worktree has its own and nothing appears in the tree. */
+const FILE_HASH_CACHE = "devguard-file-hashes.json";
+const FILE_HASH_CACHE_VERSION = 1;
+/** Entries modified this close to the cache's write time are not trusted (a same-tick edit keeps size and mtime: Git's "racy" rule). */
+const RACY_WINDOW_MS = 2_000;
+
+interface FileHashCache {
+  version: number;
+  writtenAt: number;
+  entries: Record<string, [size: number, mtimeMs: number, ino: number, hash: string]>;
+}
+
+/**
+ * `git hash-object --no-filters` of the given working files (blob ids), for
+ * the task baseline. A file whose size, mtime and inode match the cached
+ * entry, and that was not modified within RACY_WINDOW_MS of the cache's
+ * write, keeps its cached id; every other file is hashed again. Thousands of
+ * dirty files therefore cost a stat each, not a full read each, after the
+ * first call.
+ */
 export async function hashWorkingFiles(cwd: string, files: string[]): Promise<Record<string, string>> {
-  const regular: string[] = [];
+  const stats = new Map<string, { size: number; mtimeMs: number; ino: number }>();
   await Promise.all(files.map(async (file) => {
     try {
-      if ((await stat(join(cwd, file))).isFile()) regular.push(file);
+      const info = await stat(join(cwd, file));
+      if (info.isFile()) stats.set(file, { size: info.size, mtimeMs: info.mtimeMs, ino: info.ino });
     } catch {
       // deleted or unreadable: no hash
     }
   }));
+  // A path with a newline cannot be passed one-per-line: it gets no hash (as for unreadable files).
+  const regular = [...stats.keys()].filter((file) => !file.includes("\n")).sort();
   if (regular.length === 0) return {};
-  regular.sort();
+  const cachePath = (await execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-path", FILE_HASH_CACHE], { cwd }).then((result) => result.stdout.trim()).catch(() => ""));
+  const cache = cachePath ? await readFileHashCache(cachePath) : undefined;
+  const result: Record<string, string> = {};
+  const toHash: string[] = [];
+  for (const file of regular) {
+    const info = stats.get(file)!;
+    const cached = cache?.entries[file];
+    if (cached && cached[0] === info.size && cached[1] === info.mtimeMs && cached[2] === info.ino && info.mtimeMs < cache!.writtenAt - RACY_WINDOW_MS) result[file] = cached[3];
+    else toHash.push(file);
+  }
+  if (toHash.length) {
+    try {
+      // Paths on stdin: thousands of dirty files exceed the argument limit (E2BIG),
+      // which used to leave the baseline silently without hashes.
+      const { stdout } = await execFileWithInput("git", ["hash-object", "--no-filters", "--stdin-paths"], toHash.join("\n") + "\n", { cwd, maxBuffer: Math.max(4 * 1024 * 1024, toHash.length * 48) });
+      const hashes = stdout.trim().split(/\r?\n/);
+      if (hashes.length !== toHash.length) return {};
+      toHash.forEach((file, index) => {
+        result[file] = hashes[index];
+      });
+    } catch {
+      return {};
+    }
+  }
+  if (cachePath && (toHash.length || !cache)) {
+    // Keep what is known (previous entries for files not asked about this time, at most 50K).
+    const entries: FileHashCache["entries"] = {};
+    const previous = Object.entries(cache?.entries ?? {}).filter(([file]) => !stats.has(file)).slice(-Math.max(0, 50_000 - regular.length));
+    for (const [file, entry] of previous) entries[file] = entry;
+    for (const file of regular) {
+      const info = stats.get(file)!;
+      entries[file] = [info.size, info.mtimeMs, info.ino, result[file]];
+    }
+    const temp = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    await writeFile(temp, JSON.stringify({ version: FILE_HASH_CACHE_VERSION, writtenAt: Date.now(), entries } satisfies FileHashCache))
+      .then(() => rename(temp, cachePath))
+      .catch(() => rm(temp, { force: true }).catch(() => undefined));
+  }
+  return result;
+}
+
+async function readFileHashCache(path: string): Promise<FileHashCache | undefined> {
   try {
-    const { stdout } = await execFileAsync("git", ["hash-object", "--no-filters", "--", ...regular], { cwd, maxBuffer: 4 * 1024 * 1024 });
-    const hashes = stdout.trim().split(/\r?\n/);
-    if (hashes.length !== regular.length) return {};
-    return Object.fromEntries(regular.map((file, index) => [file, hashes[index]]));
+    const value = JSON.parse(await readFile(path, "utf8")) as FileHashCache;
+    return value?.version === FILE_HASH_CACHE_VERSION && typeof value.writtenAt === "number" && value.entries && typeof value.entries === "object" ? value : undefined;
   } catch {
-    return {};
+    return undefined;
   }
 }
 

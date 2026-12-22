@@ -142,8 +142,62 @@ test("policy: shell parsing reports run-time constructs instead of expanding the
   assert.deepEqual(parsed.commands.filter((command) => command.words.length).map((command) => command.words[0]), ["cd", "git", "echo", "id", "tee"]);
   assert.deepEqual(parsed.commands.flatMap((command) => command.writes), ["out.txt"], "the redirect target is checked; 2>&1 is not a write");
   assert.ok(parsed.dynamic.includes("command substitution"));
-  assert.ok(parseShell("cat <<EOF\nx\nEOF").dynamic.includes("here-document"));
+  assert.deepEqual(parseShell("cat <<EOF\nx\nEOF"), { commands: [{ words: ["cat"], writes: [], stdin: "x" }], dynamic: [] }, "a literal here-document is data for the command");
+  assert.ok(parseShell("cat <<EOF\n$(id)\nEOF").dynamic.includes("here-document with expansion"));
+  assert.ok(parseShell("cat <<EOF\nnever closed").dynamic.includes("unterminated here-document"));
   assert.ok(parseShell("$TOOL deploy").dynamic.includes("variable as command"));
+});
+
+test("policy: real agent command shapes (PartnerFlow Codex) are judged by what they do", async () => {
+  const repo = await fixture({ scripts: { deploy: "vercel --prod" } });
+  const policy = resolvePolicy({ mode: "guard" });
+  const ctx = { treeRoot: repo.root, cwd: repo.root, policy, currentBranch: async () => "feature" };
+  const actions = async (argv) => (await classifyCommand(argv, ctx)).actions.map((entry) => `${entry.action}${entry.because ? `:${entry.because}` : ""}`);
+  const sh = (script) => actions(["zsh", "-lc", script]);
+  // A here-document written to a file inside the project: its body is not run.
+  assert.deepEqual(await sh("cat > .local/x/deploy.py <<'PY'\nimport subprocess; subprocess.run(['vercel','--prod'])\nrm -rf /\nPY"), []);
+  // ...but a shell fed a here-document runs it: the body is classified like -c text.
+  assert.ok((await sh("bash <<'SH'\nvercel --prod\nSH")).some((entry) => entry.startsWith("PRODUCTION_DEPLOY")));
+  // An interpreter fed one runs code DevGuard does not read.
+  assert.ok((await sh("python3 - <<'PY'\nprint(1)\nPY")).some((entry) => entry === "UNVERIFIABLE:python3 runs inline code"));
+  assert.ok((await sh("node <<'JS'\nconsole.log(1)\nJS")).some((entry) => entry === "UNVERIFIABLE:node runs inline code"));
+  // A here-string is data.
+  assert.deepEqual(await sh("grep -q main <<< \"$branch\""), []);
+  // pnpm --filter … exec runs the named program, not package scripts.
+  assert.deepEqual(await actions(["pnpm", "--filter", "admin", "exec", "vitest", "run", "src/a.test.ts"]), []);
+  assert.ok((await actions(["pnpm", "--filter", "admin", "deploy"])).some((entry) => entry.includes("scripts of the selected packages are not followed")), "an unknown package's script is not followed");
+  // An exact workspace package name: its own script is followed.
+  await writeFile(join(repo.root, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n");
+  await mkdir(join(repo.root, "packages", "api"), { recursive: true });
+  await writeFile(join(repo.root, "packages", "api", "package.json"), JSON.stringify({ name: "@acme/api", scripts: { typecheck: "tsc --noEmit", release: "vercel --prod" } }));
+  assert.deepEqual(await actions(["pnpm", "--filter", "api", "typecheck"]), []);
+  assert.deepEqual(await actions(["pnpm", "--filter", "@acme/api", "typecheck"]), []);
+  assert.ok((await actions(["pnpm", "--filter", "api", "release"])).some((entry) => entry.startsWith("PRODUCTION_DEPLOY")), "the selected package's risky script is found");
+  assert.ok((await actions(["pnpm", "--filter", "./packages/**", "typecheck"])).some((entry) => entry.includes("not followed")), "a path/glob selection is not resolved");
+  // A substitution that only feeds test/[ is classified by its inner command.
+  assert.deepEqual(await sh("test \"$(git write-tree)\" = abc123"), []);
+  assert.deepEqual(await sh("[ \"$(git rev-parse HEAD)\" = abc ] && echo same"), []);
+  assert.ok((await sh("echo $(git push --force origin feature)")).some((entry) => entry.startsWith("GIT_FORCE_PUSH")), "the inner command is classified");
+  assert.ok((await sh("$(echo vercel) --prod")).some((entry) => entry.startsWith("UNVERIFIABLE")), "a substitution in command position stays run-time");
+  // A variable assigned a literal earlier in the same script is followed.
+  assert.deepEqual(await sh("d=.local/runs/1; mkdir -p $d && echo ok > \"$d/out.txt\""), []);
+  assert.ok((await sh("d=/etc; echo x > $d/hosts")).some((entry) => entry.startsWith("OUTSIDE_PROJECT_WRITE")), "a followed variable can also show an outside write");
+  assert.ok((await sh("d=$(mktemp -d); echo x > $d/f")).some((entry) => entry.startsWith("UNVERIFIABLE")), "a variable set at run time stays unknown");
+});
+
+test("policy: a write into the same project's linked worktree stays inside the project", async () => {
+  const repo = await fixture({});
+  const linked = await realpath(await mkdtemp(join(tmpdir(), "dg-linked-")));
+  await execFileAsync("git", ["worktree", "add", "-q", "-b", "side", join(linked, "wt")], { cwd: repo.root });
+  const policy = resolvePolicy({ mode: "guard" });
+  const fromLinked = await evaluateCommand({ argv: ["zsh", "-lc", `echo x > ${repo.root}/.local/notes.txt && git -C ${repo.root} status`], treeRoot: join(linked, "wt"), cwd: join(linked, "wt"), projectRoot: repo.root, policy });
+  assert.ok(!fromLinked.actions.some((entry) => entry.action === "OUTSIDE_PROJECT_WRITE"), JSON.stringify(fromLinked.actions));
+  const elsewhere = await realpath(await mkdtemp(join(process.env.HOME ?? tmpdir(), ".dg-other-"))).catch(() => undefined);
+  if (elsewhere) {
+    const outside = await evaluateCommand({ argv: ["zsh", "-lc", `echo x > ${elsewhere}/f`], treeRoot: repo.root, cwd: repo.root, projectRoot: repo.root, policy });
+    await rm(elsewhere, { recursive: true, force: true });
+    assert.ok(outside.actions.some((entry) => entry.action === "OUTSIDE_PROJECT_WRITE"), "another directory is still outside");
+  }
 });
 
 test("policy: secrets are redacted from what DevGuard records", () => {

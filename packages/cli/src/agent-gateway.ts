@@ -1,7 +1,11 @@
+import { listParallelTasks, touchParallelTask } from "./parallel-tasks.js";
+import { acquireLeases, leaseResourcesOf, listLeases, type LeaseStatus } from "./resource-leases.js";
 import { readFile, realpath } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
-import { relative, resolve } from "node:path";
-import { capabilityFor, CAPABILITY_NOTES, deriveSessions, linkDesktopCommanderSessions, readDesktopCommanderActivity, shellAttribution, type CapabilityInputs, type SessionsOverview, type DesktopCommanderActivity } from "./agent-sessions.js";
+import { basename, relative, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { SESSION_ACTIVE_WINDOW_MS, capabilityFor, CAPABILITY_NOTES, deriveSessions, linkDesktopCommanderSessions, readDesktopCommanderActivity, shellAttribution, type CapabilityInputs, type SessionsOverview, type DesktopCommanderActivity } from "./agent-sessions.js";
 import type { ExecutionWorktree } from "./execution-worktree.js";
 import { resolveExecutionContext } from "./execution-worktree.js";
 import { fromRoot } from "./fs.js";
@@ -31,6 +35,8 @@ export interface GateInput {
   approvalId?: string;
   /** The caller already decided the task (possibly none): skip the runtime lookup. */
   taskResolved?: boolean;
+  /** The process whose end gives a resource lease back (default: this process). */
+  holderPid?: number;
 }
 
 export interface GateResult {
@@ -40,9 +46,86 @@ export interface GateResult {
   /** Redacted command (what the ledger keeps). */
   command: string;
   approvalUsed?: string;
+  /** Resources leased for this run (`deploy:<target>` …): given back when the run's end is seen. */
+  leases?: string[];
 }
 
+/**
+ * The execution policy, then the resource leases: a command allowed to
+ * change a deployment, database, infrastructure or registry target takes that
+ * target's lease. Held by another task: guard/strict refuse it
+ * (`resource_busy`); observe runs it and says so (observe never stops).
+ */
 export async function gateCommand(input: GateInput): Promise<GateResult> {
+  const gate = await gatePolicy(input);
+  if (!gate.proceed) return gate;
+  await noteRemoteIntegration(input, gate.evaluation);
+  const services = serviceActionsOf(gate.evaluation);
+  if (!services.length) return gate;
+  const leased = await acquireLeases(input.project, {
+    ...(gate.taskId ? { taskId: gate.taskId } : {}),
+    actions: services,
+    command: gate.command,
+    path: input.path,
+    holderPid: input.holderPid ?? process.pid,
+    ...(input.execution?.path ? { worktree: input.execution.path } : {})
+  });
+  if (leased.ok) return { ...gate, ...(leased.acquired.length ? { leases: leased.acquired.map((lease) => lease.resource) } : {}) };
+  const holders = leased.conflicts.map((lease) => ({ resource: lease.resource, status: lease.status, ...(lease.taskId ? { taskId: lease.taskId } : {}), command: lease.command, since: lease.acquiredAt }));
+  const described = holders.length
+    ? holders.map((entry) => `${entry.resource} (${entry.status}${entry.taskId ? `, task ${entry.taskId}` : ""})`).join(", ")
+    : `the lease of ${leaseResourcesOf(services).map((entry) => entry.resource).join(", ")} (the lease store is busy with another DevGuard process)`;
+  if (gate.evaluation.mode === "observe") {
+    process.stderr.write(`dev-guard ${input.path.replace("-", " ")}: ${described} ${holders.length ? "is held by another task" : "could not be taken"} — observe mode runs it anyway (no lease taken)\n`);
+    return gate;
+  }
+  const orphaned = holders.some((entry) => entry.status === "ORPHANED");
+  refuse({
+    refused: "resource_busy",
+    holders,
+    error: holders.length ? `Another task holds ${described}: its run on that target has not been seen to end. This command was not run.` : `DevGuard could not take ${described}. This command was not run.`,
+    next: orphaned
+      ? "The holder is gone and whether its change took effect is unknown. Ask the user to check the target, then release it in their own terminal: dev-guard lease release <resource> --effect succeeded|failed|unknown"
+      : "Wait for that run to finish (dev-guard lease list), then run this command again."
+  });
+  return { ...gate, proceed: false };
+}
+
+/**
+ * A push that integrates into a protected branch (main…): the remote tip is
+ * read first (`git ls-remote`, a few seconds at most). When it moved past what
+ * this tree has, another agent integrated in the meantime — the push will be
+ * rejected or needs a rebase, and checks run on the old base no longer speak
+ * for the result. Said on stderr; never stops the command (Git itself refuses
+ * a non-fast-forward push). Unreachable remote: not checked, and said so.
+ */
+async function noteRemoteIntegration(input: GateInput, evaluation: PolicyEvaluation): Promise<void> {
+  const integration = evaluation.actions.find((entry) => entry.action === "PROTECTED_BRANCH_PUSH" && entry.target);
+  if (!integration || evaluation.actions.some((entry) => entry.action === "GIT_FORCE_PUSH")) return;
+  const argv = [...input.argv];
+  const gitIndex = argv.findIndex((arg) => basename(arg) === "git");
+  const pushIndex = argv.indexOf("push", gitIndex + 1);
+  if (gitIndex === -1 || pushIndex === -1) return;
+  let cwd = input.cwd;
+  for (let index = gitIndex + 1; index < pushIndex; index += 1) if (argv[index] === "-C" && argv[index + 1]) cwd = resolve(cwd, argv[index + 1]);
+  const remote = argv.slice(pushIndex + 1).find((arg) => !arg.startsWith("-")) ?? "origin";
+  const branch = integration.target!.replace(/^refs\/heads\//, "");
+  const run = (args: string[], timeout: number) => execFileAsync("git", args, { cwd, timeout, maxBuffer: 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }).then((result) => result.stdout.trim()).catch(() => undefined);
+  const listed = await run(["ls-remote", "--heads", remote, `refs/heads/${branch}`], 8_000);
+  const label = `dev-guard ${input.path.replace("-", " ")}`;
+  if (listed === undefined) {
+    process.stderr.write(`${label}: ${remote}/${branch} could not be read before this push — whether another agent integrated first is UNKNOWN\n`);
+    return;
+  }
+  const remoteSha = listed.split(/\s+/)[0];
+  if (!remoteSha) return; // a new branch on the remote
+  const contained = await run(["merge-base", "--is-ancestor", remoteSha, "HEAD"], 5_000).then((value) => value !== undefined);
+  if (contained) return;
+  const tracking = await run(["rev-parse", "--verify", "--quiet", `refs/remotes/${remote}/${branch}`], 3_000);
+  process.stderr.write(`${label}: ${remote}/${branch} is at ${remoteSha.slice(0, 12)}${tracking && tracking !== remoteSha ? ` (this tree last saw ${tracking.slice(0, 12)})` : ""}, which this tree does not contain — another change was integrated first. Fetch, rebase and re-run the checks before integrating.\n`);
+}
+
+async function gatePolicy(input: GateInput): Promise<GateResult> {
   let taskId = input.taskId;
   if (!input.taskResolved && !taskId) {
     const runtime = await readRuntimeState(input.project);
@@ -108,6 +191,8 @@ export async function gateCommand(input: GateInput): Promise<GateResult> {
   return { proceed: false, ...base };
 }
 
+const execFileAsync = promisify(execFile);
+
 function refuse(value: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ ok: false, ...value })}\n`);
   process.exitCode = 3;
@@ -164,6 +249,14 @@ export interface AgentOverview extends SessionsOverview {
   recentPolicy: Array<{ at: string; verdict: string; enforced: boolean; actions: string[]; command: string; path: string; taskId?: string; approvalId?: string }>;
   external: Array<{ at: string; service: string; action: string; evidence: string; status: string; taskId?: string; adapter: string }>;
   desktopCommander?: DesktopCommanderActivity & { guard?: { installed: boolean; file: string; stale?: boolean } };
+  /**
+   * Tasks running beside the current one. STALE: no activity for the active
+   * window and no run open — it blocks nobody; its agent resumes it with
+   * `agent start --continue --task-id <id>` or finishes it.
+   */
+  parallelTasks: Array<{ taskId: string; task: string; worktree?: string; readOnly?: boolean; sharedTree?: boolean; lastSeenAt: string; status: string; stale: boolean }>;
+  /** Deploy/database/infra targets held by a task (`dev-guard lease list`). */
+  leases: Array<{ resource: string; status: LeaseStatus; taskId?: string; command: string; since: string }>;
   capabilityNotes: typeof CAPABILITY_NOTES;
   thisShell: ReturnType<typeof shellAttribution> & { capability: ReturnType<typeof capabilityFor> };
 }
@@ -205,6 +298,23 @@ export async function capabilityInputs(project: string, folded: FoldedState): Pr
   };
 }
 
+/**
+ * One overview per project for the checks of a single `agent start` (the
+ * active-session and same-tree checks read the same state back to back,
+ * before anything is written). Opt-in: other callers always read afresh.
+ */
+const overviewReuse = new Map<string, { at: number; value: Promise<AgentOverview> }>();
+const OVERVIEW_REUSE_MS = 3_000;
+
+export function buildAgentOverviewReused(project: string): Promise<AgentOverview> {
+  const found = overviewReuse.get(project);
+  if (found && Date.now() - found.at < OVERVIEW_REUSE_MS) return found.value;
+  const value = buildAgentOverview(project, { includeDesktopCommander: false });
+  overviewReuse.set(project, { at: Date.now(), value });
+  value.catch(() => overviewReuse.delete(project));
+  return value;
+}
+
 export async function buildAgentOverview(project: string, options: { includeDesktopCommander?: boolean; now?: number; env?: NodeJS.ProcessEnv } = {}): Promise<AgentOverview> {
   const now = options.now ?? Date.now();
   const folded = await readFolded(project);
@@ -232,6 +342,23 @@ export async function buildAgentOverview(project: string, options: { includeDesk
     recentPolicy: (agents?.policy ?? []).slice(-10).reverse().map((entry) => ({ at: entry.at, verdict: entry.verdict, enforced: entry.enforced, actions: entry.actions, command: entry.command, path: entry.path, ...(entry.taskId ? { taskId: entry.taskId } : {}), ...(entry.approvalId ? { approvalId: entry.approvalId } : {}) })),
     external: (agents?.external ?? []).slice(-10).reverse().map((entry) => ({ at: entry.observedAt, service: entry.service, action: entry.action, evidence: entry.evidence, status: entry.status, adapter: entry.adapter, ...(entry.taskId ? { taskId: entry.taskId } : {}) })),
     ...(desktopCommander ? { desktopCommander } : {}),
+    parallelTasks: (await listParallelTasks(project).catch(() => [])).map((lane) => {
+      const session = overview.sessions.find((entry) => entry.taskId === lane.sessionId);
+      const lastSeenAt = [lane.lastSeenAt, session?.lastActivityAt].filter((value): value is string => Boolean(value)).sort().at(-1) ?? lane.startedAt;
+      const active = Boolean(session && ["RUNNING", "VALIDATING", "WAITING_APPROVAL"].includes(session.status));
+      const stale = !active && now - Date.parse(lastSeenAt) > SESSION_ACTIVE_WINDOW_MS;
+      return {
+        taskId: lane.sessionId,
+        task: lane.currentTask.text.slice(0, 160),
+        ...(lane.currentTask.execution?.path ? { worktree: lane.currentTask.execution.path } : {}),
+        ...(lane.readOnly ? { readOnly: true } : {}),
+        ...(lane.sharedTree ? { sharedTree: true } : {}),
+        lastSeenAt,
+        status: stale ? "STALE" : active ? session!.status : "IDLE",
+        stale
+      };
+    }),
+    leases: (await listLeases(project).catch(() => [])).map((lease) => ({ resource: lease.resource, status: lease.status, ...(lease.taskId ? { taskId: lease.taskId } : {}), command: lease.command, since: lease.acquiredAt })),
     capabilityNotes: CAPABILITY_NOTES,
     thisShell: { ...thisShellAgent, capability: capabilityFor(thisShellAgent, inputs) }
   };
@@ -268,6 +395,14 @@ export function formatAgentOverview(overview: AgentOverview): string {
     lines.push(`  ${"".padEnd(16)} last activity ${session.lastActivityAt}${session.statusNote ? ` — ${session.statusNote}` : ""}`);
   }
   const pending = overview.approvals.filter((approval) => approval.state === "PENDING");
+  if (overview.parallelTasks.length) {
+    lines.push("Parallel tasks (beside the current one):");
+    for (const lane of overview.parallelTasks) lines.push(`  ${lane.status.padEnd(16)} ${lane.taskId}${lane.worktree ? ` in ${lane.worktree}` : ""}${lane.readOnly ? " (read-only)" : lane.sharedTree ? " (same tree)" : ""} — ${lane.task}${lane.stale ? `\n  ${"".padEnd(16)} no activity since ${lane.lastSeenAt}; blocks nobody — resume: dev-guard agent start --continue --task-id ${lane.taskId}, or finish it` : ""}`);
+  }
+  if (overview.leases.length) {
+    lines.push("Resource leases:");
+    for (const lease of overview.leases) lines.push(`  ${lease.status.padEnd(16)} ${lease.resource}${lease.taskId ? `  task ${lease.taskId}` : ""}  since ${lease.since}${lease.status === "ORPHANED" ? "\n    holder gone, effect unknown — check the target, then: dev-guard lease release " + lease.resource + " --effect succeeded|failed|unknown" : ""}`);
+  }
   if (pending.length) {
     lines.push("Approvals waiting for you:");
     for (const approval of pending) lines.push(`  ${approval.approvalId}  ${approval.actions.join(", ")}  ${approval.command}\n    → dev-guard approval grant ${approval.approvalId}   (or: dev-guard approval deny ${approval.approvalId})`);
@@ -304,6 +439,7 @@ export async function runAgentHeartbeat(root: string, args: string[]): Promise<v
   }
   const transport = shellAttribution(process.env).transport;
   const result = await recordActivity(project, taskId, { kind: "heartbeat", transport }, { provenance: "AGENT_REPORTED", folded });
+  await touchParallelTask(project, taskId).catch(() => undefined);
   process.stdout.write(`${JSON.stringify({ ok: true, taskId, recorded: result.recorded, lastActivityAt: result.lastAt })}\n`);
 }
 
