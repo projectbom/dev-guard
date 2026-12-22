@@ -37,7 +37,10 @@ test("hashWorkingFiles: thousands of files (past the argument limit) all get the
     const file = `a-rather-long-directory-name-to-make-the-argument-list-large/nested-evidence-folder/evidence-file-number-${index}.json`;
     files.push(file);
   }
-  await Promise.all(files.map((file, index) => writeFile(join(root, file), `{"n":${index}}\n`)));
+  // In batches: a CI runner caps a process near 10K open files.
+  for (let start = 0; start < files.length; start += 200) {
+    await Promise.all(files.slice(start, start + 200).map((file, offset) => writeFile(join(root, file), `{"n":${start + offset}}\n`)));
+  }
   const hashes = await hashWorkingFiles(root, files);
   assert.equal(Object.keys(hashes).length, files.length, "every file hashed (the old argv form returned none here)");
   assert.equal(hashes[files[7]], await gitHash(root, files[7]));
