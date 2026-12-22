@@ -183,7 +183,8 @@ test("shell guard (observe): nothing is stopped; with a remote task open, activi
   assert.equal(plain.code, 0, plain.stderr);
   assert.match(plain.stderr, /policy observe/);
   const afterPlain = await readProjectEvents(repo.root);
-  assert.deepEqual(afterPlain.slice(before).map((event) => event.type), ["POLICY_DECISION"], "observe records the risky command, nothing else");
+  assert.deepEqual(afterPlain.slice(before).map((event) => event.type), ["POLICY_DECISION", "RESOURCE_LEASE", "RESOURCE_LEASE"], "observe records the risky command and its target's lease, nothing else");
+  assert.deepEqual(afterPlain.slice(before).filter((event) => event.type === "RESOURCE_LEASE").map((event) => `${event.payload.op}:${event.payload.resource}:${event.payload.reason ?? ""}`), ["ACQUIRED:deploy:vercel:", "RELEASED:deploy:vercel:RUN_ENDED"], "the shell's EXIT trap gives the deploy lease back");
 
   // ChatGPT starts a task through Desktop Commander (as the managed instructions say).
   const started = lastJson((await dcShell(repo, `cd ${repo.root} && ${process.execPath} ${CLI} agent start --task "fix the unit tests" --agent-provider openai`)).stdout);

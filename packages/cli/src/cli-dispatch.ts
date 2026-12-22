@@ -48,6 +48,7 @@ export const TOP_LEVEL_COMMANDS = [
   "self-check",
   "agent",
   "approval",
+  "lease",
   "policy",
   "hook",
   "remote",

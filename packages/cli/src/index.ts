@@ -23,7 +23,7 @@ import { runSetup } from "./setup.js";
 import { runSelf, runSelfCheck, runRecordDecision, runRecordOutcome, runRecordValidation } from "./self.js";
 import { runMcpServer } from "./mcp.js";
 import { runAgentCommand } from "./agent-lifecycle.js";
-import { runApproval, runPolicy } from "./governance-cli.js";
+import { runApproval, runLease, runPolicy } from "./governance-cli.js";
 import { runHook } from "./policy-hook.js";
 import { runRemote } from "./remote-mcp.js";
 import { runExternal } from "./external-adapters.js";
@@ -278,6 +278,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "lease") {
+    await runLease(root, process.argv.slice(3));
+    return;
+  }
+
   if (command === "policy") {
     await runPolicy(root, process.argv.slice(3));
     return;
@@ -465,6 +470,8 @@ All commands:
                                       what each AI client gets, how sure that is, what is set up here
   dev-guard policy show [--json] | dev-guard policy check -- <command>
   dev-guard approval list [--all] [--json] | show <id> | grant <id> [--ttl <min>] [--uses <n>] | deny <id> [--reason <text>]
+  dev-guard lease list [--json] | release <resource> --effect succeeded|failed|unknown [--note <text>]
+                                      deploy/database/infra targets held by a task (an ORPHANED lease is released by a person)
                                       grant/deny only at your own terminal, never from an agent shell
   dev-guard install-hooks --agent claude-policy
   dev-guard install-hooks --agent codex-policy [--uninstall]   (Codex Bash PreToolUse hook; trust it with /hooks in Codex)
@@ -596,7 +603,9 @@ async function runDone(root: string): Promise<void> {
       console.log(
         result.ignored.reason === "foreign_thread"
           ? `- reason: ${result.ignored.reason} (hook thread ${result.ignored.sourceThreadHash} does not own the current task; owner ${result.ignored.ownerThreadHash})`
-          : `- reason: ${result.ignored.reason} (the current task was started with \`dev-guard agent start\` and ends with its agent's \`dev-guard agent finish\`)`
+          : result.ignored.reason === "parallel_task_closed"
+            ? `- reason: ${result.ignored.reason} (this thread's parallel task ${result.ignored.taskId} was closed instead)`
+            : `- reason: ${result.ignored.reason} (the current task was started with \`dev-guard agent start\` and ends with its agent's \`dev-guard agent finish\`)`
       );
       console.log("- The current task was left untouched for its own thread to finish.");
       return;

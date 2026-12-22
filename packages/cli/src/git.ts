@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -247,24 +247,104 @@ async function seedFromRealIndex(cwd: string, tempIndexPath: string): Promise<bo
  * directories are omitted. One `git hash-object` call for all files; on any
  * git failure returns {} (callers treat a missing hash as "unknown").
  */
+/** execFile with text on stdin; rejects on a non-zero exit like execFile. */
+function execFileWithInput(file: string, args: string[], input: string, options: { cwd: string; maxBuffer: number }): Promise<{ stdout: string }> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(file, args, { cwd: options.cwd, stdio: ["pipe", "pipe", "ignore"] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    child.stdout.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > options.maxBuffer) child.kill();
+      else chunks.push(chunk);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => (code === 0 && size <= options.maxBuffer ? resolvePromise({ stdout: Buffer.concat(chunks).toString("utf8") }) : reject(new Error(`${file} ${args[0]} exited ${code}`))));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(input);
+  });
+}
+
+/** Where a tree keeps its file-hash cache: inside its own Git dir, so every worktree has its own and nothing appears in the tree. */
+const FILE_HASH_CACHE = "devguard-file-hashes.json";
+const FILE_HASH_CACHE_VERSION = 1;
+/** Entries modified this close to the cache's write time are not trusted (a same-tick edit keeps size and mtime: Git's "racy" rule). */
+const RACY_WINDOW_MS = 2_000;
+
+interface FileHashCache {
+  version: number;
+  writtenAt: number;
+  entries: Record<string, [size: number, mtimeMs: number, ino: number, hash: string]>;
+}
+
+/**
+ * `git hash-object --no-filters` of the given working files (blob ids), for
+ * the task baseline. A file whose size, mtime and inode match the cached
+ * entry, and that was not modified within RACY_WINDOW_MS of the cache's
+ * write, keeps its cached id; every other file is hashed again. Thousands of
+ * dirty files therefore cost a stat each, not a full read each, after the
+ * first call.
+ */
 export async function hashWorkingFiles(cwd: string, files: string[]): Promise<Record<string, string>> {
-  const regular: string[] = [];
+  const stats = new Map<string, { size: number; mtimeMs: number; ino: number }>();
   await Promise.all(files.map(async (file) => {
     try {
-      if ((await stat(join(cwd, file))).isFile()) regular.push(file);
+      const info = await stat(join(cwd, file));
+      if (info.isFile()) stats.set(file, { size: info.size, mtimeMs: info.mtimeMs, ino: info.ino });
     } catch {
       // deleted or unreadable: no hash
     }
   }));
+  // A path with a newline cannot be passed one-per-line: it gets no hash (as for unreadable files).
+  const regular = [...stats.keys()].filter((file) => !file.includes("\n")).sort();
   if (regular.length === 0) return {};
-  regular.sort();
+  const cachePath = (await execFileAsync("git", ["rev-parse", "--path-format=absolute", "--git-path", FILE_HASH_CACHE], { cwd }).then((result) => result.stdout.trim()).catch(() => ""));
+  const cache = cachePath ? await readFileHashCache(cachePath) : undefined;
+  const result: Record<string, string> = {};
+  const toHash: string[] = [];
+  for (const file of regular) {
+    const info = stats.get(file)!;
+    const cached = cache?.entries[file];
+    if (cached && cached[0] === info.size && cached[1] === info.mtimeMs && cached[2] === info.ino && info.mtimeMs < cache!.writtenAt - RACY_WINDOW_MS) result[file] = cached[3];
+    else toHash.push(file);
+  }
+  if (toHash.length) {
+    try {
+      // Paths on stdin: thousands of dirty files exceed the argument limit (E2BIG),
+      // which used to leave the baseline silently without hashes.
+      const { stdout } = await execFileWithInput("git", ["hash-object", "--no-filters", "--stdin-paths"], toHash.join("\n") + "\n", { cwd, maxBuffer: Math.max(4 * 1024 * 1024, toHash.length * 48) });
+      const hashes = stdout.trim().split(/\r?\n/);
+      if (hashes.length !== toHash.length) return {};
+      toHash.forEach((file, index) => {
+        result[file] = hashes[index];
+      });
+    } catch {
+      return {};
+    }
+  }
+  if (cachePath && (toHash.length || !cache)) {
+    // Keep what is known (previous entries for files not asked about this time, at most 50K).
+    const entries: FileHashCache["entries"] = {};
+    const previous = Object.entries(cache?.entries ?? {}).filter(([file]) => !stats.has(file)).slice(-Math.max(0, 50_000 - regular.length));
+    for (const [file, entry] of previous) entries[file] = entry;
+    for (const file of regular) {
+      const info = stats.get(file)!;
+      entries[file] = [info.size, info.mtimeMs, info.ino, result[file]];
+    }
+    const temp = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    await writeFile(temp, JSON.stringify({ version: FILE_HASH_CACHE_VERSION, writtenAt: Date.now(), entries } satisfies FileHashCache))
+      .then(() => rename(temp, cachePath))
+      .catch(() => rm(temp, { force: true }).catch(() => undefined));
+  }
+  return result;
+}
+
+async function readFileHashCache(path: string): Promise<FileHashCache | undefined> {
   try {
-    const { stdout } = await execFileAsync("git", ["hash-object", "--no-filters", "--", ...regular], { cwd, maxBuffer: 4 * 1024 * 1024 });
-    const hashes = stdout.trim().split(/\r?\n/);
-    if (hashes.length !== regular.length) return {};
-    return Object.fromEntries(regular.map((file, index) => [file, hashes[index]]));
+    const value = JSON.parse(await readFile(path, "utf8")) as FileHashCache;
+    return value?.version === FILE_HASH_CACHE_VERSION && typeof value.writtenAt === "number" && value.entries && typeof value.entries === "object" ? value : undefined;
   } catch {
-    return {};
+    return undefined;
   }
 }
 

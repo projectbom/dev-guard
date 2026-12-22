@@ -47,6 +47,8 @@ export interface SessionView {
   completedAt?: string;
   outcome?: string;
   finishBy: "agent" | "hook-or-watch";
+  /** Ran beside the current task as a parallel task (parallel-tasks.ts). */
+  parallel?: "edit" | "read-only";
   validations: { observed: number; reported: number; failed: number };
   pendingApprovals: number;
   capability: CapabilityMatrix;
@@ -282,6 +284,7 @@ function sessionFor(task: FoldedTask, context: {
     ...(task.closedAt ? { completedAt: task.closedAt } : {}),
     ...(outcome ? { outcome } : {}),
     finishBy: task.finishBy === "agent" ? "agent" : "hook-or-watch",
+    ...(task.parallel ? { parallel: task.parallel } : {}),
     validations: { observed, reported, failed },
     pendingApprovals: context.pendingApprovals,
     capability: capabilityFor(agent, context.capability)

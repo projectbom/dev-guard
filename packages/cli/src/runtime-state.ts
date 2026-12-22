@@ -27,6 +27,7 @@ import { enumerateProjectFiles, groupByRoots, spreadAcross, type ProjectFileList
 import { computeWorkingTreeContentHash, getDiffForChangeFiles, getFileContentAtRef, getGitChanges, getGitIdentity, hashWorkingFiles, type GitChanges } from "./git.js";
 import { migrateLegacyDevguardDir } from "./migration.js";
 import { devguardPaths } from "./paths.js";
+import { parallelTaskOwnedBy, readParallelTask, removeParallelTask, writeParallelTask, type ParallelTaskState } from "./parallel-tasks.js";
 import { discoverWorkspaceSourceRoots, ensureProjectKnowledge, readProjectKnowledge, type ProjectKnowledge } from "./knowledge.js";
 import { resolveDevGuardLocale, type DevGuardLocale } from "./locale.js";
 import { loadConfig, resolveAIAssistOptIn } from "./config.js";
@@ -398,7 +399,9 @@ export interface DoneProcessingResult {
   ignored?:
     | { reason: "foreign_thread"; ownerThreadHash: string; sourceThreadHash: string }
     /** An agent-finished task (BeforeAgentTask.finishBy) stays OPEN for its agent's explicit finish. */
-    | { reason: "awaiting_agent_finish"; completionSource: CompletionSource };
+    | { reason: "awaiting_agent_finish"; completionSource: CompletionSource }
+    /** The hook's thread owned a parallel task (parallel-tasks.ts): only that task was closed. */
+    | { reason: "parallel_task_closed"; taskId: string };
   changedFiles: string[];
   /**
    * Task Boundary split of `changedFiles` against the active task's
@@ -476,10 +479,18 @@ export interface PrepareTaskContextInput {
   agent?: AgentAttribution;
   /** The linked worktree the caller works in (see BeforeAgentTask.execution); absent = main working tree. */
   execution?: ExecutionWorktree;
+  /**
+   * Start (or, with continueCurrentTask, continue) a PARALLEL task
+   * (parallel-tasks.ts): it runs beside the project's current task, which
+   * stays exactly as it is. `laneId` names the lane to continue.
+   */
+  parallel?: { readOnly?: boolean; laneId?: string };
 }
 
 export interface PreparedTaskContextResult extends BeforeAgentPreparationResult {
   taskSource: "explicit";
+  /** The task this call started or continued (the current task's id, or a parallel task's). */
+  taskId?: string;
   projectRoot: string;
   indexFreshness: ContextFreshness;
   coverage: ContextCoverage;
@@ -1029,6 +1040,7 @@ interface CurrentChangeState {
 async function gatherCurrentChangeState(root: string, runtime: RuntimeState): Promise<CurrentChangeState> {
   const gitHead = await currentGitHead(root);
   const gitChanges = await loadChangesWithFallback(root, runtime);
+  perfMark("changes:git-changes");
   const changeFiles = filterDevGuardContextFiles(gitChanges.changeFiles, false);
   const rawChangedFiles = [...new Set(gitChanges.changeFiles.map((file) => file.path))].sort();
   const runtimeChangedFiles = runtime.pendingChangedFiles.filter((file) => !isIgnoredWatchPath(file) && !isDevguardManagedDocPath(file));
@@ -1041,7 +1053,9 @@ async function gatherCurrentChangeState(root: string, runtime: RuntimeState): Pr
       )
     )
   ])).sort();
+  perfMark("changes:without-directories");
   const diffText = changeFiles.length > 0 ? await getDiffForChangeFiles(root, changeFiles).catch(() => gitChanges.diffText) : gitChanges.diffText;
+  perfMark("changes:diff-text");
   return { gitHead, changeFiles, changedFiles, diffText, gitChanges, rawChangedFiles };
 }
 
@@ -1169,7 +1183,12 @@ export function boundQaResults(qaResults: Record<string, QAExecutionResult>, cur
 }
 
 export async function recordQAExecutionResult(root: string, result: QAExecutionResult, caller?: ObservedThreadIdentity, context: ValidationRecordContext = {}): Promise<QAExecutionResult> {
-  const current = await readRuntimeState(root);
+  const onDisk = await readRuntimeState(root);
+  // A parallel task's check binds to that task (named by id, or owned by
+  // the calling thread), exactly as a current-task check binds to the
+  // current task — and never touches the current task's results.
+  const lane = await parallelTaskForRecord(root, onDisk, context.taskId, caller);
+  const current: RuntimeState = lane ? { ...onDisk, currentTask: lane.currentTask, sessionId: lane.sessionId, qaResults: lane.qaResults ?? {}, pendingChangedFiles: [] } : onDisk;
   const sessionId = current.sessionId ?? generateSessionId();
   // Task Binding Contract: evidence is only "BOUND" — eligible to ever be
   // shown as current-task PASS/FAIL — when an explicit task was active
@@ -1189,7 +1208,13 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   const execution = context.execution;
   const otherTree = hasActiveTask && !sameExecution(current.currentTask?.execution, execution);
   const otherTask = hasActiveTask && context.taskId !== undefined && context.taskId !== current.sessionId;
-  const crossBound = otherTree || otherTask;
+  // An observed caller thread that is not the open task's observed owner
+  // ran this check for other work (e.g. a second Codex thread in the same
+  // project): it never counts for that task.
+  const callerOwner = caller ? toOwner(caller) : undefined;
+  const taskOwner = current.currentTask?.owner;
+  const foreignThread = hasActiveTask && !otherTask && Boolean(callerOwner && taskOwner && (callerOwner.provider !== taskOwner.provider || callerOwner.threadIdHash !== taskOwner.threadIdHash));
+  const crossBound = otherTree || otherTask || foreignThread;
   const followUpOfCompletedTask = !hasActiveTask && !result.taskBinding && (context.taskId === undefined || context.taskId === current.sessionId) && (await isCompletedTaskFollowUp(root, current, caller, execution));
   const { gitHead, codeStateHash } = await resolveCurrentCodeState(execution?.absPath ?? root);
   // Verified Project State: provenance from the agent's own transcript and
@@ -1208,7 +1233,9 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
       ? { bindingNote: `ran in ${executionLabel(execution)}, but the open task works in ${executionLabel(current.currentTask?.execution)}` }
       : otherTask
         ? { bindingNote: `recorded for task ${context.taskId}, but the open task is ${current.sessionId}` }
-        : {}),
+        : foreignThread
+          ? { bindingNote: `recorded by another agent thread than the one that owns the open task ${current.sessionId}` }
+          : {}),
     ...(execution ? { worktree: execution.key } : {}),
     ...(followUpOfCompletedTask ? { bindingScope: "completed-task" as const } : {}),
     gitHead: result.gitHead ?? (gitHead || undefined),
@@ -1230,7 +1257,12 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   const existing = current.qaResults?.[key];
   const shouldReplace = !existing || Date.parse(stamped.completedAt) >= Date.parse(existing.completedAt);
   const qaResults = boundQaResults(shouldReplace ? { ...(current.qaResults ?? {}), [key]: stamped } : current.qaResults ?? {}, stamped.sessionId);
-  await writeRuntimeState(root, { ...current, qaResults, sessionId });
+  if (lane) {
+    const latest = (await readParallelTask(root, lane.sessionId)) ?? lane;
+    await writeParallelTask(root, { ...latest, qaResults, lastSeenAt: new Date().toISOString() });
+  } else {
+    await writeRuntimeState(root, { ...current, qaResults, sessionId });
+  }
   if (shouldReplace) {
     await recordTaskTelemetry(root, {
       event: "VALIDATION_RECORDED",
@@ -1266,10 +1298,24 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
       }
     }]).catch(() => undefined);
     await computeProjectState(root, execution
-      ? { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [execution.key]: codeStateHash }, openTask: openTaskForProjection(root, current) }
-      : { codeStateHash, openTask: openTaskForProjection(root, current) }).catch(() => undefined);
+      ? { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [execution.key]: codeStateHash }, openTask: openTaskForProjection(root, onDisk) }
+      : { codeStateHash, openTask: openTaskForProjection(root, onDisk) }).catch(() => undefined);
   }
   return qaResults[key];
+}
+
+/**
+ * The parallel task a check is for: the one named by task id, else — when
+ * the calling thread is observable and does not own the current task — the
+ * one lane that thread owns. Undefined = the current-task rules apply.
+ */
+async function parallelTaskForRecord(root: string, runtime: RuntimeState, taskId: string | undefined, caller: ObservedThreadIdentity | undefined): Promise<ParallelTaskState | undefined> {
+  if (taskId) return taskId === runtime.sessionId ? undefined : readParallelTask(root, taskId);
+  const owner = caller ? toOwner(caller) : undefined;
+  if (!owner) return undefined;
+  const current = runtime.currentTask?.owner;
+  if (current && current.provider === owner.provider && current.threadIdHash === owner.threadIdHash) return undefined;
+  return parallelTaskOwnedBy(root, owner);
 }
 
 /**
@@ -1357,7 +1403,8 @@ async function taskOwnedFilesNow(root: string, runtime: RuntimeState, followUpBa
   if (task?.changedFilesAtCreation) return taskTouchedFiles(root, task, dirty);
   if (followUpBaseline) {
     const { changed } = await changedSinceCompletion(root, dirty, followUpBaseline);
-    return [...new Set([...(followUpBaseline.taskFiles ?? []).filter((file) => dirty.includes(file)), ...changed])];
+    const dirtySet = new Set(dirty);
+    return [...new Set([...(followUpBaseline.taskFiles ?? []).filter((file) => dirtySet.has(file)), ...changed])];
   }
   return dirty;
 }
@@ -1519,6 +1566,10 @@ export interface RecordTaskOutcomeInput {
   supersedes?: string[];
   /** Blocker ids (`blk_…`, from the prepare `state`) this task settled. */
   resolves?: string[];
+  /** A parallel task's id (parallel-tasks.ts); absent = the current task. */
+  taskId?: string;
+  /** Observed calling thread: one that owns a parallel task records onto it. */
+  caller?: ObservedThreadIdentity;
 }
 
 export interface RecordedStateChange {
@@ -1536,7 +1587,11 @@ export interface RecordedStateChange {
 export async function recordTaskOutcome(input: RecordTaskOutcomeInput): Promise<RecordedStateChange & { status: TaskOutcomeStatus; unknownReferences?: string[] }> {
   if (!TASK_OUTCOME_STATUSES.includes(input.status)) throw new Error(`status must be one of: ${TASK_OUTCOME_STATUSES.join(", ")}`);
   const runtime = await readRuntimeState(input.root);
-  const taskId = runtime.sessionId;
+  const lane = input.taskId
+    ? input.taskId !== runtime.sessionId ? await readParallelTask(input.root, input.taskId) : undefined
+    : await parallelTaskForRecord(input.root, runtime, undefined, input.caller);
+  if (input.taskId && input.taskId !== runtime.sessionId && !lane) throw new Error(`No open DevGuard task ${input.taskId} to attach an outcome to.`);
+  const taskId = lane?.sessionId ?? runtime.sessionId;
   if (!taskId) throw new Error("No DevGuard task to attach an outcome to: call prepare_task_context first.");
   await ensureProjectLedger(input.root, runtime);
   const folded = foldEvents(await readProjectEvents(input.root));
@@ -1555,6 +1610,58 @@ export async function recordTaskOutcome(input: RecordTaskOutcomeInput): Promise<
   }]);
   const view = await refreshVerifiedState(input.root, runtime);
   return { taskId, eventId: event.eventId, status: input.status, provenance: "AGENT_REPORTED", state: compactVerifiedState(view), ...(unknownReferences.length ? { unknownReferences } : {}) };
+}
+
+export interface ParallelFinishResult {
+  taskId: string;
+  alreadyClosed: boolean;
+  changedFiles: string[];
+  carriedOverCount: number;
+  /** Files that changed in the tree while a read-only task ran: observed, never claimed by it. */
+  observedChanges?: string[];
+  codeState: "KNOWN" | "UNKNOWN";
+  note?: string;
+}
+
+/**
+ * Closes a parallel task (parallel-tasks.ts) — and nothing else: the
+ * project's current task, its runtime state, reports and handoff are not
+ * touched. Its changes are what moved in its own working tree since its
+ * baseline (a gone worktree is UNKNOWN, never another tree's state). The
+ * close is the same TASK_CLOSED a `done` records, so the ledger, the
+ * verified state and later tasks see it like any other task.
+ */
+export async function finishParallelTask(root: string, taskId: string): Promise<ParallelFinishResult> {
+  const lane = await readParallelTask(root, taskId);
+  if (!lane) {
+    const closed = foldEvents(await readProjectEvents(root).catch(() => [])).tasks.find((task) => task.taskId === taskId && task.closedAt);
+    if (closed) return { taskId, alreadyClosed: true, changedFiles: closed.closed?.taskOwnedChanges ?? [], carriedOverCount: closed.closed?.carriedDirtyCount ?? 0, codeState: "KNOWN" };
+    throw new Error(`No open parallel task ${taskId} in this project.`);
+  }
+  const task = lane.currentTask;
+  const code = await resolveCodeRoot(root, task.execution);
+  const runtime: RuntimeState = { ...(await readRuntimeState(root)), currentTask: task, sessionId: taskId, qaResults: lane.qaResults ?? {}, pendingChangedFiles: [] };
+  const { changedFiles } = code.codeRoot ? await gatherTaskChangeState(root, runtime, code) : { changedFiles: [] as string[] };
+  const baseline = new Set(task.changedFilesAtCreation ?? []);
+  const edited = code.codeRoot ? await baselineFilesEditedSince(code.codeRoot, task, changedFiles) : new Set<string>();
+  const own = changedFiles.filter((file) => !baseline.has(file) || edited.has(file));
+  const carried = changedFiles.filter((file) => baseline.has(file) && !edited.has(file));
+  // A read-only task claims nothing, and neither does one that shared its
+  // tree with another editing task: what moved meanwhile is reported, not owned.
+  const owned = lane.readOnly || lane.sharedTree ? [] : own;
+  await ensureProjectLedger(root, runtime).catch(() => undefined);
+  await recordTaskClosed(root, task, taskId, owned, carried, code.codeRoot ?? root).catch(() => undefined);
+  await recordTaskTelemetry(root, { event: "TASK_DONE", sessionId: taskId, completionSource: "agent-finish", parallel: true, changedFileDeltaCount: owned.length, carriedOverFileCount: carried.length, taskPreparedAt: task.createdAt });
+  await removeParallelTask(root, taskId);
+  return {
+    taskId,
+    alreadyClosed: false,
+    changedFiles: owned,
+    carriedOverCount: carried.length,
+    ...((lane.readOnly || lane.sharedTree) && own.length > 0 ? { observedChanges: own.slice(0, 50) } : {}),
+    codeState: code.codeRoot ? "KNOWN" : "UNKNOWN",
+    ...(code.codeRoot ? {} : { note: `Its worktree ${task.execution?.path ?? ""} could not be found (${code.unavailable}): its changed files are UNKNOWN.` })
+  };
 }
 
 export interface RecordUserDecisionInput {
@@ -2274,6 +2381,19 @@ export async function processDoneEvent(root: string, options: { completionSource
   await ensureDevguardWorkspace(root);
   const locale = await refreshRuntimeLocale(root);
   let runtime = await readRuntimeState(root);
+  // A Stop hook of a thread whose task runs as a parallel task (another
+  // thread holds the current task) closes THAT task only — the current
+  // task is left exactly as it is.
+  const laneOfSource = await parallelTaskOfHookThread(root, runtime, completionSource, options.sourceThreadId);
+  if (laneOfSource && laneOfSource.currentTask.finishBy !== "agent") {
+    const closed = await finishParallelTask(root, laneOfSource.sessionId).catch(() => undefined);
+    perfFlush();
+    return {
+      ...buildAlreadyProcessedResult(await readProjectState(root)),
+      ignored: { reason: "parallel_task_closed", taskId: laneOfSource.sessionId },
+      judgments: [`Closed the parallel task ${laneOfSource.sessionId} of this thread${closed ? ` (${closed.changedFiles.length} changed file(s))` : ""}; the project's current task was not touched.`]
+    };
+  }
   // Ownership first, before ANY mutation (session id, telemetry signal,
   // history, handoff, validation binding): a foreign thread's hook must
   // leave the current task exactly as it found it.
@@ -2427,7 +2547,8 @@ export async function processDoneEvent(root: string, options: { completionSource
   // finalized is this task's own pre-prepare work and stays in scope.
   // (The list is the main tree's: a linked worktree's files are never judged by it.)
   const previouslyFinalized = new Set(taskExecution ? [] : (await readFinalizedFiles(root)) ?? (await readHistoryRecords(root, 1)).at(-1)?.changedFiles ?? []);
-  const isCarriedOver = (file: string) => Boolean(taskBaseline?.includes(file)) && previouslyFinalized.has(file) && !editedBaselineFiles.has(file);
+  const taskBaselineSet = new Set(taskBaseline ?? []);
+  const isCarriedOver = (file: string) => taskBaselineSet.has(file) && previouslyFinalized.has(file) && !editedBaselineFiles.has(file);
   // A follow-up of a closed task is scoped by what changed since that
   // task's finalization (see changedSinceCompletion), not by a task baseline.
   const followUpScope = followUpDelta ? new Set(followUpDelta.changed) : undefined;
@@ -2835,6 +2956,16 @@ export async function processDoneEvent(root: string, options: { completionSource
   } // end finalizeOnce
 }
 
+/** The parallel task owned by the hook's source thread, when that thread does not own the current task. */
+async function parallelTaskOfHookThread(root: string, runtime: RuntimeState, completionSource: CompletionSource, sourceThreadId: string | undefined): Promise<ParallelTaskState | undefined> {
+  const provider = hookProvider(completionSource);
+  if (!provider || !sourceThreadId) return undefined;
+  const threadIdHash = hashThreadId(provider, sourceThreadId.toLowerCase());
+  const owner = runtime.currentTask?.owner;
+  if (owner && owner.provider === provider && owner.threadIdHash === threadIdHash) return undefined;
+  return parallelTaskOwnedBy(root, { provider, threadIdHash });
+}
+
 /**
  * The closed task of this session lineage, when it worked in a linked
  * worktree and no task is open: its late completions belong to that tree.
@@ -2935,7 +3066,8 @@ async function baselineFilesEditedSince(root: string, task: BeforeAgentTask | un
   const before = task?.changedFileHashesAtCreation;
   const baselineFiles = task?.changedFilesAtCreation;
   if (!before || !baselineFiles?.length) return new Set();
-  const candidates = changedFiles.filter((file) => baselineFiles.includes(file));
+  const baselineSet = new Set(baselineFiles);
+  const candidates = changedFiles.filter((file) => baselineSet.has(file));
   if (candidates.length === 0) return new Set();
   const now = await hashWorkingFiles(root, candidates);
   // A file with a recorded hash whose content now differs (or that is now
@@ -3081,14 +3213,19 @@ export async function recentTaskGrowth(root: string, limit = 8): Promise<number[
 
 export async function prepareTaskContext(input: PrepareTaskContextInput): Promise<PreparedTaskContextResult> {
   perfMark("prepare:start");
-  const { root, task, persistTask = true, continueCurrentTask = false, caller, observeCodexOwner = false } = input;
+  const { root, task, persistTask = true, continueCurrentTask = false, caller, observeCodexOwner = false, parallel } = input;
   await ensureDevguardWorkspace(root);
   perfMark("prepare:ensureWorkspace-done");
   // Privacy (privacy.ts): the task text is masked once, here, before it is
   // stored anywhere (runtime, ledger, history, prompts) or compared.
   const requestedText = redactSensitive(task.trim(), projectPrivacyOptions(root));
   if (!requestedText) throw new Error("--task requires a non-empty task description.");
-  const current = await readRuntimeState(root);
+  const onDisk = await readRuntimeState(root);
+  // A parallel task sees the project as if no task were current: its own
+  // lane (when continued) stands where the current task would.
+  const lane = parallel?.laneId ? await readParallelTask(root, parallel.laneId) : undefined;
+  if (parallel?.laneId && !lane) throw new Error(`No open parallel task ${parallel.laneId} in this project.`);
+  const current: RuntimeState = parallel ? { ...onDisk, currentTask: lane?.currentTask, sessionId: lane?.sessionId, qaResults: lane?.qaResults ?? {} } : onDisk;
   // Closed-task invariant (resolveCurrentTaskState): a continue of a task
   // that was already closed never reopens its id — it starts a NEW task
   // linked to it (continues / continue-request). Checked whenever the
@@ -3153,10 +3290,11 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
       }
     : await (async () => {
         const [{ changedFiles: baselineChangedFiles }, { codeStateHash: baselineCodeStateHash }] = await Promise.all([
-          gatherTaskChangeState(root, current, code),
-          codeStateOnce()
+          gatherTaskChangeState(root, current, code).finally(() => perfMark("prepare:baseline-changes")),
+          codeStateOnce().finally(() => perfMark("prepare:baseline-code-state"))
         ]);
         const baselineHashes = code.codeRoot ? await hashWorkingFiles(code.codeRoot, baselineChangedFiles) : {};
+        perfMark("prepare:baseline-file-hashes");
         return { changedFilesAtCreation: baselineChangedFiles, codeStateHashAtCreation: baselineCodeStateHash, changedFileHashesAtCreation: baselineHashes };
       })();
   const currentTask: BeforeAgentTask = {
@@ -3176,7 +3314,21 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
   const taskTransition: "new" | "continued" | "replaced" = isContinuing ? "continued" : current.currentTask && !sessionState.closed ? "replaced" : "new";
   const sessionId = isContinuing && current.sessionId ? current.sessionId : generateSessionId();
   const runtimeWithTask = { ...current, currentTask, sessionId };
-  await writeRuntimeState(root, runtimeWithTask);
+  if (parallel) {
+    const now = new Date().toISOString();
+    await writeParallelTask(root, {
+      version: 1,
+      sessionId,
+      currentTask,
+      qaResults: isContinuing ? lane?.qaResults : undefined,
+      ...(parallel.readOnly || lane?.readOnly ? { readOnly: true } : {}),
+      ...(input.agent ? { agent: input.agent } : lane?.agent ? { agent: lane.agent } : {}),
+      startedAt: isContinuing && lane ? lane.startedAt : currentTask.createdAt,
+      lastSeenAt: now
+    });
+  } else {
+    await writeRuntimeState(root, runtimeWithTask);
+  }
   perfMark("prepare:writeRuntimeState-done");
   // Codex never tells an MCP server which thread is calling; its own
   // rollout record of this very call is the observable owner. Resolved
@@ -3216,15 +3368,19 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
     // overlapping files' read ranges from the same (context.summary,
     // per-file content) — this avoids redoing that ranking twice per file.
     const readCandidatesCache = new Map<string, CodeIndexSymbol[]>();
-    const [readMapPath, codeMapPath, workingContextPath, agentBriefPath, agentContextPath, nextClaudePromptPath, pathHints] = await Promise.all([
-      generateReadMap(root, raw, context),
-      generateCodeMap(root, raw, context, readCandidatesCache),
-      generateWorkingContext(root, raw, context),
-      generateAgentBrief(root, raw, context),
-      generateAgentContext(root, raw, context),
-      generateNextClaudePrompt(root),
-      pathHintsPromise
-    ]);
+    // The fallback documents describe the project's CURRENT task: a
+    // parallel task never rewrites them (its plan is in its own payload).
+    const [readMapPath, codeMapPath, workingContextPath, agentBriefPath, agentContextPath, nextClaudePromptPath, pathHints] = await Promise.all(parallel
+      ? [devguardPaths.readMap, devguardPaths.codeMap, devguardPaths.workingContext, devguardPaths.agentBrief, devguardPaths.agentContext, devguardPaths.nextClaudePrompt, pathHintsPromise] as const
+      : [
+          generateReadMap(root, raw, context),
+          generateCodeMap(root, raw, context, readCandidatesCache),
+          generateWorkingContext(root, raw, context),
+          generateAgentBrief(root, raw, context),
+          generateAgentContext(root, raw, context),
+          generateNextClaudePrompt(root),
+          pathHintsPromise
+        ] as const);
     perfMark("prepare:fallbackArtifacts-generated");
     perfMark("prepare:pathHints-resolved");
     // Tier A: what the user named — explicit inputs, then paths in the task text.
@@ -3319,12 +3475,15 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
       await ensureProjectLedger(root, current).catch(() => undefined);
       if (!isContinuing) {
         const continuesBy = current.sessionId ? (continuedGoal || continuesClosed ? "continue-request" as const : sameWorkstream ? "workstream" as const : undefined) : undefined;
-        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs, ownerThread: owner?.threadIdHash, ...(execution ? { execution: executionRecord(execution) } : {}), ...(input.agent ? { agent: input.agent } : {}), ...(currentTask.finishBy ? { finishBy: currentTask.finishBy } : {}) }).catch(() => undefined);
+        await recordTaskStarted(root, { taskId: sessionId, text, previousTaskId: continuesBy ? current.sessionId : undefined, continuesBy, at: currentTask.createdAt, explicitInputs, ownerThread: owner?.threadIdHash, ...(execution ? { execution: executionRecord(execution) } : {}), ...(input.agent ? { agent: input.agent } : {}), ...(currentTask.finishBy ? { finishBy: currentTask.finishBy } : {}), ...(parallel ? { parallel: parallel.readOnly ? "read-only" as const : "edit" as const } : {}) }).catch(() => undefined);
       }
     }
+    // A parallel task's projection is computed for its own payload only: the
+    // stored projection stays the current task's.
+    const writeProjection = persistTask && !parallel;
     const verifiedState = await computeProjectState(root, execution
-      ? { write: persistTask, resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [execution.key]: (await codeStateOnce()).codeStateHash }, openTask: openTaskForProjection(root, runtimeWithTask) }
-      : { write: persistTask, resolveCodeStateHash: async () => (await codeStateOnce()).codeStateHash, openTask: openTaskForProjection(root, runtimeWithTask) }).catch(() => undefined);
+      ? { write: writeProjection, resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [execution.key]: (await codeStateOnce()).codeStateHash }, openTask: openTaskForProjection(root, runtimeWithTask) }
+      : { write: writeProjection, resolveCodeStateHash: async () => (await codeStateOnce()).codeStateHash, openTask: openTaskForProjection(root, runtimeWithTask) }).catch(() => undefined);
     perfMark("prepare:verifiedState-done");
     const lifecycle = validationLifecycleIndex(verifiedState);
     const validation = await buildPreparedTaskValidationSummary(root, runtimeWithTask, codeStateOnce(), lifecycle);
@@ -3340,6 +3499,7 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
       indexFreshness: aggregateFreshness(trusts),
       coverage: aggregateCoverage(trusts),
       coverageGaps,
+      taskId: sessionId,
       files: structuredFiles,
       constraints: await preparedTaskConstraints(root, context.summary),
       warnings: [...warnings, ...coverageGaps],
@@ -3374,8 +3534,9 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
     };
     const payload = toAgentContextPayload(result);
     await recordTaskTelemetry(root, {
-      event: taskTransition === "continued" ? "TASK_CONTINUED" : taskTransition === "replaced" ? "TASK_REPLACED" : "TASK_PREPARED",
+      event: taskTransition === "continued" ? "TASK_CONTINUED" : taskTransition === "replaced" && !parallel ? "TASK_REPLACED" : "TASK_PREPARED",
       sessionId,
+      ...(parallel ? { parallel: true } : {}),
       candidateFileCount: structuredFiles.length,
       estimatedResumeTokens: resumeCost.totalEstimatedTokens,
       rolloverStatus: rollover.status,
@@ -3392,7 +3553,7 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
     });
     // Canonical task state for the dashboard's Task card — the same payload
     // the agent received, so the dashboard never re-derives it independently.
-    if (persistTask) {
+    if (persistTask && !parallel) {
       await writeTextFile(fromRoot(root, devguardPaths.taskContextState), JSON.stringify({ sessionId, preparedAt: currentTask.createdAt, ...payload })).catch(() => undefined);
     }
     return result;
@@ -3409,7 +3570,7 @@ export async function prepareTaskContext(input: PrepareTaskContextInput): Promis
     // and therefore un-reverted — the "non-persisting" call persisted
     // anyway. Spelling both out as explicit own keys (even when undefined)
     // forces the merge to actually clear them back to the pre-call state.
-    if (!persistTask) await writeRuntimeState(root, { ...current, currentTask: current.currentTask, sessionId: current.sessionId });
+    if (!persistTask && !parallel) await writeRuntimeState(root, { ...current, currentTask: current.currentTask, sessionId: current.sessionId });
     perfFlush();
   }
 }
@@ -3645,7 +3806,7 @@ async function taskExplicitInputs(root: string, taskId: string | undefined): Pro
   return foldEvents(await readProjectEvents(root)).tasks.find((task) => task.taskId === taskId)?.explicitInputs ?? [];
 }
 
-async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[]; ownerThread?: string; execution?: ExecutionRecord; agent?: AgentAttribution; finishBy?: "agent" }): Promise<void> {
+async function recordTaskStarted(root: string, input: { taskId: string; text: string; previousTaskId?: string; continuesBy?: "workstream" | "continue-request"; at: string; explicitInputs?: readonly string[]; ownerThread?: string; execution?: ExecutionRecord; agent?: AgentAttribution; finishBy?: "agent"; parallel?: "edit" | "read-only" }): Promise<void> {
   const folded = input.previousTaskId ? foldEvents(await readProjectEvents(root)) : undefined;
   const lineageId = input.previousTaskId ? folded?.tasks.find((task) => task.taskId === input.previousTaskId)?.lineageId ?? input.previousTaskId : input.taskId;
   await appendProjectEvents(root, [{
@@ -3661,7 +3822,8 @@ async function recordTaskStarted(root: string, input: { taskId: string; text: st
       ...(input.explicitInputs?.length ? { explicitInputs: input.explicitInputs.slice(0, 30) } : {}),
       ...(input.execution ? { execution: input.execution } : {}),
       ...(input.agent ? { agent: input.agent } : {}),
-      ...(input.finishBy ? { finishBy: input.finishBy } : {})
+      ...(input.finishBy ? { finishBy: input.finishBy } : {}),
+      ...(input.parallel ? { parallel: input.parallel } : {})
     }
   }]);
 }

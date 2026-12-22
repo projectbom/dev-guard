@@ -12,6 +12,7 @@ import { fromRoot } from "./fs.js";
 import { resolveExecutionContext, type ExecutionContext } from "./execution-worktree.js";
 import { readRuntimeState, recordQAExecutionResult, resolveCurrentTaskState, type ValidationEvidenceKind } from "./runtime-state.js";
 import { redactText } from "./agent-governance.js";
+import { releaseLeasesOfHolder } from "./resource-leases.js";
 
 /**
  * Desktop Commander shell guard (opt-in, `install-hooks --agent desktop-commander`).
@@ -116,6 +117,26 @@ function literalCdTarget(argument: string, current: string | undefined, home: st
   return current === undefined ? undefined : resolve(current, expanded);
 }
 
+const NESTED_CD_ALL = new RegExp(NESTED_CD.source, "g");
+const SCOPED_CD = /(?:^\(|[^$]\(|\$\()\s*(?:builtin\s+)?(?:cd|chdir)\s+('[^']*'|"[^"`\\]*"|[^\s;&|<>()`'"\\]+)\s*(?:&&|;)/g;
+
+/**
+ * The directories of a segment whose every nested `cd` is a literal one right
+ * at the start of a subshell or command substitution; undefined otherwise
+ * (no nested `cd`, or one DevGuard cannot follow).
+ */
+function scopedCdTargets(segment: string, current: string | undefined, home: string, env: NodeJS.ProcessEnv): string[] | undefined {
+  const nested = unquotedText(segment).match(NESTED_CD_ALL)?.length ?? 0;
+  if (nested === 0) return undefined;
+  const targets: string[] = [];
+  for (const match of segment.matchAll(SCOPED_CD)) {
+    const target = literalCdTarget(match[1]!, current, home, env);
+    if (target === undefined) return undefined;
+    targets.push(target);
+  }
+  return targets.length === nested ? targets : undefined;
+}
+
 /** Every directory-change argument in a segment, in command position (quotes kept). */
 const CD_ARGUMENT = /(?:^|[(|{!&`]|\$\(|\b(?:then|do|else|if|elif|while|until|time|exec|nohup)\s)\s*(?:builtin\s+|command\s+)?(?:cd|chdir|pushd)\s+('[^']*'|"[^"`\\]*"|[^\s;&|<>()`'"\\]+)/g;
 
@@ -148,6 +169,14 @@ export function dcCommandTargets(script: string, cwd: string, home = homedir(), 
       current = next;
       continue;
     }
+    // `(cd /x && …)` / `$(cd /x && …)`: a literal `cd` scoped to a subshell runs
+    // those commands in /x and leaves the shell where it was.
+    const scoped = scopedCdTargets(segment, current, home, env);
+    if (scoped) {
+      if (!/^\([\s\S]*\)$/.test(segment.trim())) note(directories, current);
+      for (const directory of scoped) note(directories, directory);
+      continue;
+    }
     // The segment starts where the shell is; a nested `cd` moves it somewhere DevGuard cannot follow.
     note(directories, current);
     if (NESTED_CD.test(unquotedText(segment))) {
@@ -171,6 +200,10 @@ export function topLevelSegments(script: string): string[] {
   const segments: string[] = [];
   let current = "";
   let quote: "'" | '"' | undefined;
+  /** Open `(` / `$(`: a subshell or substitution stays one segment. */
+  let depth = 0;
+  /** Here-documents whose bodies start after the current line: data, not commands. */
+  const pending: Array<{ delimiter: string; stripTabs: boolean }> = [];
   for (let index = 0; index < script.length; index += 1) {
     const char = script[index]!;
     if (quote) {
@@ -194,7 +227,35 @@ export function topLevelSegments(script: string): string[] {
       continue;
     }
     const two = script.slice(index, index + 2);
-    if (char === "\n" || char === ";" || two === "&&" || two === "||") {
+    if (two === "<<" && script[index + 2] !== "<") {
+      const head = /^<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z0-9_.-]+))/.exec(script.slice(index, index + 200));
+      if (head) {
+        pending.push({ delimiter: head[2] ?? head[3] ?? head[4]!, stripTabs: head[1] === "-" });
+        current += head[0];
+        index += head[0].length - 1;
+        continue;
+      }
+    }
+    if (char === "(") depth += 1;
+    if (char === ")" && depth > 0) depth -= 1;
+    if (char === "\n" && pending.length) {
+      // Skip each here-document body through its delimiter line.
+      let cursor = index + 1;
+      for (const doc of pending.splice(0)) {
+        while (cursor < script.length) {
+          const end = script.indexOf("\n", cursor);
+          const line = script.slice(cursor, end === -1 ? script.length : end);
+          cursor = end === -1 ? script.length : end + 1;
+          if ((doc.stripTabs ? line.replace(/^\t+/, "") : line) === doc.delimiter) break;
+        }
+      }
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      depth = 0;
+      index = cursor - 1;
+      continue;
+    }
+    if (depth === 0 && (char === "\n" || char === ";" || two === "&&" || two === "||")) {
       if (current.trim()) segments.push(current.trim());
       current = "";
       if (two === "&&" || two === "||") index += 1;
@@ -283,7 +344,8 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
   let gate: Awaited<ReturnType<typeof gateCommand>>;
   const previousExit = process.exitCode;
   try {
-    gate = await gateCommand({ project, ...(execution ? { execution } : {}), cwd, tree, argv, display: redactText(script), ...(taskId ? { taskId } : {}), path: "dc-shell", taskResolved: true });
+    // The guarded zsh runs the command: its end gives a lease back (EXIT trap → `hook dc-shell end`).
+    gate = await gateCommand({ project, ...(execution ? { execution } : {}), cwd, tree, argv, display: redactText(script), ...(taskId ? { taskId } : {}), path: "dc-shell", taskResolved: true, holderPid: process.ppid });
   } finally {
     capture.restore();
   }
@@ -291,7 +353,9 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
   if (!gate.proceed) {
     return { exitCode: DC_GUARD_STOP, stdout: capture.text().trim() };
   }
-  if (!taskId) return { exitCode: 0 };
+  const leaseHolder = gate.leases?.length ? process.ppid : undefined;
+  const leaseToken = () => ({ exitCode: 0, stdout: `track:${Buffer.from(JSON.stringify({ project, leaseHolder, startedAt: Date.now() })).toString("base64url")}` });
+  if (!taskId) return leaseHolder ? leaseToken() : { exitCode: 0 };
   const transport = shellAttribution(env).transport;
   // Rate-limited like `agent heartbeat`, from the ledger tail already read (no full fold).
   if (!remote?.lastActivityAt || Date.now() - Date.parse(remote.lastActivityAt) >= HEARTBEAT_MIN_INTERVAL_MS) {
@@ -299,10 +363,10 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
     await recordActivity(project, taskId, { kind: "heartbeat", transport }, { folded: emptyFolded() }).catch(() => undefined);
   }
   const kind = dcCheckKind(script);
-  if (!kind) return { exitCode: 0 };
+  if (!kind) return leaseHolder ? leaseToken() : { exitCode: 0 };
   const runId = await recordManagedRunStart(project, taskId, "check", gate.command);
-  if (!runId) return { exitCode: 0 };
-  const token = Buffer.from(JSON.stringify({ project, taskId, runId, kind, startedAt: Date.now(), ...(execution ? { worktree: execution.absPath } : {}) })).toString("base64url");
+  if (!runId) return leaseHolder ? leaseToken() : { exitCode: 0 };
+  const token = Buffer.from(JSON.stringify({ project, taskId, runId, kind, startedAt: Date.now(), ...(execution ? { worktree: execution.absPath } : {}), ...(leaseHolder ? { leaseHolder } : {}) })).toString("base64url");
   return { exitCode: 0, stdout: `track:${token}` };
 }
 
@@ -345,13 +409,15 @@ export async function dcShellEnd(env: NodeJS.ProcessEnv = process.env): Promise<
   const exitText = env.DEV_GUARD_DC_EXIT;
   const script = env.DEV_GUARD_DC_COMMAND ?? "";
   if (!token) return;
-  let run: { project: string; taskId: string; runId: string; kind: ValidationEvidenceKind; startedAt: number; worktree?: string };
+  let run: { project: string; taskId?: string; runId?: string; kind?: ValidationEvidenceKind; startedAt: number; worktree?: string; leaseHolder?: number };
   try {
     run = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
   } catch {
     return;
   }
   const exitCode = exitText !== undefined && /^\d+$/.test(exitText) ? Number(exitText) : undefined;
+  if (run.leaseHolder) await releaseLeasesOfHolder(run.project, run.leaseHolder, { reason: "RUN_ENDED", ...(exitCode !== undefined ? { exitCode } : {}) }).catch(() => undefined);
+  if (!run.taskId || !run.runId || !run.kind) return;
   await recordManagedRunEnd(run.project, run.taskId, run.runId, exitCode);
   const completedAt = new Date();
   const command = redactText(script || "(desktop commander command)");

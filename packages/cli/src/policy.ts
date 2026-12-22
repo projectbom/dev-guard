@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PolicyMode, PolicyVerdict } from "./agent-governance.js";
+import { listLinkedWorktrees } from "./execution-worktree.js";
 
 /**
  * Execution policy for DevGuard's managed execution path (`dev-guard agent
@@ -154,6 +155,12 @@ export interface ClassifyContext {
   /** Test seam / override: the current branch in `cwd`. */
   currentBranch?: () => Promise<string | undefined>;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Real paths of the same project's other trees (its main tree and linked
+   * worktrees): a write there stays inside the project, e.g. an agent in a
+   * Codex worktree writing the main tree's `.local/`.
+   */
+  projectTrees?: readonly string[];
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
@@ -178,7 +185,7 @@ export async function classifyCommand(argv: readonly string[], context: Classify
   return out;
 }
 
-async function classifyArgv(argvIn: string[], context: ClassifyContext, out: Classification, depth: number, cwd: string, inheritedProduction = false): Promise<void> {
+async function classifyArgv(argvIn: string[], context: ClassifyContext, out: Classification, depth: number, cwd: string, inheritedProduction = false, stdin?: string): Promise<void> {
   if (depth > MAX_DEPTH) {
     out.actions.push({ action: "UNVERIFIABLE", because: "nested too deeply to follow" });
     return;
@@ -234,6 +241,11 @@ async function classifyArgv(argvIn: string[], context: ClassifyContext, out: Cla
       await classifyScriptFile(resolve(cwd, file), context, out, depth, cwd, productionContext);
       return;
     }
+    // `bash <<'SH' … SH`: the here-document is the script; it is classified like `-c` text.
+    if (stdin !== undefined) {
+      await classifyScript(stdin, context, out, depth + 1, cwd, `${program} here-document`, productionContext);
+      return;
+    }
     out.actions.push({ action: "UNVERIFIABLE", because: `interactive ${program}` });
     return;
   }
@@ -242,6 +254,11 @@ async function classifyArgv(argvIn: string[], context: ClassifyContext, out: Cla
     return;
   }
   const evalFlags = EVAL_FLAGS[program];
+  // An interpreter fed a here-document as its program (`python3 - <<'PY'`, or no script argument).
+  if (evalFlags && stdin !== undefined && (args.includes("-") || !args.some((arg) => !arg.startsWith("-")))) {
+    out.actions.push({ action: "UNVERIFIABLE", because: `${program} runs inline code` });
+    return;
+  }
   if (evalFlags && args.some((arg) => evalFlags.includes(arg))) {
     out.actions.push({ action: "UNVERIFIABLE", because: `${program} runs inline code` });
     return;
@@ -370,7 +387,7 @@ export async function classifyScript(script: string, context: ClassifyContext, o
       if (target && !target.includes("$")) workingDir = resolve(workingDir, target.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
       continue;
     }
-    await classifyArgv(command.words, context, out, depth, workingDir, production);
+    await classifyArgv(command.words, context, out, depth, workingDir, production, command.stdin);
     for (const redirect of command.writes) await checkPaths([redirect], context, out, workingDir, "redirect");
   }
 }
@@ -386,42 +403,167 @@ function rewritesPackageScripts(command: { words: string[]; writes: string[] }):
 // --- shell parsing --------------------------------------------------------------
 
 export interface ParsedShell {
-  commands: Array<{ words: string[]; writes: string[] }>;
+  /** `stdin`: a here-document / here-string body fed to the command (data, never parsed as commands here). */
+  commands: Array<{ words: string[]; writes: string[]; stdin?: string }>;
   /** Constructs whose text is only known at run time. */
   dynamic: string[];
 }
 
+/** Commands whose arguments may come from a command substitution without making the line run-time-dependent. */
+const SUBSTITUTION_SAFE_CONSUMERS = new Set(["test", "[", "[["]);
+
 /**
  * A small POSIX-shell word splitter: quotes, escapes, `;` `&&` `||` `|` `&`
- * and newlines separate commands; `>`/`>>` targets are collected. Command
- * substitution, process substitution, here-documents, `eval` and variables
- * in command position are reported in `dynamic`, never expanded.
+ * and newlines separate commands; `>`/`>>` targets are collected.
+ *
+ * Static facts are followed, run-time ones are reported in `dynamic`:
+ * - a here-document's body is the command's stdin (`stdin`), never parsed as
+ *   commands; with an unquoted delimiter and `$`/backticks in it, it is
+ *   "here-document with expansion";
+ * - `NAME=value` with a literal value, assigned earlier in the same text,
+ *   is substituted into later `$NAME` / `${NAME}` (outside single quotes);
+ * - the commands inside `$(…)` / backticks are parsed and returned as
+ *   commands; the substitution itself is "command substitution" unless it
+ *   only feeds `test`/`[`/`[[` or a variable assignment (whose variable is
+ *   then unknown);
+ * - process substitution, `eval`/`source` and a variable in command position
+ *   stay run-time constructs.
  */
-export function parseShell(script: string): ParsedShell {
+export function parseShell(script: string, inherited?: Map<string, string>): ParsedShell {
   const commands: ParsedShell["commands"] = [];
   const dynamic = new Set<string>();
+  const vars = new Map(inherited ?? []);
   let words: string[] = [];
   let writes: string[] = [];
   let word = "";
   let inWord = false;
+  /** The current word holds an unresolved `$…` or a substitution. */
+  let wordUnresolved = false;
+  let wordSubstituted = false;
+  let commandSubstituted = false;
+  let commandSubstitutionAsCommand = false;
+  let assignmentValues: Array<{ name: string; value: string; known: boolean }> = [];
   let pendingRedirect = false;
+  let pendingHereString = false;
+  let nested: ParsedShell["commands"] = [];
+  let heredocs: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean }> = [];
+  const awaitingBodies: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean; command: ParsedShell["commands"][number] | undefined }> = [];
+  let lastStdin: string | undefined;
   const pushWord = () => {
     if (!inWord) return;
-    if (pendingRedirect) {
+    if (pendingHereString) {
+      lastStdin = word;
+      pendingHereString = false;
+    } else if (pendingRedirect) {
       writes.push(word);
       pendingRedirect = false;
     } else {
-      if (words.length === 0 && /^\$/.test(word)) dynamic.add("variable as command");
+      if (words.length === 0 && /^\$/.test(word) && !wordSubstituted) dynamic.add("variable as command");
+      if (words.length === 0 && wordSubstituted) commandSubstitutionAsCommand = true;
+      const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(word);
+      if (assignment && (words.length === 0 || words.every((entry) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(entry)) || ["export", "local", "readonly", "declare"].includes(words[0]))) {
+        assignmentValues.push({ name: assignment[1], value: assignment[2], known: !wordUnresolved && !wordSubstituted });
+      } else if (wordSubstituted) {
+        commandSubstituted = true;
+      }
       words.push(word);
     }
     word = "";
     inWord = false;
+    wordUnresolved = false;
+    wordSubstituted = false;
   };
   const endCommand = () => {
     pushWord();
-    if (words.length || writes.length) commands.push({ words, writes });
+    const head = words[0];
+    const assignmentOnly = words.length > 0 && words.every((entry, index) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(entry) || (index === 0 && ["export", "local", "readonly", "declare"].includes(entry)));
+    if (assignmentOnly) {
+      for (const entry of assignmentValues) {
+        if (entry.known) vars.set(entry.name, entry.value);
+        else vars.delete(entry.name);
+      }
+    }
+    if (commandSubstitutionAsCommand) dynamic.add("command substitution");
+    else if (commandSubstituted && !assignmentOnly && !SUBSTITUTION_SAFE_CONSUMERS.has(head ?? "")) dynamic.add("command substitution");
+    let command: ParsedShell["commands"][number] | undefined;
+    if (words.length || writes.length || lastStdin !== undefined) {
+      command = { words, writes, ...(lastStdin !== undefined ? { stdin: lastStdin } : {}) };
+      commands.push(command);
+    }
+    for (const doc of heredocs) awaitingBodies.push({ ...doc, command });
+    commands.push(...nested);
+    nested = [];
+    heredocs = [];
+    lastStdin = undefined;
     words = [];
     writes = [];
+    commandSubstituted = false;
+    commandSubstitutionAsCommand = false;
+    assignmentValues = [];
+  };
+  /** `$NAME` / `${NAME}` at `index`: the known value (substituted) or the literal text (left for later checks). */
+  const variableAt = (index: number): { text: string; length: number; known: boolean } | undefined => {
+    const braced = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(script.slice(index, index + 260));
+    const plain = braced ? undefined : /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(script.slice(index, index + 260));
+    const match = braced ?? plain;
+    if (!match) return undefined;
+    const value = vars.get(match[1]);
+    return value !== undefined ? { text: value, length: match[0].length, known: true } : { text: match[0], length: match[0].length, known: false };
+  };
+  /** End of a `$( … )` starting at `open` (the index of `(`): balanced, quote-aware. */
+  const substitutionEnd = (open: number): number => {
+    let depth = 0;
+    for (let cursor = open; cursor < script.length; cursor += 1) {
+      const char = script[cursor];
+      if (char === "\\") {
+        cursor += 1;
+        continue;
+      }
+      if (char === "'") {
+        const close = script.indexOf("'", cursor + 1);
+        if (close === -1) return script.length;
+        cursor = close;
+        continue;
+      }
+      if (char === "(") depth += 1;
+      if (char === ")") {
+        depth -= 1;
+        if (depth === 0) return cursor;
+      }
+    }
+    return script.length;
+  };
+  const substitute = (inner: string, raw: string) => {
+    const parsed = parseShell(inner, vars);
+    nested.push(...parsed.commands);
+    for (const entry of parsed.dynamic) dynamic.add(entry);
+    word += raw;
+    inWord = true;
+    wordSubstituted = true;
+  };
+  const consumeHereDocBodies = (from: number): number => {
+    let cursor = from;
+    while (awaitingBodies.length) {
+      const doc = awaitingBodies.shift()!;
+      const lines: string[] = [];
+      let closed = false;
+      while (cursor < script.length) {
+        const lineEnd = script.indexOf("\n", cursor);
+        const raw = script.slice(cursor, lineEnd === -1 ? script.length : lineEnd);
+        cursor = lineEnd === -1 ? script.length : lineEnd + 1;
+        const line = doc.stripTabs ? raw.replace(/^\t+/, "") : raw;
+        if (line === doc.delimiter) {
+          closed = true;
+          break;
+        }
+        lines.push(line);
+      }
+      const body = lines.join("\n");
+      if (!closed) dynamic.add("unterminated here-document");
+      if (!doc.quoted && /\$|`/.test(body)) dynamic.add("here-document with expansion");
+      if (doc.command) doc.command.stdin = body;
+    }
+    return cursor;
   };
   for (let index = 0; index < script.length; index += 1) {
     const char = script[index];
@@ -452,7 +594,33 @@ export function parseShell(script: string): ParsedShell {
           end += 2;
           continue;
         }
-        if (script[end] === "`" || (script[end] === "$" && script[end + 1] === "(")) dynamic.add("command substitution");
+        if (script[end] === "$" && script[end + 1] === "(") {
+          const close = substitutionEnd(end + 1);
+          word += value;
+          value = "";
+          substitute(script.slice(end + 2, close), script.slice(end, close + 1));
+          end = close + 1;
+          continue;
+        }
+        if (script[end] === "`") {
+          const close = script.indexOf("`", end + 1);
+          const stop = close === -1 ? script.length : close;
+          word += value;
+          value = "";
+          substitute(script.slice(end + 1, stop), script.slice(end, stop + 1));
+          end = stop + 1;
+          continue;
+        }
+        if (script[end] === "$") {
+          const variable = variableAt(end);
+          if (variable) {
+            value += variable.text;
+            if (!variable.known) wordUnresolved = true;
+            end += variable.length;
+            continue;
+          }
+          if (script[end + 1] === "{") wordUnresolved = true;
+        }
         value += script[end];
         end += 1;
       }
@@ -461,10 +629,69 @@ export function parseShell(script: string): ParsedShell {
       index = end;
       continue;
     }
-    if (char === "`" || (char === "$" && next === "(")) dynamic.add("command substitution");
+    if (char === "$" && next === "(" && script[index + 2] !== "(") {
+      const close = substitutionEnd(index + 1);
+      substitute(script.slice(index + 2, close), script.slice(index, close + 1));
+      index = close;
+      continue;
+    }
+    if (char === "`") {
+      const close = script.indexOf("`", index + 1);
+      const stop = close === -1 ? script.length : close;
+      substitute(script.slice(index + 1, stop), script.slice(index, stop + 1));
+      index = stop;
+      continue;
+    }
+    if (char === "$") {
+      const variable = variableAt(index);
+      if (variable) {
+        word += variable.text;
+        inWord = true;
+        if (!variable.known) wordUnresolved = true;
+        index += variable.length - 1;
+        continue;
+      }
+      if (next === "{" || next === "(") wordUnresolved = true;
+    }
     if ((char === "<" || char === ">") && next === "(") dynamic.add("process substitution");
     if (char === "<" && next === "<") {
-      dynamic.add("here-document");
+      pushWord();
+      if (script[index + 2] === "<") {
+        // Here-string: the next word is stdin data.
+        pendingHereString = true;
+        index += 2;
+        while (script[index + 1] === " ") index += 1;
+        continue;
+      }
+      // Here-document: read the delimiter word; the body starts after this line.
+      let cursor = index + 2;
+      const stripTabs = script[cursor] === "-";
+      if (stripTabs) cursor += 1;
+      while (script[cursor] === " " || script[cursor] === "\t") cursor += 1;
+      let delimiter = "";
+      let quoted = false;
+      while (cursor < script.length && !/[\s;&|<>()]/.test(script[cursor])) {
+        const part = script[cursor];
+        if (part === "'" || part === "\"") {
+          const close = script.indexOf(part, cursor + 1);
+          delimiter += script.slice(cursor + 1, close === -1 ? undefined : close);
+          quoted = true;
+          cursor = close === -1 ? script.length : close + 1;
+          continue;
+        }
+        if (part === "\\") {
+          quoted = true;
+          delimiter += script[cursor + 1] ?? "";
+          cursor += 2;
+          continue;
+        }
+        delimiter += part;
+        cursor += 1;
+      }
+      if (!delimiter) dynamic.add("here-document");
+      else heredocs.push({ delimiter, quoted, stripTabs });
+      index = cursor - 1;
+      continue;
     }
     if (char === "#" && !inWord) {
       const end = script.indexOf("\n", index);
@@ -482,6 +709,7 @@ export function parseShell(script: string): ParsedShell {
     if (char === "\n" || char === ";" || char === "&" || char === "|" || char === "(" || char === ")" || groupBrace) {
       endCommand();
       if ((char === "&" && next === "&") || (char === "|" && (next === "|" || next === "&")) || (char === ";" && next === ";")) index += 1;
+      if (char === "\n" && awaitingBodies.length) index = consumeHereDocBodies(index + 1) - 1;
       continue;
     }
     if (char === ">" || char === "<") {
@@ -519,11 +747,12 @@ export function parseShell(script: string): ParsedShell {
     inWord = true;
   }
   endCommand();
+  if (awaitingBodies.length) consumeHereDocBodies(script.length);
   for (const command of commands) {
     const head = command.words[0];
     if (head === "eval" || head === "source" || head === ".") dynamic.add(head);
   }
-  return { commands: commands.map((command) => ({ words: command.words.filter((entry) => entry !== "then" && entry !== "do" && entry !== "else"), writes: command.writes })).map((command) => ({ ...command, words: stripKeywords(command.words) })), dynamic: [...dynamic] };
+  return { commands: commands.map((command) => ({ ...command, words: stripKeywords(command.words.filter((entry) => entry !== "then" && entry !== "do" && entry !== "else")) })), dynamic: [...dynamic] };
 }
 
 const SHELL_KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "!", "{", "}", "function"]);
@@ -539,6 +768,10 @@ function stripKeywords(words: string[]): string[] {
 async function classifyPackageManager(program: string, args: string[], context: ClassifyContext, out: Classification, depth: number, cwd: string, productionContext: boolean): Promise<void> {
   let rest = [...args];
   let dir = cwd;
+  /** Filter/recursive notes: they matter only when a package script runs (not for `exec`/`dlx`, whose command is known). */
+  const selection: Classification["actions"] = [];
+  /** `--filter <name>` values; undefined once a selection cannot be resolved to packages (globs, -r, workspaces). */
+  let filters: string[] | undefined = [];
   // --filter / -C / --prefix / --dir change where the script is looked up.
   while (rest.length && rest[0].startsWith("-")) {
     const flag = rest[0];
@@ -549,18 +782,30 @@ async function classifyPackageManager(program: string, args: string[], context: 
     }
     if (flag === "--filter" || flag === "-F" || flag === "--workspace" || flag === "-w") {
       // A workspace filter: the scripts of other packages are not followed.
-      out.actions.push({ action: "UNVERIFIABLE", because: `${program} ${flag}: scripts of the selected packages are not followed` });
+      selection.push({ action: "UNVERIFIABLE", because: `${program} ${flag}: scripts of the selected packages are not followed` });
+      if (program === "pnpm" && (flag === "--filter" || flag === "-F") && rest[1] && filters) filters.push(rest[1]);
+      else filters = undefined;
       rest = rest.slice(flag === "-w" ? 1 : 2);
       continue;
     }
     if (flag === "-r" || flag === "--recursive" || flag === "-ws" || flag === "--workspaces") {
-      out.actions.push({ action: "UNVERIFIABLE", because: `${program} ${flag}: scripts of every package are not followed` });
+      selection.push({ action: "UNVERIFIABLE", because: `${program} ${flag}: scripts of every package are not followed` });
+      filters = undefined;
       rest = rest.slice(1);
       continue;
     }
     rest = rest.slice(1);
   }
   const sub = rest[0];
+  if (sub !== "exec" && sub !== "dlx" && selection.length) {
+    // `pnpm --filter <exact name> <script>`: that package's own script is followed.
+    const packages = filters?.length ? await filteredPackageDirs(dir, filters) : undefined;
+    if (packages) {
+      for (const packageDir of packages) await classifyPackageManager(program, rest, context, out, depth + 1, packageDir, productionContext);
+      return;
+    }
+    out.actions.push(...selection);
+  }
   if (!sub) return;
   if (sub === "publish" || (program === "yarn" && sub === "npm" && rest[1] === "publish")) {
     out.actions.push({ action: "PACKAGE_PUBLISH", target: "package registry", because: `${program} publish` });
@@ -590,6 +835,46 @@ async function classifyPackageManager(program: string, args: string[], context: 
     out.resolved.push(`script:${relative(context.treeRoot, pkgPath)}#${name}:${hash(scripts[name])}`);
     await classifyScript(scripts[name], context, out, depth + 1, dir, `${program} script "${name}"`, productionContext);
   }
+}
+
+/**
+ * The directories of the workspace packages `pnpm --filter` selects, when
+ * every filter is an exact package name (or the unique `@scope/name` for
+ * `name`); undefined for anything else (globs, paths, `...`, `!`, unknown names).
+ */
+async function filteredPackageDirs(cwd: string, filters: readonly string[]): Promise<string[] | undefined> {
+  if (!filters.every((filter) => /^@?[A-Za-z0-9][\w.-]*(?:\/[\w.-]+)?$/.test(filter))) return undefined;
+  let root = cwd;
+  let manifest: string | undefined;
+  for (let hops = 0; hops < 12; hops += 1) {
+    manifest = await readFile(join(root, "pnpm-workspace.yaml"), "utf8").catch(() => undefined);
+    if (manifest !== undefined || dirname(root) === root) break;
+    root = dirname(root);
+  }
+  if (manifest === undefined) return undefined;
+  const patterns = [...manifest.matchAll(/^\s*-\s*['"]?([^'"#\n]+?)['"]?\s*$/gm)].map((match) => match[1].trim()).filter((pattern) => !pattern.startsWith("!"));
+  const dirs: string[] = [];
+  for (const pattern of patterns) {
+    if (/^[\w.@-]+(?:\/[\w.@-]+)*\/\*$/.test(pattern)) {
+      const parent = join(root, pattern.slice(0, -2));
+      for (const entry of await readdir(parent, { withFileTypes: true }).catch(() => [])) if (entry.isDirectory()) dirs.push(join(parent, entry.name));
+    } else if (/^[\w.@-]+(?:\/[\w.@-]+)*$/.test(pattern)) dirs.push(join(root, pattern));
+    else return undefined; // `**`, braces: not resolved here
+  }
+  const names = new Map<string, string>();
+  for (const packageDir of dirs) {
+    const name = await readFile(join(packageDir, "package.json"), "utf8").then((text) => (JSON.parse(text) as { name?: unknown }).name).catch(() => undefined);
+    if (typeof name === "string") names.set(name, packageDir);
+  }
+  const selected: string[] = [];
+  for (const filter of filters) {
+    const exact = names.get(filter);
+    const scoped = exact ? [] : [...names.keys()].filter((name) => name.endsWith(`/${filter}`));
+    const found = exact ?? (scoped.length === 1 ? names.get(scoped[0]) : undefined);
+    if (!found) return undefined;
+    selected.push(found);
+  }
+  return [...new Set(selected)];
 }
 
 async function classifyGit(args: string[], context: ClassifyContext, out: Classification, cwd: string): Promise<void> {
@@ -714,7 +999,7 @@ async function checkPaths(paths: readonly string[], context: ClassifyContext, ou
   // A temp directory is writable, unless the project itself lives in it
   // (then "temp" would include everything around the project).
   const temps = (await tempRoots()).filter((root) => !isInside(root, context.treeRoot));
-  const allowed = [context.treeRoot, ...temps, ...context.policy.writableOutside];
+  const allowed = [context.treeRoot, ...(context.projectTrees ?? []), ...temps, ...context.policy.writableOutside];
   for (const raw of paths) {
     if (!raw || raw === "-" || raw === "/dev/null" || raw === "/dev/stdout" || raw === "/dev/stderr") continue;
     if (raw.includes("$")) {
@@ -725,6 +1010,14 @@ async function checkPaths(paths: readonly string[], context: ClassifyContext, ou
     const real = await realPathOfNearest(resolve(cwd, expanded));
     if (!allowed.some((root) => isInside(root, real))) out.actions.push({ action: "OUTSIDE_PROJECT_WRITE", target: real, because: `${label} outside the project` });
   }
+}
+
+/** The project's main tree and every linked worktree that exists (Git's own records; a few file reads). */
+async function projectTreesOf(projectRoot: string): Promise<string[]> {
+  const main = await realpath(projectRoot).catch(() => undefined);
+  if (!main) return [];
+  const linked = await listLinkedWorktrees(main).catch(() => []);
+  return [main, ...linked.map((entry) => entry.absPath)];
 }
 
 let tempRootsCache: string[] | undefined;
@@ -980,7 +1273,8 @@ export interface EvaluateInput {
 }
 
 export async function evaluateCommand(input: EvaluateInput): Promise<PolicyEvaluation> {
-  const classification = await classifyCommand(input.argv, { treeRoot: input.treeRoot, cwd: input.cwd, policy: input.policy, ...(input.currentBranch ? { currentBranch: input.currentBranch } : {}), ...(input.env ? { env: input.env } : {}) });
+  const projectTrees = await projectTreesOf(input.projectRoot);
+  const classification = await classifyCommand(input.argv, { treeRoot: input.treeRoot, cwd: input.cwd, policy: input.policy, ...(projectTrees.length ? { projectTrees } : {}), ...(input.currentBranch ? { currentBranch: input.currentBranch } : {}), ...(input.env ? { env: input.env } : {}) });
   const actions = [...classification.actions];
   const { policy } = input;
   if (policy.mode === "strict") {

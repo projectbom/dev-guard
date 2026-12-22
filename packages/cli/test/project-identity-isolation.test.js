@@ -157,9 +157,11 @@ test("dcCommandTargets: every top-level cd is followed; unfollowable changes are
   assert.deepEqual(t("git commit -m 'cd into it' && echo \"cd /x\""), { directories: ["/start"] }, "quoted text is not a cd");
   assert.deepEqual(t("cd $X && rm -rf y"), { directories: [], dynamic: "cd $X" });
   assert.deepEqual(t("cd $X && rm -rf y", { X: "/b" }), { directories: [], dynamic: "cd $X", reached: ["/b"] }, "an exported variable's target is involved");
-  assert.deepEqual(t("(cd /b && vercel deploy)").reached, ["/b"], "a subshell cd's literal target is involved");
+  assert.deepEqual(t("(cd /b && vercel deploy)"), { directories: ["/b"] }, "a literal cd scoped to a subshell is followed, the shell stays put");
+  assert.deepEqual(t("cd /a; v=$(cd /a/w && git rev-parse HEAD); echo $v"), { directories: ["/a", "/a/w"] });
+  assert.deepEqual(t("(cd $X && vercel deploy)").dynamic, "(cd $X && vercel deploy)", "a scoped cd that cannot be followed stays unfollowable");
+  assert.deepEqual(t("cd /a && cat > x.py <<'PY'\ncd /elsewhere\nimport os\nPY\npython3 x.py"), { directories: ["/a"] }, "a here-document body is data, not commands");
   assert.deepEqual(t("cd - && ls").dynamic, "cd -");
-  assert.equal(t("(cd /b && vercel deploy)").dynamic, "(cd /b");
   assert.equal(t("pushd /b && vercel deploy").dynamic, "pushd /b");
   assert.equal(t("ls | cd /b").dynamic, "ls | cd /b");
   assert.equal(t("if cd /b; then ls; fi").dynamic, "if cd /b");
@@ -272,14 +274,19 @@ test("DC shell: a script that spans projects, or changes directory unfollowably,
   const dynamic = await dcShell(w, w.b, 'cd "$TARGET" && vercel deploy --prod', { TARGET: w.a });
   assert.equal(dynamic.code, 3, "started in a guard project, cd to an unknown place: stopped");
   assert.equal(lastJson(dynamic.stdout).refused, "ambiguous_project");
-  const subshell = await dcShell(w, w.a, `(cd ${w.b} && vercel deploy --prod)`);
-  assert.equal(subshell.code, 3, "subshell cd into B from A: B is involved");
   const viaVariable = await dcShell(w, w.a, 'cd "$TARGET" && vercel deploy --prod', { TARGET: w.b });
   assert.equal(viaVariable.code, 3, "started in A (observe), cd to an exported B path: B is involved");
 
   assert.equal(existsSync(w.ranMarker), false, "nothing ran");
   assert.equal(await sha(join(w.a, devguardPaths.projectEvents)), before.a, "nothing recorded in A");
   assert.equal(await sha(join(w.b, devguardPaths.projectEvents)), before.b, "nothing recorded in B");
+
+  // A literal cd scoped to a subshell is followed: the deploy runs in B, so B's policy (guard) decides — and records it in B.
+  const subshell = await dcShell(w, w.a, `(cd ${w.b} && vercel deploy --prod)`);
+  assert.equal(subshell.code, 3, "subshell cd into B from A: B's guard policy holds it");
+  assert.equal(lastJson(subshell.stdout).refused, "approval_required");
+  assert.equal(existsSync(w.ranMarker), false, "still nothing ran");
+  assert.equal(await sha(join(w.a, devguardPaths.projectEvents)), before.a, "nothing recorded in A");
 
   // Only observe projects involved: it runs, recorded in no project (never in the wrong one).
   const c = await gitProject(join(w.parent, "project-c"), { mode: "observe" });

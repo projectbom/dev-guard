@@ -3,6 +3,7 @@ import { access, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { devguardPaths } from "./paths.js";
+import { releaseLeasesOfHolder } from "./resource-leases.js";
 import { projectPrivacyOptions, redactSensitive } from "./privacy.js";
 import { agentGitActivity, readGitObserverAssessment } from "./git-activity-status.js";
 import type { UntaskedWorktreeWork } from "./git-attribution.js";
@@ -13,6 +14,7 @@ import {
   readRuntimeState,
   recordQAExecutionResult,
   recordTaskOutcome,
+  finishParallelTask,
   resolveCurrentTaskState,
   threadStateForAgent,
   toAgentContextPayload,
@@ -23,6 +25,7 @@ import {
   type ValidationEvidenceKind
 } from "./runtime-state.js";
 import { identityFromShellEnv, toOwner, type ObservedThreadIdentity } from "./thread-ownership.js";
+import { listParallelTasks, readParallelTask, writeParallelTask, type ParallelTaskState } from "./parallel-tasks.js";
 import { ExecutionContextError, executionLabel, locateExecutionWorktree, resolveExecutionContext, sameExecution, type ExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
 import type { AgentAttribution } from "./agent-governance.js";
 import { shellAttribution } from "./agent-sessions.js";
@@ -77,6 +80,8 @@ export interface StartAgentTaskInput {
   agent?: AgentAttribution;
   /** Remote MCP: no Stop hook — closed only by the agent's explicit finish. */
   finishByAgent?: boolean;
+  /** Start (or continue, with laneId) a parallel task beside the current one (parallel-tasks.ts). */
+  parallel?: { readOnly?: boolean; laneId?: string };
   /** Test seam. */
   now?: number;
 }
@@ -116,7 +121,15 @@ export const START_RETRY_WINDOW_MS = 10 * 60_000;
 
 export async function startAgentTask(input: StartAgentTaskInput): Promise<StartAgentTaskResult> {
   const runtime = await readRuntimeState(input.root);
-  const decision = await decideAgentStart(input.root, runtime, input);
+  // A parallel task does not relate to the current task at all: it is new,
+  // or the continuation of its own lane.
+  const decision: StartDecision = input.parallel
+    ? { transition: input.parallel.laneId ? "continued" : "new", task: redactSensitive(input.task.trim(), projectPrivacyOptions(input.root)), explicitInputs: input.explicitInputs, continueCurrentTask: Boolean(input.parallel.laneId) }
+    : await decideAgentStart(input.root, runtime, input);
+  // An agent-finished task of another agent that is still active is not
+  // abandoned when a different agent's start takes the current slot: it
+  // moves beside it as a parallel task, keeping its id, baseline and checks.
+  const parked = !input.parallel && decision.transition === "replaced-open" ? await parkDisplacedTask(input.root, runtime, input) : undefined;
   const result = await prepareTaskContext({
     root: input.root,
     task: decision.task,
@@ -127,7 +140,8 @@ export async function startAgentTask(input: StartAgentTaskInput): Promise<StartA
     observeCodexOwner: input.observeCodexOwner ?? false,
     ...(input.channel === "cli-adapter" || input.finishByAgent ? { finishBy: "agent" as const } : {}),
     ...(input.execution ? { execution: input.execution } : {}),
-    ...(input.agent ? { agent: input.agent } : {})
+    ...(input.agent ? { agent: input.agent } : {}),
+    ...(input.parallel ? { parallel: input.parallel } : {})
   });
   // The user explicitly asked to continue an open task from here: this agent
   // now carries it. An identifiable caller already became the owner
@@ -193,8 +207,55 @@ export async function startAgentTask(input: StartAgentTaskInput): Promise<StartA
       previousTask: { taskId: previous.taskId, ...(previous.closedAt ? { closedAt: previous.closedAt } : {}), ...(previous.outcome ? { outcome: previous.outcome } : {}), ...(previous.worktreeKey ? { worktree: previous.worktreePath ?? previous.worktreeKey } : {}) }
     };
   }
+  if (parked) {
+    payload.lifecycle = {
+      transition: "replaced-open",
+      note: "Another agent's task was active in this project: it was moved beside this one as a parallel task (not left unfinished). Its agent keeps working on it by its task id.",
+      parallelTask: parked
+    };
+  }
+  if (input.parallel) return { result, payload, decision, taskId: result.taskId };
   const after = await readRuntimeState(input.root);
   return { result, payload, decision, taskId: after.sessionId };
+}
+
+/**
+ * Moves the current task into a parallel lane before another agent's start
+ * replaces it, instead of leaving it unfinished — when that task is still
+ * active and provably another agent's: an agent-finished task
+ * (`finishBy: "agent"`) of a different attributed agent, or a task whose
+ * observed owner thread differs from the observed caller (two Codex
+ * threads in one project). Its id, baseline and checks are kept; its agent
+ * goes on by task id (a hook-finished one is closed by its own thread's
+ * Stop hook). In the same working tree it is marked sharedTree.
+ */
+async function parkDisplacedTask(root: string, runtime: RuntimeState, input: StartAgentTaskInput): Promise<{ taskId: string; task: string; worktree?: string; sharedTree?: boolean } | undefined> {
+  const task = runtime.currentTask;
+  const taskId = runtime.sessionId;
+  if (!task || !taskId) return undefined;
+  if ((await resolveCurrentTaskState(root, runtime)).open === undefined) return undefined;
+  const callerOwner = input.caller ? toOwner(input.caller) : undefined;
+  const sameThread = Boolean(task.owner && callerOwner && task.owner.provider === callerOwner.provider && task.owner.threadIdHash === callerOwner.threadIdHash);
+  if (sameThread) return undefined;
+  const differentThread = Boolean(task.owner && callerOwner);
+  if (task.finishBy !== "agent" && !differentThread) return undefined;
+  const { buildAgentOverview } = await import("./agent-gateway.js");
+  const overview = await buildAgentOverview(root, { includeDesktopCommander: false }).catch(() => undefined);
+  const session = overview?.sessions.find((entry) => entry.taskId === taskId);
+  if (!session || !["RUNNING", "VALIDATING", "WAITING_APPROVAL"].includes(session.status)) return undefined;
+  if (!differentThread && input.agent) {
+    if (sameAgent(session.agent, input.agent)) return undefined;
+    // The agent last active on the task (its `agent run|exec|heartbeat`)
+    // carries it, whatever channel started it: then it is this agent's own.
+    const { readFolded } = await import("./governance.js");
+    const last = ((await readFolded(root).catch(() => undefined))?.agents?.activity ?? []).filter((entry) => entry.taskId === taskId).at(-1);
+    if (input.agent.transport !== "unknown" && last?.transport === input.agent.transport) return undefined;
+  }
+  const qaResults = Object.fromEntries(Object.entries(runtime.qaResults ?? {}).filter(([, entry]) => entry.sessionId === taskId));
+  const sharedTree = sameExecution(task.execution, input.execution);
+  const now = new Date().toISOString();
+  await writeParallelTask(root, { version: 1, sessionId: taskId, currentTask: task, qaResults, ...(sharedTree ? { sharedTree: true } : {}), ...(session.agent ? { agent: session.agent } : {}), startedAt: task.createdAt, lastSeenAt: now });
+  return { taskId, task: truncate(task.text, 160), ...(task.execution ? { worktree: task.execution.path } : {}), ...(sharedTree ? { sharedTree: true } : {}) };
 }
 
 /** How a start relates to the task already open (see StartTransition). Never compares text except for a retry before any record. */
@@ -380,17 +441,57 @@ async function runAgentStart(root: string, args: string[]): Promise<void> {
   const { projectRoot: project, execution } = await resolveAdapterContext(flags.values.get("project")?.at(-1) ?? root);
   const caller = identityFromShellEnv(process.env);
   const agent = shellAttribution(process.env, { provider: flags.values.get("agent-provider")?.at(-1), client: flags.values.get("client")?.at(-1) });
+  const readOnly = flags.booleans.has("read-only");
+  const requestedTaskId = flags.values.get("task-id")?.at(-1)?.trim() || undefined;
+
+  // Reconnect: `--continue --task-id <parallel task>` resumes that same task
+  // (same id, same baseline, same checks) after a dropped connection or a
+  // context reset — from its own working tree only.
+  if (requestedTaskId && flags.booleans.has("continue")) {
+    const lane = await readParallelTask(project, requestedTaskId);
+    if (lane) {
+      if (!sameExecution(lane.currentTask.execution, execution)) {
+        throw new LifecycleRefusal(
+          `The parallel task ${requestedTaskId} works in ${executionLabel(lane.currentTask.execution)}, not in ${executionLabel(execution)}. Nothing was recorded.`,
+          "Continue it from its own working tree.",
+          { refused: "open_task_in_other_worktree", taskId: requestedTaskId, openTaskWorktree: lane.currentTask.execution?.path ?? "." }
+        );
+      }
+      const started = await startAgentTask({ root: project, task, explicitInputs: flags.values.get("input"), continueCurrentTask: true, caller, channel: "cli-adapter", agent, parallel: { laneId: requestedTaskId }, ...(execution ? { execution } : {}) });
+      started.payload.parallel = parallelNote(lane.readOnly);
+      started.payload.adapter = adapterInfo(project, execution, started.taskId!, caller, agent);
+      printJson(started.payload);
+      return;
+    }
+  }
+
   // Only a start that would REPLACE another agent's active task is a
   // conflict: a retry or an explicit continuation keeps that same task.
-  const planned = await decideAgentStart(project, await readRuntimeState(project), { task, explicitInputs: flags.values.get("input"), continueCurrentTask: flags.booleans.has("continue"), caller, ...(execution ? { execution } : {}) }).catch(() => undefined);
+  const runtime = await readRuntimeState(project);
+  const planned = await decideAgentStart(project, runtime, { task, explicitInputs: flags.values.get("input"), continueCurrentTask: flags.booleans.has("continue"), caller, ...(execution ? { execution } : {}) }).catch(() => undefined);
   const continuing = !planned || planned.transition !== "replaced-open";
   const conflict = await activeSessionConflict(project, agent, task);
-  if (conflict.other && !continuing && !flags.booleans.has("takeover")) {
-    throw new LifecycleRefusal(
-      `Another agent's task is still active in this project: ${conflict.other.taskId} (${conflict.other.who}, last activity ${conflict.other.lastActivityAt}). Starting here would leave it unfinished and make yours the current task. Nothing was recorded.`,
-      "Tell the user another agent is working here. To continue that same task (a handoff), run `dev-guard agent start --continue --task \"<request>\"`. To start new work anyway and leave the other task unfinished, the user can ask you to re-run with --takeover.",
-      { refused: "active_session_conflict", activeTask: conflict.other }
-    );
+  // Parallel when asked (--parallel / --read-only), or when the start would
+  // otherwise replace another agent's active task: that task keeps running
+  // untouched and this one runs beside it. Same-tree edits still conflict.
+  const parallel = !flags.booleans.has("takeover") && (flags.booleans.has("parallel") || readOnly || (Boolean(conflict.other) && !continuing));
+  if (parallel) {
+    const collision = readOnly ? undefined : await sameTreeEditConflict(project, runtime, execution, agent);
+    if (collision) {
+      throw new LifecycleRefusal(
+        `Another agent's active task edits the same working tree (${executionLabel(execution)}): ${collision.taskId} (${collision.who}, last activity ${collision.lastActivityAt}). Two tasks editing one tree cannot tell their files apart. Nothing was recorded.`,
+        "Work in a linked Git worktree of this project (`git worktree add <path>`, then start there) for independent edits, or pass --read-only for an investigation that edits nothing. To continue that same task (a handoff), use --continue; to replace it, the user can ask for --takeover.",
+        { refused: "active_session_conflict", reason: "same_tree", activeTask: collision }
+      );
+    }
+    const started = await startAgentTask({ root: project, task, explicitInputs: flags.values.get("input"), continueCurrentTask: false, caller, channel: "cli-adapter", agent, parallel: { readOnly }, ...(execution ? { execution } : {}) });
+    started.payload.parallel = { ...parallelNote(readOnly), ...(conflict.other ? { besideTask: conflict.other } : {}) };
+    if (conflict.duplicateOf) {
+      started.payload.duplicateWarning = { ...conflict.duplicateOf, note: "A recent task has almost the same request. Check that you are not repeating work another agent already did or is doing." };
+    }
+    started.payload.adapter = adapterInfo(project, execution, started.taskId!, caller, agent);
+    printJson(started.payload);
+    return;
   }
   const started = await startAgentTask({
     root: project,
@@ -408,18 +509,55 @@ async function runAgentStart(root: string, args: string[]): Promise<void> {
   if (conflict.duplicateOf) {
     started.payload.duplicateWarning = { ...conflict.duplicateOf, note: "A recent task has almost the same request. Check that you are not repeating work another agent already did or is doing." };
   }
-  started.payload.adapter = {
+  started.payload.adapter = adapterInfo(project, execution, started.taskId!, caller, agent);
+  printJson(started.payload);
+}
+
+function parallelNote(readOnly: boolean | undefined): Record<string, unknown> {
+  return {
+    mode: readOnly ? "read-only" : "edit",
+    note: readOnly
+      ? "Parallel read-only task: it runs beside the project's current task and claims no files. Pass --task-id on every agent run/exec/finish."
+      : "Parallel task: it runs beside the project's current task, which is not changed. Pass --task-id on every agent run/exec/finish; finishing closes only this task."
+  };
+}
+
+function adapterInfo(project: string, execution: ExecutionWorktree | undefined, taskId: string, caller: ObservedThreadIdentity | undefined, agent: AgentAttribution): Record<string, unknown> {
+  return {
     channel: "cli-adapter",
     projectRoot: project,
     ...(execution ? { executionRoot: execution.absPath, worktree: execution.path } : {}),
-    taskId: started.taskId,
+    taskId,
     caller: caller ? `${caller.provider} (observed)` : "unknown — no provider thread id in this shell",
     agent: `${agent.provider} (${agent.providerSource.toLowerCase()})${agent.client ? `, client ${agent.client} (${(agent.clientSource ?? "UNKNOWN").toLowerCase()})` : ""}, transport ${agent.transport}`,
-    exec: `Run deploys, migrations, pushes and other actions through \`dev-guard agent exec --task-id ${started.taskId} -- <command>\`: the project's execution policy is applied there and the result is recorded.`,
-    finish: `This task is closed only by \`dev-guard agent finish --task-id ${started.taskId}\` run from this working tree; an interrupted session leaves it open.`,
-    validate: `Run each check here through \`dev-guard agent run --task-id ${started.taskId} --kind <TEST|BUILD|TYPECHECK|LINT> -- <command>\` so its real exit code is recorded (OBSERVED). Checks you did not run stay NOT_RECORDED.`
+    exec: `Run deploys, migrations, pushes and other actions through \`dev-guard agent exec --task-id ${taskId} -- <command>\`: the project's execution policy is applied there and the result is recorded.`,
+    finish: `This task is closed only by \`dev-guard agent finish --task-id ${taskId}\` run from this working tree; an interrupted session leaves it open (resume with \`dev-guard agent start --continue --task-id ${taskId} --task "<request>"\`).`,
+    validate: `Run each check here through \`dev-guard agent run --task-id ${taskId} --kind <TEST|BUILD|TYPECHECK|LINT> -- <command>\` so its real exit code is recorded (OBSERVED). Checks you did not run stay NOT_RECORDED.`
   };
-  printJson(started.payload);
+}
+
+/**
+ * An active task of ANOTHER agent that edits the same working tree as a new
+ * task would (the current task or a parallel one; read-only tasks claim no
+ * tree). Two editing tasks in one tree cannot tell their files apart.
+ */
+async function sameTreeEditConflict(project: string, runtime: RuntimeState, execution: ExecutionWorktree | undefined, agent: AgentAttribution): Promise<{ taskId: string; who: string; lastActivityAt: string; task: string } | undefined> {
+  const { buildAgentOverviewReused } = await import("./agent-gateway.js");
+  const overview = await buildAgentOverviewReused(project).catch(() => undefined);
+  if (!overview) return undefined;
+  const lanes = new Map((await listParallelTasks(project)).map((lane) => [lane.sessionId, lane]));
+  const open = (await resolveCurrentTaskState(project, runtime)).open;
+  for (const session of overview.sessions) {
+    if (!["RUNNING", "VALIDATING", "WAITING_APPROVAL"].includes(session.status) || sameAgent(session.agent, agent)) continue;
+    const lane = lanes.get(session.taskId);
+    const tree = lane ? lane.currentTask.execution : session.taskId === runtime.sessionId && open ? open.execution : undefined;
+    if (!lane && !(session.taskId === runtime.sessionId && open)) continue;
+    if (lane?.readOnly) continue;
+    if (sameExecution(tree, execution)) {
+      return { taskId: session.taskId, who: `${session.agent.provider}${session.agent.providerSource === "OBSERVED" ? "" : ` (${session.agent.providerSource.toLowerCase()})`}`, lastActivityAt: session.lastActivityAt, task: truncate(session.task, 120) };
+    }
+  }
+  return undefined;
 }
 
 const RUN_KINDS: ValidationEvidenceKind[] = ["BUILD", "TYPECHECK", "TEST", "LINT", "MANUAL_QA", "RUNTIME_SMOKE", "CUSTOM"];
@@ -449,7 +587,7 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
   const kind = rawKind ? RUN_KINDS.find((candidate) => candidate === rawKind) : inferCheckKind(display);
   if (!kind) throw new AdapterError(`--kind must be one of: ${RUN_KINDS.join(", ")}`, "Pick the kind of check this command is.");
   const name = flags.values.get("name")?.at(-1)?.trim() || truncate(display, 80);
-  const taskId = flags.values.get("task-id")?.at(-1)?.trim() || undefined;
+  const taskId = flags.values.get("task-id")?.at(-1)?.trim() || (await parallelTaskOfTree(project, execution));
   const caller = identityFromShellEnv(process.env);
 
   const gate = await gateCommand({ project, execution, cwd, tree, argv, display, taskId, path: "agent-run", approvalId: flags.values.get("approval")?.at(-1) });
@@ -459,6 +597,7 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
   const outcome = await runChild(argv, cwd);
   const completedAt = new Date();
   await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode);
+  if (gate.leases?.length) await releaseLeasesOfHolder(project, process.pid, { reason: "RUN_ENDED", ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}) });
   const status = outcome.exitCode === 0 ? "PASS" : outcome.exitCode !== undefined ? "FAIL" : "UNKNOWN";
   const recorded = await recordQAExecutionResult(
     project,
@@ -509,12 +648,13 @@ async function runAgentExec(root: string, args: string[]): Promise<void> {
   const tree = execution?.absPath ?? project;
   if (!isInside(tree, cwd)) throw new AdapterError(`${cwd} is outside ${executionLabel(execution)} (${tree}).`, `Run the command from inside ${tree}.`);
   const display = argv.map(shellQuote).join(" ");
-  const taskId = flags.values.get("task-id")?.at(-1)?.trim() || undefined;
+  const taskId = flags.values.get("task-id")?.at(-1)?.trim() || (await parallelTaskOfTree(project, execution));
   const gate = await gateCommand({ project, execution, cwd, tree, argv, display, taskId, path: "agent-exec", approvalId: flags.values.get("approval")?.at(-1) });
   if (!gate.proceed) return;
   const runId = await recordManagedRunStart(project, gate.taskId, "action", gate.command);
   const outcome = await runChild(argv, cwd);
   await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode, serviceActionsOf(gate.evaluation), gate.command);
+  if (gate.leases?.length) await releaseLeasesOfHolder(project, process.pid, { reason: "RUN_ENDED", ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}) });
   process.stderr.write(`dev-guard agent exec: ${outcome.exitCode !== undefined ? `exit ${outcome.exitCode}` : outcome.reason} — recorded${gate.taskId ? ` for task ${gate.taskId}` : " (no open task)"}${gate.approvalUsed ? `, approval ${gate.approvalUsed} used` : ""}\n`);
   process.exitCode = outcome.exitCode ?? 1;
 }
@@ -555,6 +695,12 @@ async function runAgentFinish(root: string, args: string[]): Promise<void> {
   const list = (key: string) => one(key)?.split(",").map((value) => value.trim()).filter(Boolean);
   const outcomeInput = { root: project, status, reason: one("reason"), blockedOn: one("blocked-on"), nextIntent: one("next-intent"), supersedes: list("supersedes"), resolves: list("resolves") };
   const runtime = await readRuntimeState(project);
+  const laneId = expectedTaskId ?? (await parallelTaskOfTree(project, execution));
+  const lane = laneId && laneId !== runtime.sessionId ? await readParallelTask(project, laneId) : undefined;
+  if (lane) {
+    await finishParallelLane(project, lane, execution, caller, outcomeInput);
+    return;
+  }
   const taskId = runtime.sessionId;
   // A runtime task left for an already-closed task is not open (resolveCurrentTaskState).
   const open = (await resolveCurrentTaskState(project, runtime)).open;
@@ -649,6 +795,64 @@ async function runAgentFinish(root: string, args: string[]): Promise<void> {
   });
 }
 
+/**
+ * Closes one parallel task (parallel-tasks.ts): same refusals as a current
+ * task — only from its own working tree (unless that tree is gone) and
+ * never by another observed thread — and nothing else is touched.
+ */
+async function finishParallelLane(
+  project: string,
+  lane: ParallelTaskState,
+  execution: ExecutionWorktree | undefined,
+  caller: ObservedThreadIdentity | undefined,
+  outcomeInput: Parameters<typeof recordTaskOutcome>[0]
+): Promise<void> {
+  const taskId = lane.sessionId;
+  const tree = lane.currentTask.execution ? await locateExecutionWorktree(project, lane.currentTask.execution) : undefined;
+  const gone = tree !== undefined && !tree.ok;
+  if (!sameExecution(lane.currentTask.execution, execution) && !gone) {
+    refuse({ refused: "other_worktree_task", taskId, error: `The parallel task ${taskId} works in ${executionLabel(lane.currentTask.execution)}, but this shell is in ${executionLabel(execution)}. It was left open and nothing was recorded.`, next: "Finish it from its own working tree." });
+    return;
+  }
+  const owner = lane.currentTask.owner;
+  const callerOwner = caller ? toOwner(caller) : undefined;
+  if (owner && (!callerOwner || callerOwner.provider !== owner.provider || callerOwner.threadIdHash !== owner.threadIdHash)) {
+    refuse({ refused: "foreign_owner", taskId, error: `The parallel task was started by another agent thread (${owner.provider}); this shell ${callerOwner ? "belongs to a different thread" : "has no observable thread id"}. It was left open.`, next: "Let that thread finish it." });
+    return;
+  }
+  await recordTaskOutcome({ ...outcomeInput, taskId });
+  const closed = await finishParallelTask(project, taskId);
+  const validations = taskValidations(foldEvents(await readProjectEvents(project)), taskId);
+  printJson({
+    ok: true,
+    finished: true,
+    parallel: true,
+    taskId,
+    ...(lane.currentTask.execution ? { worktree: lane.currentTask.execution.path } : {}),
+    ...(closed.codeState === "UNKNOWN" ? { codeState: `UNKNOWN — ${closed.note}` } : {}),
+    outcome: { status: outcomeInput.status, provenance: "AGENT_REPORTED" },
+    validations,
+    ...(validations.length === 0 ? { validationNote: "No check was recorded for this task: its validation is NOT_RECORDED, and the outcome is the agent's word only." } : {}),
+    changedFiles: closed.changedFiles.length,
+    ...(closed.observedChanges ? { observedChangesDuringReadOnlyTask: closed.observedChanges } : {}),
+    note: "Only this parallel task was closed; the project's current task and any other task were not touched."
+  });
+}
+
+/**
+ * The one open parallel task working in this shell's working tree, when the
+ * current task does not work there: a check or finish from that tree is its
+ * own, even without --task-id. Undefined when none or more than one.
+ */
+async function parallelTaskOfTree(project: string, execution: ExecutionWorktree | undefined): Promise<string | undefined> {
+  const lanes = (await listParallelTasks(project)).filter((lane) => sameExecution(lane.currentTask.execution, execution));
+  if (lanes.length !== 1) return undefined;
+  const runtime = await readRuntimeState(project);
+  const open = runtime.currentTask ? (await resolveCurrentTaskState(project, runtime)).open : undefined;
+  if (open && sameExecution(open.execution, execution)) return undefined;
+  return lanes[0].sessionId;
+}
+
 /** This task's current (not superseded) checks with their provenance. */
 function taskValidations(folded: FoldedState, taskId: string): string[] {
   return folded.validations
@@ -663,7 +867,7 @@ interface AgentFlags {
   booleans: Set<string>;
 }
 
-const BOOLEAN_FLAGS = new Set(["continue", "takeover", "json", "no-desktop-commander"]);
+const BOOLEAN_FLAGS = new Set(["continue", "takeover", "json", "no-desktop-commander", "parallel", "read-only"]);
 
 /**
  * Flags each `dev-guard agent` subcommand accepts (before `--`). Anything
@@ -671,7 +875,7 @@ const BOOLEAN_FLAGS = new Set(["continue", "takeover", "json", "no-desktop-comma
  * recorded, instead of being silently ignored.
  */
 const AGENT_FLAGS: Record<string, { values: string[]; booleans: string[] }> = {
-  start: { values: ["task", "input", "project", "agent-provider", "client"], booleans: ["continue", "takeover"] },
+  start: { values: ["task", "input", "project", "agent-provider", "client", "task-id"], booleans: ["continue", "takeover", "parallel", "read-only"] },
   run: { values: ["task-id", "kind", "name", "project", "approval"], booleans: [] },
   exec: { values: ["task-id", "project", "approval"], booleans: [] },
   finish: { values: ["task-id", "status", "reason", "blocked-on", "next-intent", "project", "resolves", "supersedes"], booleans: [] },
@@ -768,8 +972,8 @@ export function untaskedLine(entry: UntaskedWorktreeWork): string {
  * and a recent task with almost the same request. Read-only.
  */
 async function activeSessionConflict(project: string, agent: AgentAttribution, request: string): Promise<{ other?: { taskId: string; who: string; transport: string; lastActivityAt: string; task: string }; duplicateOf?: { taskId: string; task: string; status: string } }> {
-  const { buildAgentOverview } = await import("./agent-gateway.js");
-  const overview = await buildAgentOverview(project, { includeDesktopCommander: false }).catch(() => undefined);
+  const { buildAgentOverviewReused } = await import("./agent-gateway.js");
+  const overview = await buildAgentOverviewReused(project).catch(() => undefined);
   if (!overview) return {};
   // The agent last active on a task (its `agent run|exec|heartbeat`) counts as
   // working on it, whatever channel started it: an MCP-prepared task this
