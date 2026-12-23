@@ -188,41 +188,61 @@ process.stdout.write(JSON.stringify({ ok: r.ok, busy: r.busy ?? false }));`;
   assert.equal(again.ok, true, "the holding task taking its own resource again is not a conflict");
 });
 
-test("leases: with parallel tasks, an agent shell's own task is the one working in its own tree — a linked worktree's or lane's agent cannot release the current task's lease", { timeout: 180_000 }, async () => {
+test("leases: an agent shell releases only its own task's lease, proven by its working tree and its agent thread — a task id it names is never proof", { timeout: 180_000 }, async () => {
   const repo = await fixture({ mode: "guard", requireApproval: [] });
   const git = (cwd, ...args) => execFileAsync("git", args, { cwd, env: fixtureEnv(gitIdentity) });
-  const a = await cli(repo, ["agent", "start", "--task", "Ship the banner fix."]);
+  const a = await cli(repo, ["agent", "start", "--task", "Ship the banner fix."], { CODEX_THREAD_ID: "thread-a" });
   assert.equal(a.code, 0, a.stderr);
   const taskA = a.json.adapter.taskId;
   // Task A's deploy crashed: its lease is ORPHANED.
   const gone = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
   await new Promise((resolve) => gone.on("exit", resolve));
   await acquireLeases(repo.root, { taskId: taskA, actions: [{ action: "PRODUCTION_DEPLOY", target: "vercel" }], command: "vercel --prod", path: "agent-exec", holderPid: gone.pid });
-  // Task B works in parallel in a linked worktree.
+  // Task B works in parallel in a linked worktree; task C reads in A's own tree.
   const wt = join(repo.root, "..", "wt-b");
   await git(repo.root, "worktree", "add", "-q", "-b", "feat-b", wt);
-  const b = await cli({ ...repo, root: wt }, ["agent", "start", "--parallel", "--task", "Ship the pricing page."]);
+  const b = await cli({ ...repo, root: wt }, ["agent", "start", "--parallel", "--task", "Ship the pricing page."], { CODEX_THREAD_ID: "thread-b" });
   assert.equal(b.code, 0, b.stdout + b.stderr);
-  const fromB = await cli({ ...repo, root: wt }, ["lease", "release", "deploy:vercel", "--effect", "unknown"], { CODEX_THREAD_ID: "thread-b" });
-  assert.equal(fromB.json?.refused, "agent_shell", fromB.stdout + fromB.stderr);
-  const claimed = await cli({ ...repo, root: wt }, ["lease", "release", "deploy:vercel", "--effect", "unknown", "--task-id", taskA], { CODEX_THREAD_ID: "thread-b" });
-  assert.equal(claimed.json?.refused, "agent_shell", "naming a task that does not work in this tree does not make it yours");
-  // A read-only lane in A's own tree: two tasks there, so the shell must say which.
-  const c = await cli(repo, ["agent", "start", "--parallel", "--read-only", "--task", "Review the banner fix."]);
+  const c = await cli(repo, ["agent", "start", "--parallel", "--read-only", "--task", "Review the banner fix."], { CODEX_THREAD_ID: "thread-c" });
   assert.equal(c.code, 0, c.stdout + c.stderr);
-  const ambiguous = await cli(repo, ["lease", "release", "deploy:vercel", "--effect", "unknown"], { CODEX_THREAD_ID: "thread-c" });
-  assert.equal(ambiguous.json?.refused, "agent_shell");
-  assert.match(ambiguous.json.error, /--task-id/);
-  const asC = await cli(repo, ["lease", "release", "deploy:vercel", "--effect", "unknown", "--task-id", c.json.adapter.taskId], { CODEX_THREAD_ID: "thread-c" });
-  assert.equal(asC.json?.refused, "agent_shell");
-  assert.ok(await readLease(repo.root, "deploy:vercel"), "still held after every refused attempt");
-  // Task A's own agent, naming itself in its own tree, may release it — audited as A's.
-  const asA = await cli(repo, ["lease", "release", "deploy:vercel", "--effect", "failed", "--task-id", taskA], { CODEX_THREAD_ID: "thread-a" });
+  const release = (root, env, extra = []) => cli({ ...repo, root }, ["lease", "release", "deploy:vercel", "--effect", "unknown", ...extra], env);
+  const refusals = [
+    ["another worktree's agent", await release(wt, { CODEX_THREAD_ID: "thread-b" }), /not open in this working tree/],
+    ["another worktree's agent naming the holder", await release(wt, { CODEX_THREAD_ID: "thread-b" }, ["--task-id", taskA]), /not open in this working tree/],
+    ["a lane in the same tree", await release(repo.root, { CODEX_THREAD_ID: "thread-c" }), /another agent thread/],
+    ["a lane in the same tree naming the holder", await release(repo.root, { CODEX_THREAD_ID: "thread-c" }, ["--task-id", taskA]), /another agent thread/],
+    ["an unknown thread in the same tree naming the holder", await release(repo.root, { CODEX_THREAD_ID: "thread-x" }, ["--task-id", taskA]), /another agent thread/],
+    ["the same provider's other session id", await release(repo.root, { CLAUDE_CODE_SESSION_ID: "thread-a" }), /another agent thread/],
+    ["an agent shell with no thread id", await release(repo.root, { CLAUDECODE: "1" }, ["--task-id", taskA]), /no observable thread id/]
+  ];
+  for (const [who, result, why] of refusals) {
+    assert.equal(result.json?.refused, "agent_shell", `${who}: ${result.stdout}${result.stderr}`);
+    assert.match(result.json.error, why, who);
+  }
+  assert.equal((await readLease(repo.root, "deploy:vercel")).taskId, taskA, "still held after every refused attempt");
+  assert.deepEqual((await leaseEvents(repo)).map((event) => event.payload.op), ["ACQUIRED"], "a refusal releases nothing");
+  // Task A's own agent thread, in its own tree, may release it — audited as A's.
+  const asA = await release(repo.root, { CODEX_THREAD_ID: "thread-a" });
   assert.equal(asA.json?.released, true, asA.stdout + asA.stderr);
   const released = (await leaseEvents(repo)).at(-1).payload;
   assert.equal(released.op, "RELEASED");
   assert.equal(released.reason, "MANUAL");
-  assert.equal(released.effect, "FAILED");
   assert.equal(released.statusAtRelease, "ORPHANED");
   assert.deepEqual(await listLeases(repo.root), []);
+});
+
+test("leases: a holding task with no recorded agent thread proves no ownership — only a person releases its lease", { timeout: 120_000 }, async () => {
+  const repo = await fixture({ mode: "guard", requireApproval: [] });
+  const a = await cli(repo, ["agent", "start", "--task", "Ship the banner fix."]);
+  assert.equal(a.code, 0, a.stderr);
+  const taskA = a.json.adapter.taskId;
+  const gone = spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });
+  await new Promise((resolve) => gone.on("exit", resolve));
+  await acquireLeases(repo.root, { taskId: taskA, actions: [{ action: "DB_MIGRATION", target: "prisma" }], command: "prisma migrate deploy", path: "agent-exec", holderPid: gone.pid });
+  const byAgent = await cli(repo, ["lease", "release", "database:prisma", "--effect", "unknown", "--task-id", taskA], { CODEX_THREAD_ID: "thread-any" });
+  assert.equal(byAgent.json?.refused, "agent_shell", byAgent.stdout + byAgent.stderr);
+  assert.match(byAgent.json.error, /no recorded agent thread/);
+  const byPerson = await cli(repo, ["lease", "release", "database:prisma", "--effect", "succeeded", "--note", "checked the schema by hand"]);
+  assert.equal(byPerson.json?.released, true, byPerson.stdout + byPerson.stderr);
+  assert.equal((await leaseEvents(repo)).at(-1).payload.effect, "SUCCEEDED");
 });

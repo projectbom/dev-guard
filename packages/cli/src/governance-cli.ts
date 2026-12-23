@@ -7,6 +7,7 @@ import { resolveExecutionContext, sameExecution } from "./execution-worktree.js"
 import { agentShellMarkers, ApprovalError, approvalViews, denyApproval, grantApproval, loadPolicy, readFolded } from "./governance.js";
 import { evaluateCommand, uncontrolledPaths } from "./policy.js";
 import { listParallelTasks } from "./parallel-tasks.js";
+import { identityFromShellEnv, toOwner } from "./thread-ownership.js";
 import { readRuntimeState, resolveCurrentTaskState } from "./runtime-state.js";
 
 async function projectRoot(root: string): Promise<{ project: string; tree: string; worktreeKey?: string }> {
@@ -154,26 +155,33 @@ export function assertPolicyChangeAllowed(env: NodeJS.ProcessEnv): void {
  * was; an agent shell may release only a lease its own task holds.
  */
 /**
- * The open task this shell works for: the project's current task or a
- * parallel task, whichever works in this shell's working tree (main tree or
- * linked worktree). An explicit --task-id counts only when that task works in
- * this tree. Undefined when none — or ambiguous when several work here and
- * none was named.
+ * Whether this agent shell is proven to belong to the task holding a lease.
+ * A task id string is never proof: the holding task must be open in this
+ * shell's own working tree (the current task or a parallel task there) and
+ * have a recorded owner thread that this shell's observed thread id
+ * (CODEX_THREAD_ID / CLAUDE_CODE_SESSION_ID) matches. Anything unproven —
+ * another tree's or lane's task, a closed task, a task with no recorded owner,
+ * a shell with no observable thread — is not the agent's own.
  */
-async function shellTaskOf(root: string, requested: string | undefined): Promise<{ taskId?: string; ambiguous?: boolean }> {
+async function agentOwnsLeaseTask(root: string, leaseTaskId: string | undefined): Promise<{ own: boolean; why: string }> {
+  if (!leaseTaskId) return { own: false, why: "the lease names no task" };
   const context = await resolveExecutionContext(resolve(root)).catch(() => undefined);
-  if (!context) return {};
+  if (!context) return { own: false, why: "this shell is not inside the project" };
   const { projectRoot: project, execution } = context;
   const runtime = await readRuntimeState(project);
   const open = runtime.currentTask ? (await resolveCurrentTaskState(project, runtime)).open : undefined;
-  const here = [
-    ...(open && runtime.sessionId && sameExecution(open.execution, execution) ? [runtime.sessionId] : []),
-    ...(await listParallelTasks(project)).filter((lane) => sameExecution(lane.currentTask.execution, execution)).map((lane) => lane.sessionId)
+  const here: Array<{ taskId: string; owner?: { provider: string; threadIdHash: string } }> = [
+    ...(open && runtime.sessionId && sameExecution(open.execution, execution) ? [{ taskId: runtime.sessionId, owner: open.owner }] : []),
+    ...(await listParallelTasks(project)).filter((lane) => sameExecution(lane.currentTask.execution, execution)).map((lane) => ({ taskId: lane.sessionId, owner: lane.currentTask.owner }))
   ];
-  const wanted = requested?.trim();
-  if (wanted) return here.includes(wanted) ? { taskId: wanted } : {};
-  if (here.length === 1) return { taskId: here[0] };
-  return here.length > 1 ? { ambiguous: true } : {};
+  const task = here.find((entry) => entry.taskId === leaseTaskId);
+  if (!task) return { own: false, why: "the lease belongs to a task that is not open in this working tree" };
+  if (!task.owner) return { own: false, why: "the holding task has no recorded agent thread, so ownership cannot be proven" };
+  const identity = identityFromShellEnv(process.env);
+  if (!identity) return { own: false, why: "this shell has no observable thread id, so ownership cannot be proven" };
+  const caller = toOwner(identity);
+  if (caller.provider !== task.owner.provider || caller.threadIdHash !== task.owner.threadIdHash) return { own: false, why: "the lease belongs to a task started by another agent thread" };
+  return { own: true, why: "" };
 }
 
 export async function runLease(root: string, args: string[]): Promise<void> {
@@ -199,7 +207,7 @@ export async function runLease(root: string, args: string[]): Promise<void> {
       return;
     }
     if (sub === "release") {
-      const valueFlags = new Set(["--effect", "--note", "--task-id"]);
+      const valueFlags = new Set(["--effect", "--note"]);
       const resource = rest.find((arg, index) => !arg.startsWith("--") && !valueFlags.has(rest[index - 1] ?? ""));
       const value = (flag: string) => {
         const index = rest.indexOf(flag);
@@ -214,23 +222,19 @@ export async function runLease(root: string, args: string[]): Promise<void> {
       const effectText = (value("--effect") ?? "").toUpperCase();
       if (!["SUCCEEDED", "FAILED", "UNKNOWN"].includes(effectText)) throw new Error("Say what the holder's change did: --effect succeeded|failed|unknown (check the target first).");
       const markers = agentShellMarkers(process.env);
-      // Whose shell is this? Since parallel tasks (0.16) the project's current
-      // task is not necessarily the caller's: decide it from this shell's own
-      // working tree, like agent run/exec/finish do.
-      const caller = await shellTaskOf(root, value("--task-id"));
-      const ownTask = Boolean(lease.taskId && caller.taskId === lease.taskId);
+      // An agent shell releases only a lease its own task holds, proven by
+      // its working tree and its agent thread — never by a task id it names.
+      const ownership = markers.length ? await agentOwnsLeaseTask(root, lease.taskId) : { own: false, why: "" };
+      const ownTask = ownership.own;
       if (markers.length && !ownTask) {
-        const why = caller.ambiguous
-          ? "more than one task works in this working tree, so it cannot tell which is yours — pass --task-id <your task>"
-          : "the lease belongs to another task";
-        process.stdout.write(`${JSON.stringify({ ok: false, refused: "agent_shell", error: `Refused: this shell was started by an AI agent (${markers.join(", ")}) and ${why}. Ask the user to release it in their own terminal.` })}\n`);
+        process.stdout.write(`${JSON.stringify({ ok: false, refused: "agent_shell", error: `Refused: this shell was started by an AI agent (${markers.join(", ")}) and ${ownership.why}. Ask the user to release it in their own terminal.` })}\n`);
         process.exitCode = 3;
         return;
       }
       if (leaseStatus(lease) === "HELD" && !ownTask && !rest.includes("--force")) {
         throw new Error(`${resource} is still HELD by a live process (pid ${lease.holderPid}). Wait for it, or pass --force after confirming that run is not changing the target.`);
       }
-      const released = await releaseLease(project, resource, { reason: "MANUAL", effect: effectText as "SUCCEEDED" | "FAILED" | "UNKNOWN", ...(value("--note") ? { note: value("--note")! } : {}), ...(ownTask ? { taskId: caller.taskId } : {}) });
+      const released = await releaseLease(project, resource, { reason: "MANUAL", effect: effectText as "SUCCEEDED" | "FAILED" | "UNKNOWN", ...(value("--note") ? { note: value("--note")! } : {}), ...(ownTask && lease.taskId ? { taskId: lease.taskId } : {}) });
       process.stdout.write(`${JSON.stringify({ ok: true, released: Boolean(released), resource, effect: effectText })}\n`);
       return;
     }
