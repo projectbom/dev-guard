@@ -55,7 +55,13 @@ dev-guard doctor            # check integrations
 
 `dev-guard setup` is never required. AI-assisted extras (`task-ai`, AI `review`) are opt-in and are the only features that use an OpenAI key.
 
+## Claude Code and Codex plugins
+
+The repository also ships a DevGuard plugin for Claude Code and one for Codex. They are thin launchers over this CLI: DevGuard's MCP tools, a Stop hook and skills, with the same `.devguard/` state. Install this CLI first, then follow the [plugin guide](https://github.com/projectbom/dev-guard/blob/main/docs/plugins.md). In each project, run `dev-guard setup --plugin claude` (or `codex`) so setup leaves out the project-level MCP entry and Stop hook that the plugin provides.
+
 ## Documentation
+
+- [Claude Code and Codex plugins](https://github.com/projectbom/dev-guard/blob/main/docs/plugins.md)
 
 - [Korean README](https://github.com/projectbom/dev-guard/blob/main/README.ko.md)
 - [English README](https://github.com/projectbom/dev-guard#readme)

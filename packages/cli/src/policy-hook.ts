@@ -109,8 +109,13 @@ export async function runHook(args: string[]): Promise<void> {
     await runDcShellHook(args.slice(1));
     return;
   }
+  if (kind === "plugin-stop") {
+    const { runPluginStopHook } = await import("./plugin-hook.js");
+    await runPluginStopHook(args.slice(1));
+    return;
+  }
   if (kind !== "claude-pretool" && kind !== "codex-pretool") {
-    process.stderr.write("Usage: dev-guard hook claude-pretool | codex-pretool | dc-shell start|end   (agent hooks DevGuard installs; not for direct use)\n");
+    process.stderr.write("Usage: dev-guard hook claude-pretool | codex-pretool | dc-shell start|end | plugin-stop --client claude|codex   (agent hooks DevGuard installs; not for direct use)\n");
     process.exitCode = 2;
     return;
   }

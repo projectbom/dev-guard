@@ -1,0 +1,20 @@
+{
+  "name": "dev-guard",
+  "interface": {
+    "displayName": "DevGuard"
+  },
+  "plugins": [
+    {
+      "name": "dev-guard",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

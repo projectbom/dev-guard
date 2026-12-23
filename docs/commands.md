@@ -7,6 +7,7 @@
 ```bash
 dev-guard watch
 dev-guard setup [--dry-run]
+dev-guard setup --plugin claude|codex|all [--prune-project-entries] | --no-plugin
 dev-guard init
 dev-guard install-hooks
 dev-guard install-hooks --agent claude
@@ -22,12 +23,14 @@ dev-guard doctor --hooks --dry-run
 dev-guard doctor --hooks
 dev-guard doctor --agents
 dev-guard doctor --mcp [--json]
+dev-guard doctor --plugin [--json]
 dev-guard ledger tasks [--older-than <days>] [--json]
 dev-guard ledger reconcile [--apply] [--older-than <days>] [--json]
 dev-guard privacy scan [--json]
 ```
 
 - `setup`: optional. Runs the same preparation the first `watch` runs automatically (config, Code Index, Project Knowledge, `AGENTS.md`/`CLAUDE.md` section, Claude Code/Codex MCP, completion hooks, MCP check), prints a summary, and exits without watching. Idempotent and non-interactive; `--dry-run` writes nothing. Never required before `watch`.
+- `setup --plugin claude|codex|all`: for projects that use the DevGuard plugin for Claude Code and/or Codex. Records `integrations` in `.devguard/config.json` and leaves out the project-level MCP entry and Stop hook for those clients (the plugin provides them); everything else is prepared as usual. It lists DevGuard entries already in the project that would now run twice; `--prune-project-entries` removes only entries that are exactly DevGuard's own (a hand-edited entry is kept and named). `--no-plugin` returns to project-level entries. A wrong value is a usage error (exit 2) and writes nothing. See [plugins.md](./plugins.md).
 - `init`: advanced/recovery — create only the `.devguard` config/templates (no project analysis, no `docs/*` templates). Existing files are not overwritten.
 - `watch`: recommended watcher; finalizes via a runtime-verified Claude/Codex Stop hook once one exists, and falls back to its own inactivity-based auto-finalize until then — either way, finalization itself is idempotent, so a hook firing repeatedly (or racing a manual `done`) for the same unchanged code state never produces more than one real completion.
 - `install-hooks`: install Claude/Codex completion strategy scripts and supported config.
@@ -38,6 +41,7 @@ dev-guard privacy scan [--json]
 - `doctor --hooks --dry-run`: inspect hook files, permissions, config commands, and logs without executing hooks.
 - `doctor --hooks`: execute hook scripts directly, then report whether logs and status were updated. This can run `done` and `status`.
 - `doctor --mcp`: read-only. Lists every DevGuard MCP registration that can serve this project (project `.mcp.json`, project and user `.codex/config.toml`, `~/.claude.json` global and per-project entries, Claude Desktop) and the project each one records into. Errors: a project entry that records into another project (`CROSS_PROJECT`), a user-level entry pinned to one project with `--project`/`cwd` (`USER_LEVEL_PINNED`), a target that is missing or has no `.devguard/`. Warnings: same-name user/project entries (`SHADOWED`), no entry for a client (`NOT_REGISTERED`), and a dev-guard that runs from a development checkout (`DEV_CHECKOUT`: rebuilding it changes every project's MCP, hooks and watch at once). Every finding names its fix; `dev-guard setup` rewrites only the project's own dev-guard entry. Exit 1 when there is an error. Plain `doctor` prints a one-line summary of the same check.
+- `doctor --plugin`: read-only. Shows whether the DevGuard plugin is installed and enabled in Claude Code (`installed_plugins.json` under `$CLAUDE_CONFIG_DIR` or `~/.claude`) and Codex (`config.toml` under `$CODEX_HOME` or `~/.codex`), the project's `integrations`, and DevGuard entries that would run twice next to the plugin, each with its fix.
 - `ledger tasks`: read-only. Every task in the ledger by status — `COMPLETED`, `FAILED`, `STOPPED`, `BLOCKED`, `INTERRUPTED` (replaced by later work without `done`), `RESUMED` (a later task continues it), `RECONCILED`, `RUNNING` — and the tasks that were never closed.
 - `ledger reconcile`: dry-run by default. Plans closing long-open tasks (no activity for `--older-than` days, default 7) as `INTERRUPTED` (replaced by later work) or `ABANDONED` (no later work). `--apply` appends one `TASK_RECONCILED` event per task (provenance `DERIVED`, with the reason and the replacing task); nothing is deleted or rewritten. Never touched: the current task, a task waiting for approval or running a check, and any task with recent activity. A later `done` of a reconciled task still closes it normally and replaces the label.
 - `privacy scan`: read-only. Counts (never values) of emails, tokens, keys and credential assignments still present in `.devguard` records written before 0.15. New records are masked when written; earlier append-only records are kept as they are, and documents generated from them are masked.
@@ -95,6 +99,8 @@ dev-guard handoff
 - `.devguard/hooks/codex-event-listener.ts`
 
 It also checks for the legacy `devguard/` directory. If only the legacy directory exists, it is migrated to `.devguard/`. If both directories exist, dev-guard preserves user data and warns instead of merging automatically.
+
+In a project set up with `setup --plugin`, `install-hooks` (and the first `watch`) leaves out the Claude Code or Codex Stop hook the plugin provides. The plugin's hook runs `dev-guard hook plugin-stop --client claude|codex`, which does the same `done` + `status` and writes the same `.devguard/hook-state/` lines (with `via=plugin`). If the project still registers DevGuard's own Stop hook, the plugin's hook defers to it, so one Stop gives one completion.
 
 Claude Code Stop hooks use `.claude/settings.json` with `hooks.Stop[].hooks[]`. The dev-guard command handler uses `${CLAUDE_PROJECT_DIR}/.devguard/hooks/claude-stop.sh`.
 

@@ -15,6 +15,7 @@ import { LifecycleRefusal, startAgentTask } from "./agent-lifecycle.js";
 import { executionByKey, resolveExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
 import { mcpAttribution, reportedIdentityFromEnv } from "./agent-sessions.js";
 import { registerRemoteTools } from "./remote-tools.js";
+import { WorkspaceNotObservableError } from "./plugin-workspace.js";
 
 /**
  * DevGuard's own installed version — read from the CLI package's own
@@ -116,10 +117,17 @@ export interface DevGuardMcpOptions {
   finishByAgent?: boolean;
   /** Called with the task id each prepare started or continued. */
   onTask?: (taskId: string) => void;
+  /**
+   * Plugin MCP (0.17): the directory each request is bound to, decided per
+   * request instead of once at start (a Codex plugin server runs in the
+   * plugin cache directory; see plugin-workspace.ts). Every existing root
+   * rule of resolveMcpProject still applies inside that directory.
+   */
+  workspaceRoot?: (extra: { _meta?: unknown } | undefined, requestedRoot: string | undefined) => Promise<string>;
 }
 
-export async function runMcpServer(root: string): Promise<void> {
-  const server = buildDevGuardMcpServer(root, await readOwnPackageVersion(), { transport: "mcp-stdio", trustProcessEnv: true });
+export async function runMcpServer(root: string, extraOptions: Pick<DevGuardMcpOptions, "workspaceRoot"> = {}): Promise<void> {
+  const server = buildDevGuardMcpServer(root, await readOwnPackageVersion(), { transport: "mcp-stdio", trustProcessEnv: true, ...extraOptions });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
@@ -137,6 +145,8 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
     name: "dev-guard",
     version
   });
+  const serverRootOf = async (extra: { _meta?: unknown } | undefined, requestedRoot: string | undefined): Promise<string> =>
+    options.workspaceRoot ? options.workspaceRoot(extra, requestedRoot) : root;
   const callerOf = (extra: { _meta?: unknown } | undefined): ObservedThreadIdentity | undefined => (options.trustProcessEnv ? identityFromMcpContext(process.env, extra?._meta) : undefined);
   const attributionOf = (caller: ObservedThreadIdentity | undefined) =>
     mcpAttribution({ transport: options.transport, ...(caller ? { identity: caller } : {}), ...(server.server.getClientVersion() ? { clientInfo: server.server.getClientVersion() } : {}), ...(options.credential ? { credential: options.credential.label } : {}), ...(options.trustProcessEnv ? { reported: reportedIdentityFromEnv(process.env) } : {}) });
@@ -155,7 +165,7 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
     },
     async ({ task, explicitInputs, continueCurrentTask, projectRoot, workingDirectory }, extra) => {
       try {
-        const resolved = await resolveMcpProject(root, projectRoot);
+        const resolved = await resolveMcpProject(await serverRootOf(extra, projectRoot), projectRoot);
         const project = resolved.root;
         const caller = callerOf(extra);
         const execution = await mcpExecution(project, resolved.execution, {
@@ -218,7 +228,7 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
     },
     async ({ kind, status, name, command, exitCode, summary, reason, projectRoot }, extra) => {
       try {
-        const resolved = await resolveMcpProject(root, projectRoot);
+        const resolved = await resolveMcpProject(await serverRootOf(extra, projectRoot), projectRoot);
         const project = resolved.root;
         const caller = callerOf(extra);
         const execution = await mcpExecution(project, resolved.execution, { projectRoot, inherit: "task", caller });
@@ -269,7 +279,7 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
     },
     async ({ status, reason, blockedOn, nextIntent, supersedes, resolves, projectRoot }, extra) => {
       try {
-        const project = await resolveMcpProjectRoot(root, projectRoot);
+        const project = await resolveMcpProjectRoot(await serverRootOf(extra, projectRoot), projectRoot);
         const recorded = await recordTaskOutcome({ root: project, status, reason, blockedOn, nextIntent, supersedes, resolves, caller: callerOf(extra) });
         return { content: [{ type: "text", text: JSON.stringify(recorded) }] };
       } catch (error) {
@@ -286,9 +296,9 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
         "Call when the user explicitly states a decision that must carry into later work (e.g. 'do not deploy production', 'local implementation only', 'maximum 3 correction attempts'), explicitly replaces an earlier one (pass its decisionId in `supersedes`), or holds a piece of work (pass its blk_ id in `parks`). DevGuard carries it to the next task as USER_DECISION; it does not enforce it. Never record your own inferences.",
       inputSchema: recordUserDecisionInputSchema
     },
-    async ({ decision, scope, supersedes, parks, verbatim, projectRoot }) => {
+    async ({ decision, scope, supersedes, parks, verbatim, projectRoot }, extra) => {
       try {
-        const project = await resolveMcpProjectRoot(root, projectRoot);
+        const project = await resolveMcpProjectRoot(await serverRootOf(extra, projectRoot), projectRoot);
         const recorded = await recordUserDecision({ root: project, decision, scope, supersedes, parks, verbatim });
         return { content: [{ type: "text", text: JSON.stringify(recorded) }] };
       } catch (error) {
@@ -319,6 +329,7 @@ export interface McpRootDiagnostics {
 export function mcpErrorPayload(error: unknown): Record<string, unknown> {
   if (error instanceof McpRootError) return { error: error.message, diagnostics: error.diagnostics, next: error.fix };
   if (error instanceof LifecycleRefusal) return { error: error.message, next: error.next, ...error.details };
+  if (error instanceof WorkspaceNotObservableError) return { error: error.message, next: error.fix };
   return {
     error: error instanceof Error ? error.message : String(error),
     next: "Run the MCP server from the project root or pass a projectRoot inside the configured working directory. Ensure .devguard exists and dev-guard done has generated a Code Index before relying on routed context."

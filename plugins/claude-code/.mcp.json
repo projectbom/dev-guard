@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "dev-guard": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/dev-guard-plugin.mjs",
+        "mcp",
+        "--client",
+        "claude"
+      ]
+    }
+  }
+}

@@ -3,10 +3,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { servedByPlugin, type Integrations } from "./plugin-integration.js";
 
 const SERVER_NAME = "dev-guard";
 const MCP_COMMAND = "npx";
 const MCP_ARGS = ["--no-install", "dev-guard", "mcp"];
+/** What DevGuard writes as its project-level server (plugin-setup.ts prunes exactly this). */
+export const DEVGUARD_MCP_COMMAND = MCP_COMMAND;
+export const DEVGUARD_MCP_ARGS: readonly string[] = MCP_ARGS;
 
 interface ClaudeMcpConfig {
   mcpServers?: Record<string, unknown>;
@@ -14,8 +18,9 @@ interface ClaudeMcpConfig {
 }
 
 export interface McpSetupResult {
-  claude: "created" | "updated" | "already_configured" | "warning";
-  codex: "created" | "updated" | "already_configured" | "warning";
+  /** "plugin": the DevGuard agent plugin provides this client's MCP server; the project file is not written. */
+  claude: "created" | "updated" | "already_configured" | "warning" | "plugin";
+  codex: "created" | "updated" | "already_configured" | "warning" | "plugin";
   verification: "pass" | "warning" | "skipped";
   warnings: string[];
 }
@@ -25,15 +30,16 @@ export interface McpSetupResult {
  * `.mcp.json` servers and other `.codex/config.toml` tables are preserved.
  * `dryRun` reports what would change without writing or spawning anything.
  */
-export async function ensureMcpSetup(root: string, options: { dryRun?: boolean; verify?: "always" | "on-change" } = {}): Promise<McpSetupResult> {
+export async function ensureMcpSetup(root: string, options: { dryRun?: boolean; verify?: "always" | "on-change"; integrations?: Integrations } = {}): Promise<McpSetupResult> {
   const warnings: string[] = [];
   const dryRun = Boolean(options.dryRun);
+  const integrations = options.integrations ?? {};
   const [claude, codex] = await Promise.all([
-    ensureClaudeMcp(root, dryRun).catch((error) => {
+    servedByPlugin(integrations, "claude") ? Promise.resolve("plugin" as const) : ensureClaudeMcp(root, dryRun).catch((error) => {
       warnings.push(`Claude MCP not configured: ${errorMessage(error)} Claude Code will not see prepare_task_context until this is fixed.`);
       return "warning" as const;
     }),
-    ensureCodexMcp(root, dryRun).catch((error) => {
+    servedByPlugin(integrations, "codex") ? Promise.resolve("plugin" as const) : ensureCodexMcp(root, dryRun).catch((error) => {
       warnings.push(`Codex MCP not configured: ${errorMessage(error)} Codex will not see prepare_task_context until this is fixed.`);
       return "warning" as const;
     })

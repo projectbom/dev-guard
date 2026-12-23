@@ -34,6 +34,12 @@ export async function runDoctor(root: string, args: string[] = []): Promise<void
     await runHookDoctor(root, { dryRun: args.includes("--dry-run") });
     return;
   }
+  if (args.includes("--plugin")) {
+    const [{ buildPluginDoctorReport, formatPluginDoctorReport }, { readOwnPackageVersion }] = await Promise.all([import("./plugin-doctor.js"), import("./mcp.js")]);
+    const report = await buildPluginDoctorReport(root, await readOwnPackageVersion());
+    process.stdout.write(args.includes("--json") ? `${JSON.stringify(report, null, 2)}\n` : `${formatPluginDoctorReport(report)}\n`);
+    return;
+  }
   if (args.includes("--mcp")) {
     const report = await diagnoseMcpBinding(root);
     if (args.includes("--json")) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);

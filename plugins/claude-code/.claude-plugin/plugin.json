@@ -1,0 +1,22 @@
+{
+  "name": "dev-guard",
+  "displayName": "DevGuard",
+  "version": "0.17.0-rc.0",
+  "description": "The verified state layer for AI coding agents: task context, validation evidence and handoff kept in your project's .devguard/, shared across Claude Code, Codex and the dev-guard CLI. Local-first, no API key. Requires the @dev-guard/cli npm package.",
+  "author": {
+    "name": "projectbom",
+    "url": "https://github.com/projectbom"
+  },
+  "homepage": "https://github.com/projectbom/dev-guard#readme",
+  "repository": "https://github.com/projectbom/dev-guard",
+  "license": "MIT",
+  "keywords": [
+    "devguard",
+    "verified-state",
+    "handoff",
+    "validation",
+    "mcp",
+    "ai-coding",
+    "context"
+  ]
+}

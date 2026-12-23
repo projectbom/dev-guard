@@ -1,0 +1,16 @@
+{
+  "description": "DevGuard: record the turn's completion (dev-guard done) in the project's .devguard/. Inactive in projects not set up for DevGuard.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${PLUGIN_ROOT}/scripts/dev-guard-plugin.mjs\" hook stop --client codex",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}

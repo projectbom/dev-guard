@@ -133,6 +133,9 @@ async function main(opts) {
   const dirty = run("git", ["status", "--porcelain"]).stdout;
   add("git.clean", dirty ? { status: "FAIL", detail: `${dirty.split("\n").length} changed/untracked path(s)` } : { status: "PASS", detail: `${branch} @ ${head.slice(0, 12)}` }, "commit or stash; the release is cut from a clean, pushed commit");
   add("npm.tag-policy", checkTagPolicy(version, opts.tag), "use --tag next for an rc; latest only for a final version");
+  // Agent plugins (0.17) ship from this repository's marketplace in lockstep with the CLI.
+  const plugins = run(process.execPath, [join(ROOT, "scripts/sync-plugins.mjs"), "--check"], { cwd: ROOT });
+  add("plugins.sync", plugins.ok ? { status: "PASS", detail: firstLine(plugins.stdout) } : { status: "FAIL", detail: firstLine(plugins.stderr) || "plugins out of sync" }, "node scripts/sync-plugins.mjs, then commit the generated plugin files");
 
   let packed;
   if (!existsSync(join(CLI_DIR, "dist/index.js"))) {

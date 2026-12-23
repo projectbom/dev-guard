@@ -85,9 +85,11 @@ What each AI client and environment gets, by capability, and how sure that is. G
 | Codex CLI | watch, mcp-stdio, stop-hook, pretool-hook, cli | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL |
 | Codex app (desktop) | watch, mcp-stdio, stop-hook, pretool-hook | VERIFIED | VERIFIED | PARTIAL | VERIFIED | VERIFIED | VERIFIED | NOT_TESTED | NOT_TESTED | PARTIAL |
 | Codex IDE extension | watch, mcp-stdio, stop-hook, pretool-hook | VERIFIED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | NOT_TESTED | PARTIAL |
+| Codex + DevGuard plugin | watch, mcp-stdio, stop-hook, cli | VERIFIED | VERIFIED | PARTIAL | VERIFIED | VERIFIED | PARTIAL | NOT_TESTED | NOT_TESTED | PARTIAL |
 | ChatGPT + Desktop Commander | watch, cli, dc-shell-guard | PARTIAL | VERIFIED | PARTIAL | VERIFIED | VERIFIED | VERIFIED | PARTIAL | NOT_TESTED | PARTIAL |
 | ChatGPT custom MCP connector | mcp-tunnel | — | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
 | Claude Code | watch, mcp-stdio, stop-hook, pretool-hook, cli | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL |
+| Claude Code + DevGuard plugin | watch, mcp-stdio, stop-hook, cli | VERIFIED | VERIFIED | VERIFIED | VERIFIED | VERIFIED | PARTIAL | PARTIAL | PARTIAL | PARTIAL |
 | Claude Desktop (chat) | watch, mcp-stdio | VERIFIED | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
 | Claude web / mobile / Cowork connector | mcp-http | — | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
 | Any MCP client (stdio or HTTP) | watch, mcp-stdio, mcp-http | VERIFIED | NOT_TESTED | PARTIAL | NOT_TESTED | NOT_TESTED | NOT_TESTED | — | — | — |
