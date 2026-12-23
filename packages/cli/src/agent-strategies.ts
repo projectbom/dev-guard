@@ -1,4 +1,5 @@
 import { constants, existsSync } from "node:fs";
+import { readIntegrations } from "./plugin-integration.js";
 import { access } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -48,8 +49,13 @@ export async function getAgentStrategyReport(root: string): Promise<AgentStrateg
   const codexNotifyConfig = await getCodexNotifyConfigStatus();
   const codexNotifyRuntimeVerified = matchesLine(hookStates["codex.notify"].runtimeSuccess, /hook=codex\.notify status=success\b.*source=agent_runtime\b/);
   const codexJsonlRuntimeVerified = matchesLine(hookStates["codex.turn.completed"].success, /hook=codex\.turn\.completed status=success\b/);
-  const claudeInstalled = hookStatus.claudeInstalled && hookStatus.claudeHookFile;
-  const codexStopInstalled = hookStatus.codexInstalled && hookStatus.codexHookFile;
+  // An agent served by the DevGuard plugin has its Stop hook in the plugin
+  // (`dev-guard setup --plugin …`), not in the project config.
+  const integrations = await readIntegrations(root);
+  const claudeByPlugin = integrations.claude === "plugin";
+  const codexByPlugin = integrations.codex === "plugin";
+  const claudeInstalled = (hookStatus.claudeInstalled && hookStatus.claudeHookFile) || claudeByPlugin;
+  const codexStopInstalled = (hookStatus.codexInstalled && hookStatus.codexHookFile) || codexByPlugin;
   const codexCliAvailable = commandAvailable("codex");
 
   const claudeRuntimeVerified = matchesLine(hookStates["claude.stop"].success, /hook=claude\.stop status=success\b/);
@@ -64,7 +70,11 @@ export async function getAgentStrategyReport(root: string): Promise<AgentStrateg
     runtimeVerified: claudeRuntimeVerified,
     requiresUserTrust: false,
     recommended: true,
-    next: claudeRuntimeVerified ? "Claude Stop Hook runtime verified." : "Run Claude Code in this repo and check .devguard/logs/claude-hook.log."
+    next: claudeRuntimeVerified
+      ? "Claude Stop Hook runtime verified."
+      : claudeByPlugin
+        ? "Provided by the DevGuard plugin for Claude Code: run a Claude Code turn in this repo and check .devguard/logs/claude-hook.log."
+        : "Run Claude Code in this repo and check .devguard/logs/claude-hook.log."
   };
 
   const codexNotify: AgentStrategyStatus = {
@@ -92,7 +102,11 @@ export async function getAgentStrategyReport(root: string): Promise<AgentStrateg
     runtimeVerified: codexStopRuntimeVerified,
     requiresUserTrust: true,
     recommended: false,
-    next: codexStopRuntimeVerified ? "Codex Stop Hook runtime verified." : "Open Codex TUI in this repo and run /hooks to review/trust the Stop Hook."
+    next: codexStopRuntimeVerified
+      ? "Codex Stop Hook runtime verified."
+      : codexByPlugin
+        ? "Provided by the DevGuard plugin for Codex: trust its Stop hook once in Codex (/hooks), then run a Codex turn in this repo."
+        : "Open Codex TUI in this repo and run /hooks to review/trust the Stop Hook."
   };
 
   const codexJsonlListener: AgentStrategyStatus = {

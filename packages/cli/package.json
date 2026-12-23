@@ -1,6 +1,6 @@
 {
   "name": "@dev-guard/cli",
-  "version": "0.16.0-rc.1",
+  "version": "0.17.0-rc.0",
   "private": false,
   "description": "CLI context guard for AI coding session continuity, handoff, and next-session recovery.",
   "type": "module",

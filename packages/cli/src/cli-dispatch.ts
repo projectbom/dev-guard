@@ -77,7 +77,7 @@ const FIXED_ARGUMENTS: Record<string, { flags: string[]; valued?: string[] }> = 
   "self-check": { flags: [] },
   // A client that cannot set the server's working directory (Claude Desktop,
   // most MCP clients) names the project instead.
-  mcp: { flags: [], valued: ["--project"] }
+  mcp: { flags: [], valued: ["--project", "--workspace", "--plugin-protocol"] }
 };
 
 /** Flags the legacy task flow (`runSelf`) understands. */

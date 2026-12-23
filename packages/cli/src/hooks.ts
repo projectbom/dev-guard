@@ -94,14 +94,20 @@ export async function runInstallHooks(root: string, args: string[]): Promise<voi
   console.log(`report: ${result.reportPath}`);
 }
 
-export async function installHooks(root: string, options: { force?: boolean; agent?: InstallAgent; installDispatcher?: boolean } = {}): Promise<InstallHooksResult> {
+export async function installHooks(root: string, options: { force?: boolean; agent?: InstallAgent; installDispatcher?: boolean; exclude?: ReadonlyArray<"claude" | "codex"> } = {}): Promise<InstallHooksResult> {
   const migration = await migrateLegacyDevguardDir(root, { force: options.force });
   const created: string[] = [];
   const skipped: string[] = migration.message ? [migration.message] : [];
   const agent = options.agent ?? "auto";
-  const installClaude = agent === "all" || agent === "claude" || (agent === "auto" && commandAvailable("claude"));
-  const installCodexStopHook = agent === "all" || agent === "codex" || agent === "auto";
-  const installCodexNotify = agent === "all" || agent === "codex-notify" || agent === "codex" || agent === "auto";
+  // `exclude`: agents served by the DevGuard plugin (setup/watch only) — the
+  // plugin's own Stop hook completes their turns, so no project entry is added.
+  const excludeClaude = Boolean(options.exclude?.includes("claude"));
+  const excludeCodex = Boolean(options.exclude?.includes("codex"));
+  const installClaude = !excludeClaude && (agent === "all" || agent === "claude" || (agent === "auto" && commandAvailable("claude")));
+  const installCodexStopHook = !excludeCodex && (agent === "all" || agent === "codex" || agent === "auto");
+  const installCodexNotify = !excludeCodex && (agent === "all" || agent === "codex-notify" || agent === "codex" || agent === "auto");
+  if (excludeClaude) skipped.push("Claude Code Stop Hook (provided by the DevGuard plugin for Claude Code)");
+  if (excludeCodex) skipped.push("Codex Stop Hook and notify (provided by the DevGuard plugin for Codex)");
   const files: Array<{ path: string; content: string; executable?: boolean }> = [
     ...(installClaude ? [{ path: claudeHookPath, content: shellHook("claude", claudeLogPath), executable: true }] : []),
     ...(installCodexStopHook ? [{ path: codexHookPath, content: shellHook("codex", codexLogPath), executable: true }] : []),
@@ -127,7 +133,7 @@ export async function installHooks(root: string, options: { force?: boolean; age
   }
   if (installClaude) {
     await installJsonHookConfig(root, claudeSettingsPath, createClaudeHookConfig, { ...options, mergeExisting: true }, created, skipped);
-  } else if (agent === "auto") {
+  } else if (agent === "auto" && !excludeClaude) {
     skipped.push("Claude Code Stop Hook (claude command not detected; run dev-guard install-hooks --agent claude to force)");
   }
   if (installCodexStopHook) {

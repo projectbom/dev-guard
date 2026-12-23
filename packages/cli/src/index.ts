@@ -132,10 +132,32 @@ async function main(): Promise<void> {
     // that start the server from their own directory.
     const projectIndex = process.argv.indexOf("--project", 3);
     const projectOption = projectIndex !== -1 ? process.argv[projectIndex + 1] : undefined;
-    const project = projectOption ? resolve(root, projectOption) : root;
-    if (projectOption && !(await stat(project).then((entry) => entry.isDirectory()).catch(() => false))) {
-      console.error(`dev-guard mcp: --project ${project} is not a directory. Nothing was run or written.`);
+    // `--workspace claude|codex` (0.17): started by the DevGuard agent
+    // plugin, which cannot name the project itself (see plugin-workspace.ts).
+    const workspaceIndex = process.argv.indexOf("--workspace", 3);
+    const workspace = workspaceIndex !== -1 ? process.argv[workspaceIndex + 1] : undefined;
+    const { checkPluginProtocol, isPluginClient } = await import("./plugin-integration.js");
+    const protocolProblem = checkPluginProtocol(process.argv);
+    if (protocolProblem) {
+      console.error(`dev-guard mcp: ${protocolProblem} Nothing was run or written.`);
       process.exitCode = 2;
+      return;
+    }
+    if (workspace !== undefined && !isPluginClient(workspace)) {
+      console.error(`dev-guard mcp: --workspace must be claude or codex (got ${workspace}). Nothing was run or written.`);
+      process.exitCode = 2;
+      return;
+    }
+    const claudeProjectDir = workspace === "claude" && !projectOption ? process.env.CLAUDE_PROJECT_DIR?.trim() : undefined;
+    const project = projectOption ? resolve(root, projectOption) : claudeProjectDir ? resolve(claudeProjectDir) : root;
+    if ((projectOption || claudeProjectDir) && !(await stat(project).then((entry) => entry.isDirectory()).catch(() => false))) {
+      console.error(`dev-guard mcp: ${projectOption ? "--project" : "CLAUDE_PROJECT_DIR"} ${project} is not a directory. Nothing was run or written.`);
+      process.exitCode = 2;
+      return;
+    }
+    if (workspace === "codex" && !projectOption) {
+      const { codexWorkspaceResolver } = await import("./plugin-workspace.js");
+      await runMcpServer(project, { workspaceRoot: codexWorkspaceResolver() });
       return;
     }
     await runMcpServer(project);
@@ -408,12 +430,12 @@ Hooks (agent Stop Hook strategies):
   dev-guard install-agent-instructions [--force]
 
 All commands:
-  dev-guard setup [--dry-run]
+  dev-guard setup [--dry-run] [--plugin claude|codex|all [--prune-project-entries] | --no-plugin]
   dev-guard init
   dev-guard "requirement"
   dev-guard done
   dev-guard handoff [--task "<current task>" [--continue]]
-  dev-guard mcp [--project <dir>]
+  dev-guard mcp [--project <dir>] [--workspace claude|codex]   (--workspace: started by the DevGuard agent plugin)
   dev-guard knowledge
   dev-guard status
   dev-guard reset
@@ -428,7 +450,7 @@ All commands:
                   [--poll] [--include-lockfiles] [--compact|--ultra]
                   [--no-git-observer] [--git-poll-interval <s>]
   dev-guard dashboard [--port <port>] [--no-open]
-  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run] [--governance [--json]] [--mcp [--json]]
+  dev-guard doctor [--hooks] [--agents [--fix]] [--dry-run] [--governance [--json]] [--mcp [--json]] [--plugin [--json]]
   dev-guard telemetry                 task event counts + drift telemetry summary
   dev-guard ledger [repair [--apply]] [--json]
   dev-guard ledger tasks [--older-than <days>] [--json]

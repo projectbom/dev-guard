@@ -12,6 +12,7 @@ import { devguardPaths } from "./paths.js";
 import { CODE_INDEX_LIMITS } from "./code-index-policy.js";
 import { ensureCodeIndex, readRuntimeState, writeRuntimeState, type SetupStatus, type SetupStatusStep } from "./runtime-state.js";
 import { ensureMcpSetup, type McpSetupResult } from "./mcp-setup.js";
+import { PLUGIN_CLIENTS, readIntegrations, servedByPlugin, type Integrations, type PluginClient } from "./plugin-integration.js";
 import { enumerateProjectFiles } from "./project-files.js";
 import { ensureDevguardGitIgnore, type GitIgnoreResult } from "./git-ignore.js";
 
@@ -161,12 +162,17 @@ export async function prepareProject(root: string, options: PrepareOptions = {})
   await markStep(root, startedAt, setupSteps, "agent_instructions", instructionResult.warnings.length > 0 ? "warning" : "done", instructionResult.warnings.join(" "));
 
   await markStep(root, startedAt, setupSteps, "hooks", "running");
+  // Agents served by the DevGuard plugin (`dev-guard setup --plugin …`) get
+  // neither a project MCP entry nor a project Stop hook from setup/watch.
+  const integrations = await readIntegrations(root);
+  const pluginClients = PLUGIN_CLIENTS.filter((client) => servedByPlugin(integrations, client));
+  const allByPlugin = pluginClients.length === PLUGIN_CLIENTS.length;
   const hooksAlreadyInstalled = await hasAnyHookInstall(root);
   let hooksChanged = false;
   let hookWarning: string | undefined;
-  if (!hooksAlreadyInstalled) {
+  if (!hooksAlreadyInstalled && !allByPlugin) {
     try {
-      const hookResult = await installHooks(root);
+      const hookResult = await installHooks(root, { exclude: pluginClients });
       hooksChanged = hookResult.created.length > 0;
       didWork = didWork || hooksChanged;
       const failures = hookResult.skipped.filter((line) => /failed|\berror\b|\bdenied\b/i.test(line));
@@ -188,14 +194,14 @@ export async function prepareProject(root: string, options: PrepareOptions = {})
   steps.push({
     key: "hooks",
     label: "Completion hooks",
-    status: hookWarning ? "warning" : hooksAlreadyInstalled ? "skipped" : "done",
+    status: hookWarning ? "warning" : hooksAlreadyInstalled || allByPlugin ? "skipped" : "done",
     changed: hooksChanged,
-    detail: hookWarning
+    detail: hookWarning ?? (pluginClients.length > 0 ? `provided by the DevGuard plugin for ${pluginClients.map(clientLabel).join(", ")}` : undefined)
   });
   await markStep(root, startedAt, setupSteps, "hooks", hookWarning ? "warning" : "done", hookWarning);
 
   await markStep(root, startedAt, setupSteps, "mcp", "running");
-  const mcpResult = await ensureMcpSetup(root, { verify: options.verifyMcp ?? "on-change" });
+  const mcpResult = await ensureMcpSetup(root, { verify: options.verifyMcp ?? "on-change", integrations });
   const mcpChanged = mcpResult.claude === "created" || mcpResult.claude === "updated" || mcpResult.codex === "created" || mcpResult.codex === "updated";
   didWork = didWork || mcpChanged;
   warnings.push(...mcpResult.warnings);
@@ -250,7 +256,7 @@ export async function prepareProject(root: string, options: PrepareOptions = {})
       knowledge: knowledgeStatus,
       instructions: instructionResult,
       mcp: mcpResult,
-      hooksInstalled: hooksAlreadyInstalled || hooksChanged,
+      hooksInstalled: hooksAlreadyInstalled || hooksChanged || allByPlugin,
       gitIgnore,
       summary,
       gitRoot
@@ -334,7 +340,7 @@ export interface SetupPlanEntry {
  * the same decisions, evaluated without writing a single file, starting a
  * server, or recording setup status.
  */
-export async function planProjectSetup(root: string): Promise<SetupPlanEntry[]> {
+export async function planProjectSetup(root: string, overrides: { integrations?: Integrations } = {}): Promise<SetupPlanEntry[]> {
   const plan: SetupPlanEntry[] = [];
   const missing = (await planInitialProjectFiles(root)).filter((file) => file.status === "missing").map((file) => file.path);
   plan.push({ key: "config", label: "DevGuard workspace", action: missing.length > 0 ? "create" : "unchanged", detail: missing.length > 0 ? missing.join(", ") : undefined });
@@ -370,19 +376,37 @@ export async function planProjectSetup(root: string): Promise<SetupPlanEntry[]> 
     });
   }
 
+  const integrations = overrides.integrations ?? (await readIntegrations(root));
+  const pluginClients = PLUGIN_CLIENTS.filter((client) => servedByPlugin(integrations, client));
   const hooksInstalled = await hasAnyHookInstall(root);
-  plan.push({ key: "hooks", label: "Completion hooks", action: hooksInstalled ? "unchanged" : "create", detail: hooksInstalled ? "outdated generated scripts are refreshed in place" : undefined });
+  const allByPlugin = pluginClients.length === PLUGIN_CLIENTS.length;
+  plan.push({
+    key: "hooks",
+    label: "Completion hooks",
+    action: hooksInstalled || allByPlugin ? "unchanged" : "create",
+    detail: hooksInstalled
+      ? "outdated generated scripts are refreshed in place"
+      : allByPlugin
+        ? "provided by the DevGuard plugin for Claude Code, Codex"
+        : pluginClients.length > 0
+          ? `${pluginClients.includes("claude") ? "Codex" : "Claude Code"} hooks created; ${pluginClients.map(clientLabel).join(", ")}: provided by the DevGuard plugin`
+          : undefined
+  });
 
-  const mcp = await ensureMcpSetup(root, { dryRun: true });
+  const mcp = await ensureMcpSetup(root, { dryRun: true, integrations });
   for (const [label, result] of [["Claude MCP (.mcp.json)", mcp.claude], ["Codex MCP (.codex/config.toml)", mcp.codex]] as const) {
     plan.push({
       key: "mcp",
       label,
       action: result === "created" ? "create" : result === "updated" ? "update" : result === "warning" ? "warning" : "unchanged",
-      detail: result === "warning" ? mcp.warnings.join(" ") : result === "updated" ? "dev-guard entry only; other servers kept" : undefined
+      detail: result === "warning" ? mcp.warnings.join(" ") : result === "updated" ? "dev-guard entry only; other servers kept" : result === "plugin" ? "provided by the DevGuard plugin; not written" : undefined
     });
   }
   return plan;
+}
+
+function clientLabel(client: PluginClient): string {
+  return client === "claude" ? "Claude Code" : "Codex";
 }
 
 function knowledgeDetail(status: Awaited<ReturnType<typeof getProjectKnowledgeRefreshStatus>>): string | undefined {

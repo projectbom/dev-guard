@@ -3,6 +3,9 @@ import { resolveAIAssistOptIn } from "./config.js";
 import { getHookStatus } from "./hooks.js";
 import { readProjectKnowledge } from "./knowledge.js";
 import { planProjectSetup, prepareProject, validateProjectRoot, type PrepareResult, type SetupPlanEntry } from "./prepare.js";
+import { ensureInitialProjectFiles } from "./init.js";
+import { PLUGIN_CLIENTS, parsePluginClients, readIntegrations, writeIntegrations, type Integrations, type PluginClient } from "./plugin-integration.js";
+import { findDevguardProjectEntries, pruneDevguardProjectEntries } from "./plugin-setup.js";
 
 export { validateProjectRoot };
 
@@ -21,9 +24,69 @@ export async function runSetup(root: string, args: string[] = []): Promise<void>
     return;
   }
 
-  if (args.includes("--dry-run")) {
-    printPlan(await planProjectSetup(root));
+  // Agent plugins (0.17): `--plugin claude|codex|all` marks agents whose MCP
+  // server and Stop hook come from the DevGuard plugin; `--no-plugin` goes
+  // back to project-level entries; `--prune-project-entries` removes
+  // DevGuard's own project-level entries for plugin agents.
+  const pluginIndex = args.indexOf("--plugin");
+  const pluginValue = pluginIndex !== -1 ? args[pluginIndex + 1] : undefined;
+  const noPlugin = args.includes("--no-plugin");
+  const prune = args.includes("--prune-project-entries");
+  if (pluginIndex !== -1 && (!pluginValue || pluginValue.startsWith("-"))) {
+    console.error("dev-guard setup: --plugin needs claude, codex or all (comma-separated). Nothing was written.");
+    process.exitCode = 2;
     return;
+  }
+  const parsed = parsePluginClients(pluginValue);
+  if (parsed.invalid.length > 0) {
+    console.error(`dev-guard setup: unknown --plugin agent ${parsed.invalid.join(", ")} (use claude, codex or all). Nothing was written.`);
+    process.exitCode = 2;
+    return;
+  }
+  if (noPlugin && pluginIndex !== -1) {
+    console.error("dev-guard setup: --plugin and --no-plugin cannot be combined. Nothing was written.");
+    process.exitCode = 2;
+    return;
+  }
+  const integrationChanges: Integrations = noPlugin
+    ? { claude: "project", codex: "project" }
+    : Object.fromEntries(parsed.clients.map((client) => [client, "plugin"]));
+
+  if (args.includes("--dry-run")) {
+    const current = await readIntegrations(root);
+    const effective: Integrations = { ...current };
+    for (const client of PLUGIN_CLIENTS) {
+      if (integrationChanges[client] === "project") delete effective[client];
+      else if (integrationChanges[client] === "plugin") effective[client] = "plugin";
+    }
+    printPlan(await planProjectSetup(root, { integrations: effective }));
+    const pluginClients = PLUGIN_CLIENTS.filter((client) => effective[client] === "plugin");
+    if (pluginClients.length > 0) {
+      const entries = await findDevguardProjectEntries(root, pluginClients);
+      if (entries.length > 0) {
+        console.log("");
+        console.log(prune ? "Would remove (DevGuard's own project entries; the plugin provides these)" : "DevGuard project entries that would run next to the plugin");
+        for (const entry of entries) console.log(`  ${entry.file} — ${entry.kind === "mcp" ? "dev-guard MCP server" : "DevGuard Stop hook"} (${entry.client === "claude" ? "Claude Code" : "Codex"})`);
+      }
+    }
+    return;
+  }
+
+  if (Object.keys(integrationChanges).length > 0) {
+    try {
+      // The DevGuard workspace (config.json with its defaults) exists before
+      // the integration choice is written into it.
+      await ensureInitialProjectFiles(root);
+      const written = await writeIntegrations(root, integrationChanges);
+      if (written.changed) {
+        const plugin = PLUGIN_CLIENTS.filter((client) => written.integrations[client] === "plugin");
+        console.log(`Plugin integration: ${plugin.length > 0 ? plugin.map(clientLabel).join(", ") : "none (project-level MCP and hooks)"} (saved in .devguard/config.json)`);
+      }
+    } catch (error) {
+      console.error(`dev-guard setup: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   const startedAt = Date.now();
@@ -39,6 +102,38 @@ export async function runSetup(root: string, args: string[] = []): Promise<void>
   }
   const elapsedMs = Date.now() - startedAt;
   await printSummary(root, result, elapsedMs);
+  await reportPluginEntries(root, prune);
+}
+
+function clientLabel(client: PluginClient): string {
+  return client === "claude" ? "Claude Code" : "Codex";
+}
+
+/**
+ * Plugin agents: DevGuard's own project-level MCP/Stop entries would run a
+ * second server and a second Stop next to the plugin's. Listed by default;
+ * removed (exact DevGuard entries only) with --prune-project-entries.
+ */
+async function reportPluginEntries(root: string, prune: boolean): Promise<void> {
+  const integrations = await readIntegrations(root);
+  const pluginClients = PLUGIN_CLIENTS.filter((client) => integrations[client] === "plugin");
+  if (pluginClients.length === 0) return;
+  if (prune) {
+    const pruned = await pruneDevguardProjectEntries(root, pluginClients);
+    if (pruned.removed.length === 0 && pruned.kept.length === 0) return;
+    console.log("");
+    console.log("Project entries");
+    for (const entry of pruned.removed) console.log(`  removed: ${entry.file} — ${entry.kind === "mcp" ? "dev-guard MCP server" : "DevGuard Stop hook"} (${clientLabel(entry.client)})`);
+    for (const entry of pruned.kept) console.log(`  kept:    ${entry.file} — ${entry.reason}`);
+    if (pruned.trackedFiles.length > 0) console.log(`  note: ${pruned.trackedFiles.join(", ")} ${pruned.trackedFiles.length === 1 ? "is" : "are"} tracked by Git; teammates who rely on the project entries need them, so review before committing.`);
+    return;
+  }
+  const entries = await findDevguardProjectEntries(root, pluginClients);
+  if (entries.length === 0) return;
+  console.log("");
+  console.log("Project entries next to the plugin");
+  for (const entry of entries) console.log(`  ${entry.file} — ${entry.kind === "mcp" ? "dev-guard MCP server (the agent sees DevGuard's tools twice)" : "DevGuard Stop hook (the plugin's Stop hook defers to it)"} (${clientLabel(entry.client)})`);
+  console.log("  Remove DevGuard's own entries (nothing else is touched): dev-guard setup --plugin " + pluginClients.join(",") + " --prune-project-entries");
 }
 
 function printPlan(plan: SetupPlanEntry[]): void {
@@ -96,7 +191,7 @@ async function printSummary(root: string, result: PrepareResult, elapsedMs: numb
     for (const [label, value] of commands) printLine(label, value ?? "not detected");
   }
 
-  const mcpState = (value: string) => (value === "warning" ? "warning" : "ready");
+  const mcpState = (value: string) => (value === "warning" ? "warning" : value === "plugin" ? "provided by the DevGuard plugin" : "ready");
   console.log("");
   console.log("Integrations");
   printLine("Claude MCP", mcpState(result.facts.mcp.claude));
@@ -104,7 +199,10 @@ async function printSummary(root: string, result: PrepareResult, elapsedMs: numb
   printLine("MCP server check", result.facts.mcp.verification === "pass" ? "prepare_task_context available" : result.facts.mcp.verification);
   printLine("Agent instructions", result.facts.instructions.warnings.length > 0 ? "warning" : "ready (AGENTS.md, CLAUDE.md)");
   const hooks = [hookStatus?.claudeInstalled && hookStatus.claudeHookFile ? "Claude" : undefined, hookStatus?.codexInstalled && hookStatus.codexHookFile ? "Codex" : undefined].filter(Boolean);
-  printLine("Completion hook", hooks.length > 0 ? `ready (${hooks.join(", ")})` : result.facts.hooksInstalled ? "configured" : "not installed — run dev-guard done manually");
+  const integrations = await readIntegrations(root);
+  const pluginHooks = PLUGIN_CLIENTS.filter((client) => integrations[client] === "plugin").map(clientLabel);
+  const hookParts = [...hooks, ...pluginHooks.map((label) => `${label} via plugin`)];
+  printLine("Completion hook", hookParts.length > 0 ? `ready (${hookParts.join(", ")})` : result.facts.hooksInstalled ? "configured" : "not installed — run dev-guard done manually");
 
   console.log("");
   console.log("AI");

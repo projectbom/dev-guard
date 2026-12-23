@@ -154,6 +154,28 @@ export const CLIENT_SUPPORT: ClientSupport[] = [
     }
   },
   {
+    id: "codex-plugin",
+    provider: "openai",
+    client: "Codex + DevGuard plugin",
+    surfaces: ["terminal", "Codex app (desktop, not tested)"],
+    adapters: ["watch", "mcp-stdio", "stop-hook", "cli"],
+    location: "local",
+    detection: "each tool call's _meta.threadId; the project is the workspace the thread's rollout records (OBSERVED), else an agent-reported projectRoot",
+    setup: ["codex plugin marketplace add <clone of this repo>, then codex plugin add dev-guard@dev-guard", "dev-guard setup --plugin codex in the project", "trust the DevGuard Stop hook once in /hooks"],
+    limits: ["plugin hooks run only after the user trusts them in /hooks", "local MCP and plugin hooks do not run in cloud tasks", "`codex exec` (approval never) refuses MCP tool calls unless pre-approved"],
+    capabilities: {
+      FILE_CHANGES: WATCH_FILES,
+      CONTEXT: c("PARTIAL", "REAL_CLIENT", "real Codex CLI 0.157 app-server called the plugin's prepare_task_context, bound from the thread rollout (12-23); no model-driven call yet"),
+      SESSION_IDENTITY: c("PARTIAL", "REAL_CLIENT", "owner thread from _meta.threadId; provider recorded as AGENT_REPORTED"),
+      TASK_LIFECYCLE: c("SUPPORTED_NOT_TESTED", "SERVER_TEST", "the plugin Stop hook command closed the owning thread's task and ignored a foreign thread with Codex-shaped payloads; a real Codex Stop after a model turn was not observed"),
+      VALIDATION_EVIDENCE: c("SUPPORTED_NOT_TESTED", "SERVER_TEST", "same record_validation_result tool as the project MCP server"),
+      HANDOFF: c("PARTIAL", "REAL_CLIENT", "continued a Claude Code plugin task in the same .devguard/ through app-server (test driver, not a model)"),
+      POLICY_APPLIED: c("SUPPORTED_NOT_TESTED", "DOCS", "the opt-in project hook (install-hooks --agent codex-policy) still applies; the plugin adds none"),
+      RISKY_ACTION_BLOCK: c("SUPPORTED_NOT_TESTED", "DOCS"),
+      EXTERNAL_CHANGE_CHECK: EXTERNAL_EXEC
+    }
+  },
+  {
     id: "chatgpt-desktop-commander",
     provider: "openai",
     client: "ChatGPT + Desktop Commander",
@@ -216,6 +238,28 @@ export const CLIENT_SUPPORT: ClientSupport[] = [
       HANDOFF: c("VERIFIED", "DOGFOOD", "its outcome was resumed by real Codex in the E2E; continues other agents' tasks daily"),
       POLICY_APPLIED: c("PARTIAL", "SERVER_TEST", "Bash tool with the claude-policy hook (tested with recorded hook inputs)"),
       RISKY_ACTION_BLOCK: c("PARTIAL", "SERVER_TEST", "guard asks, strict denies — Bash only, hook installed; no real-session block recorded yet"),
+      EXTERNAL_CHANGE_CHECK: EXTERNAL_EXEC
+    }
+  },
+  {
+    id: "claude-code-plugin",
+    provider: "anthropic",
+    client: "Claude Code + DevGuard plugin",
+    surfaces: ["terminal", "VS Code / JetBrains"],
+    adapters: ["watch", "mcp-stdio", "stop-hook", "cli"],
+    location: "local",
+    detection: "CLAUDE_CODE_SESSION_ID in the plugin MCP server's environment (OBSERVED); the project comes from CLAUDE_PROJECT_DIR",
+    setup: ["claude plugin marketplace add <clone of this repo>, then claude plugin install dev-guard@dev-guard", "dev-guard setup --plugin claude in the project (no .mcp.json / settings Stop hook is written)"],
+    limits: ["needs the dev-guard CLI on PATH (or DEV_GUARD_CLI); the plugin never installs it", "local plugins are not loaded in Claude Code on the web", "the plugin adds no PreToolUse policy hook"],
+    capabilities: {
+      FILE_CHANGES: WATCH_FILES,
+      CONTEXT: c("VERIFIED", "REAL_CLIENT", "real Claude Code 2.1.197 session with the installed plugin called prepare_task_context (12-23)"),
+      SESSION_IDENTITY: c("VERIFIED", "REAL_CLIENT", "provider claude OBSERVED, owner thread recorded"),
+      TASK_LIFECYCLE: c("VERIFIED", "REAL_CLIENT", "the plugin's Stop hook ran dev-guard done and closed the task"),
+      VALIDATION_EVIDENCE: c("VERIFIED", "REAL_CLIENT", "npm test recorded as verification MATCHED (OBSERVED)"),
+      HANDOFF: c("PARTIAL", "REAL_CLIENT", "continued by the Codex plugin through Codex app-server; that call came from a test driver, not a model"),
+      POLICY_APPLIED: c("PARTIAL", "SERVER_TEST", "the opt-in project hook (install-hooks --agent claude-policy) still applies; the plugin adds none"),
+      RISKY_ACTION_BLOCK: c("PARTIAL", "SERVER_TEST", "same as Claude Code with the claude-policy hook"),
       EXTERNAL_CHANGE_CHECK: EXTERNAL_EXEC
     }
   },
