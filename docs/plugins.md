@@ -64,22 +64,18 @@ The plugin acts only in a project that is set up for DevGuard (`.devguard/config
   The plugin never installs or updates the CLI for you. Without it, the plugin's MCP server offers one tool, `dev_guard_setup_status`, that returns the install command, and the Stop hook prints the same note in projects that are set up for DevGuard.
 - No account, API key, cloud service or network access is needed.
 
-The plugin marketplace lives in this repository: `.claude-plugin/marketplace.json` for Claude Code and `.agents/plugins/marketplace.json` for Codex. Until the plugins are released on GitHub `main`, install them from a clone (the verified path):
-
-```bash
-git clone https://github.com/projectbom/dev-guard.git
-```
+The plugin marketplace lives in this repository: `.claude-plugin/marketplace.json` for Claude Code and `.agents/plugins/marketplace.json` for Codex. Both agents can add it straight from GitHub (`projectbom/dev-guard`), or from a local clone.
 
 ## Claude Code plugin setup
 
 1. Add the marketplace and install the plugin (user scope by default):
 
    ```bash
-   claude plugin marketplace add ./dev-guard
+   claude plugin marketplace add projectbom/dev-guard
    claude plugin install dev-guard@dev-guard
    ```
 
-   After the release is on GitHub `main`, `claude plugin marketplace add projectbom/dev-guard` is the official form of the same step. It has not been verified against GitHub yet.
+   From a clone instead: `git clone https://github.com/projectbom/dev-guard.git`, then `claude plugin marketplace add ./dev-guard`. To pin a branch or tag: `claude plugin marketplace add 'projectbom/dev-guard#<ref>'`.
 
 2. Set the project up once, in its root:
 
@@ -109,11 +105,11 @@ For a one-session try without installing, use `claude --plugin-dir ./dev-guard/p
 1. Add the marketplace and install the plugin:
 
    ```bash
-   codex plugin marketplace add ./dev-guard
+   codex plugin marketplace add projectbom/dev-guard
    codex plugin add dev-guard@dev-guard
    ```
 
-   After the release is on GitHub `main`, `codex plugin marketplace add projectbom/dev-guard` is the official form. It has not been verified against GitHub yet.
+   From a clone instead: `codex plugin marketplace add ./dev-guard`. To pin a branch or tag: `codex plugin marketplace add projectbom/dev-guard --ref <ref>`.
 
 2. Set the project up once, in its root:
 
@@ -128,12 +124,12 @@ For a one-session try without installing, use `claude --plugin-dir ./dev-guard/p
 
 4. Start a new Codex session. The skills appear as `dev-guard:workflow`, `dev-guard:setup` and `dev-guard:status`.
 
-With `codex exec` (non-interactive, approval policy `never`), Codex refuses MCP tool calls unless they are pre-approved. This is Codex behaviour that applies to every MCP server, and DevGuard does not change it.
+With `codex exec` (non-interactive, approval policy `never`), Codex refuses MCP tool calls unless they are pre-approved. This is Codex behaviour that applies to every MCP server, and DevGuard does not change it. In that case the agent can still use the CLI (`dev-guard agent start|run|finish`), and the Stop hook still runs. With `codex exec --approve-for-me`, Codex's automatic review approved DevGuard's MCP calls in our runs.
 
 Update, disable, uninstall:
 
 ```bash
-codex plugin marketplace upgrade dev-guard   # Git marketplaces only
+codex plugin marketplace upgrade dev-guard   # Git marketplaces only: fetches the new revision
 codex plugin add dev-guard@dev-guard          # installs the marketplace's current version
 codex plugin remove dev-guard@dev-guard
 codex plugin marketplace remove dev-guard
@@ -187,7 +183,9 @@ dev-guard setup --plugin claude,codex --prune-project-entries
 
 Your other servers, hooks, permissions and TOML tables are kept. An entry you edited by hand is kept and reported. If a changed file is tracked by Git, setup says so: teammates who use the CLI without the plugin may rely on it, so review before committing. DevGuard's generated scripts in `.devguard/hooks/` stay; they are harmless without a registration.
 
-To go back to project-level entries: `dev-guard setup --no-plugin` (then `dev-guard setup` or `dev-guard watch` writes them again).
+Afterwards, `dev-guard setup`, `dev-guard watch` and a bare `dev-guard install-hooks` (or `--agent all`) leave the plugin agents' project entries out. Naming the agent, `dev-guard install-hooks --agent claude`, is an explicit request: it installs the project hook, and the plugin's Stop hook then defers to it.
+
+To go back to project-level entries: `dev-guard setup --no-plugin`. It writes DevGuard's MCP entries again and re-registers DevGuard's Stop hook for each agent that was on the plugin, merged next to your own hooks. In our rollback test, the four project files came back byte-identical to the entries a 0.13 setup had committed.
 
 A project used by several people can mix both ways. Plugin users run `setup --plugin …` (the choice is stored in the gitignored `.devguard/config.json` on their own machine), and everyone else keeps the committed project entries. Plugin users then see DevGuard's tools twice, as described above.
 
@@ -197,16 +195,16 @@ A project used by several people can mix both ways. Plugin users run `setup --pl
 |---|---|---|---|
 | Agent versions verified | Claude Code 2.1.197 | Codex CLI 0.157.0 | — |
 | Manifest | `.claude-plugin/plugin.json` (passes `claude plugin validate --strict`) | `.codex-plugin/plugin.json` (read by Codex CLI 0.157; the newer portable root `plugin.json` is not used yet) | — |
-| Install / list / disable / enable / update / uninstall / reinstall | verified (local marketplace) | install, list, version update, remove, reinstall, config disable verified (local marketplace) | — |
-| GitHub marketplace (`owner/repo`) | official form, not yet verified | official form, not yet verified | — |
-| MCP tools in a real session | verified (real Claude Code session) | verified through Codex app-server (`mcpServer/tool/call`), no model turn | `dev-guard mcp` (unchanged) |
-| Stop hook in a real session | verified | Stop hook command verified with a Codex-shaped payload; plugin hook pipeline verified with a trusted SessionStart hook; a real Codex Stop after a model turn not verified yet | project hooks (unchanged) |
+| Install / list / disable / enable / update / uninstall / reinstall | verified (local and GitHub marketplace) | install, list, version update, remove, reinstall, config disable verified (local marketplace); install, update, remove verified from GitHub | — |
+| GitHub marketplace (`owner/repo`) | verified: add, install, update to a new version, uninstall, marketplace remove (from a release branch ref) | verified: add, install, `marketplace upgrade` + add for a new version, remove, marketplace remove (from a release branch ref) | — |
+| MCP tools in a real session | verified (real Claude Code sessions; one DevGuard server when the project entries are pruned) | verified in a real model turn (`codex exec --approve-for-me`), bound from the thread rollout | `dev-guard mcp` (unchanged) |
+| Stop hook in a real session | verified (closes the task; defers to a project hook that is still registered) | verified: after a real model turn the trusted plugin Stop hook ran `done` and closed the task | project hooks (unchanged) |
 | Skills recognized | verified (`claude plugin details`, real session) | verified (`codex debug prompt-input`) | — |
-| Desktop app | not tested | ChatGPT desktop app not tested (plugin hooks are documented for manually installed plugins in the desktop app) | — |
+| Desktop app | not tested (Claude desktop) | not tested (ChatGPT/Codex desktop app; plugin hooks are documented for manually installed plugins there) | — |
 | Web / cloud sessions | not supported: local plugins are not loaded there | not supported: local MCP and plugin hooks do not run in cloud tasks | NOT_OBSERVABLE for cloud-only work |
-| macOS | verified | verified (app-server) | verified (CI) |
-| Linux | not run (launcher has no platform-specific code; CLI CI on Ubuntu is experimental) | not run | experimental CI |
-| Windows | not run (launcher looks for npm's `dev-guard.cmd` layout; untested) | not run | not run |
+| macOS | verified (real sessions) | verified (real model turns) | verified (CI, required) |
+| Linux | automated only: the plugin tests (launcher, MCP binding, Stop hook, setup, doctor) pass on hosted Ubuntu CI; no real agent session run | same as Claude Code | experimental CI: 5 watch/timing tests fail on Ubuntu, the same on `main` |
+| Windows | not run (the launcher looks for npm's `dev-guard.cmd` layout; untested) | not run | not run, no CI |
 
 Version policy: plugins and CLI ship with the same version number. A plugin needs a CLI at or above its `MIN_CLI_VERSION`. The CLI keeps older plugin protocols working, and refuses a newer protocol with the update command. Public plugin directories: OpenAI's public plugin directory does not accept plugins that contain lifecycle hooks, and local MCP submissions are limited to approved partners. Claude Code's official marketplace requires a separate submission. Neither has been submitted. Distribution is this repository's marketplace.
 
@@ -240,7 +238,7 @@ The launcher adds one Node.js start to MCP startup, about 35 ms. The plugin Stop
 
 ## Uninstall
 
-- `claude plugin uninstall dev-guard@dev-guard` / `codex plugin remove dev-guard@dev-guard` remove only the plugin from the agent. Then `claude plugin marketplace remove dev-guard` / `codex plugin marketplace remove dev-guard` if you no longer want the marketplace.
+- `claude plugin uninstall dev-guard@dev-guard` / `codex plugin remove dev-guard@dev-guard` remove only the plugin from the agent. Then `claude plugin marketplace remove dev-guard` / `codex plugin marketplace remove dev-guard` if you no longer want the marketplace. Claude Code keeps its own copies of earlier plugin versions in `~/.claude/plugins/cache/` after uninstalling (agent behaviour; nothing loads them), and Codex leaves an empty cache folder.
 - Project data is never deleted: `.devguard/`, its ledger, validation history and reports stay. After uninstalling, either run `dev-guard setup --no-plugin` so setup/watch write project-level MCP and hook entries again, or keep the project as is.
 - To remove DevGuard from a project entirely, delete `.devguard/` and the DevGuard section between `<!-- dev-guard-section-start -->` and `<!-- dev-guard-section-end -->` in `AGENTS.md` / `CLAUDE.md` yourself. DevGuard does not delete your data.
 - The CLI: `npm uninstall -g @dev-guard/cli`.
@@ -257,9 +255,9 @@ The launcher adds one Node.js start to MCP startup, about 35 ms. The plugin Stop
 
 ## Known limitations
 
-- A real Codex Stop hook after a model turn has not been observed yet. The Codex hook pipeline, trust model, MCP tools and skills were verified without a model call, and the Stop hook command was verified with a Codex-shaped payload.
-- GitHub marketplace installs (`owner/repo`) are unverified until the plugins are on GitHub.
-- Desktop apps (Claude desktop, ChatGPT/Codex desktop) and Linux/Windows have not been run.
+- Desktop apps (Claude desktop, ChatGPT/Codex desktop) have not been run. Linux is covered only by the automated tests on hosted Ubuntu CI. Windows has not been run.
+- GitHub installs were verified from the release branch (`#<ref>` / `--ref`). The unpinned `projectbom/dev-guard` form reads the default branch, which has the plugins once this release is merged.
+- In `codex exec` with approval policy `never`, MCP calls are refused (Codex behaviour); the Stop hook still runs.
 - Codex binding falls back to an agent-reported `projectRoot` only when the thread's rollout is not visible.
 - `codex plugin marketplace upgrade` works for Git marketplaces only. For a local marketplace, run `codex plugin add dev-guard@dev-guard` again after pulling.
 - Plugin hooks and MCP servers do not run in Claude Code on the web or in ChatGPT/Codex cloud tasks. Work done only there is `NOT_OBSERVABLE` until it reaches a local worktree.
@@ -272,4 +270,10 @@ The release candidate was checked on macOS with the packed `@dev-guard/cli` tarb
 - A real Claude Code session with the installed plugin. In one turn it ran `prepare_task_context`, edited files, ran `npm test` and recorded it (`verification: MATCHED`, OBSERVED), recorded the outcome, and the plugin Stop hook closed the task in the project.
 - Codex: marketplace add, plugin add, version update, remove, reinstall and config disable. Through `codex app-server`: hooks listed as plugin hooks (`untrusted` until trusted), the MCP server connected with the four tools, `prepare_task_context` bound to the workspace from the thread's rollout, and the task continued the Claude Code task in the same `.devguard/`. Plugin Stop hook command with Codex-shaped payloads: a foreign thread's Stop did not close the task, the owning thread's did.
 - Launcher with no CLI, an old CLI and the current CLI. Automated tests: `packages/cli/test/agent-plugins.test.js`.
+- **2026-12-23, from GitHub** (CLI tarball installed into a temporary prefix; isolated `CLAUDE_CONFIG_DIR` / `CODEX_HOME`):
+  - Both agents added the marketplace from `projectbom/dev-guard` at the release branch and installed the plugin. The installed files were byte-identical to `plugins/claude-code` / `plugins/codex`. A version bump pushed to a throwaway branch was picked up by `claude plugin marketplace update` + `plugin update` and by `codex plugin marketplace upgrade` + `plugin add`. Uninstall and marketplace removal left both agents with no DevGuard entry.
+  - README path for a new user: fresh clone, local marketplace in both agents, `dev-guard setup --plugin claude,codex` in a new project. No project MCP or Stop entry was written, and `doctor --plugin` was OK.
+  - Real Claude Code sessions, using the GitHub-installed plugin files. Plugin only: the one DevGuard MCP server was `plugin:dev-guard:dev-guard`, `npm test` was MATCHED, and the plugin Stop hook closed the task. With the project entries a CLI user already had: the plugin Stop hook logged `status=deferred`, the project hook ran once, and there was one TASK_CLOSED.
+  - Real Codex model turns, in a separate login and Codex home, with the hook trusted by the user in `/hooks`. `codex exec --approve-for-me` called `prepare_task_context` and `record_validation_result` through the plugin (MATCHED), and the plugin Stop hook (`via=plugin`) closed the task. In plain `codex exec` the MCP calls were refused (approval policy `never`). The agent used the CLI, and the Stop hook ran without closing the task twice.
+  - Migration of a project set up by CLI 0.13.0: `doctor --plugin` flagged both duplicates. `setup --plugin claude,codex --prune-project-entries` removed exactly DevGuard's four entries and noted that the files are tracked. Rollback with `setup --no-plugin` restored them byte-identical. CLI 0.16.0-rc.1 and 0.13.0 then ran `done` and `status` on the same `.devguard/`.
 - The cross-agent demo, `node demo/cross-agent/run-demo.mjs`, runs the CLI and the plugin Stop hook through Claude → Codex takeover → STALE → parallel worktrees → lease conflict ([demo/cross-agent](../demo/cross-agent/README.md)).

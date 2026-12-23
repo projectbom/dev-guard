@@ -8,7 +8,7 @@
 - **CLI:**
   - `mcp --workspace claude|codex`: per-call project binding; Codex binds through the calling thread's rollout and fails closed when it cannot.
   - `hook plugin-stop`: defers to a project Stop hook, writes the same hook-state lines with `via=plugin`.
-  - `setup --plugin … [--prune-project-entries] | --no-plugin` and `doctor --plugin`.
+  - `setup --plugin … [--prune-project-entries] | --no-plugin` and `doctor --plugin`. A bare `install-hooks` keeps plugin agents out, and `--no-plugin` re-registers DevGuard's Stop hooks (both found in the release verification).
   - Plugin rows in `agent support`.
   - Existing commands, MCP tools and files are unchanged.
 - **Docs and demo:** README first screen, `docs/plugins.md`, `CONTRIBUTING.md`, and `demo/cross-agent` (Claude → Codex takeover → STALE → parallel worktrees → lease conflict).

@@ -4,7 +4,7 @@
 
 DevGuard now has an official plugin for **Claude Code** and one for **Codex**. Both are thin launchers over the same `dev-guard` CLI. Each provides DevGuard's MCP tools, a Stop hook that records each turn's completion, and three skills (`workflow`, `setup`, `status`). Everything they record goes into the project's own `.devguard/`, the same state the standalone CLI and the other agent use. The plugins contain no analyzer, ledger, verifier or policy engine. Setup, migration, compatibility, troubleshooting, uninstall and limits are in the [plugin guide](./plugins.md).
 
-**Upgrading from npm `latest` (0.13.0):** read [v0.14.0](./release-notes-v0.14.0.md), [v0.15.0](./release-notes-v0.15.0.md) and [v0.16.0](./release-notes-v0.16.0.md) too. 0.16.0-rc.1 was tagged on GitHub but not published to npm.
+**Upgrading from npm `latest` (0.13.0):** read [v0.14.0](./release-notes-v0.14.0.md), [v0.15.0](./release-notes-v0.15.0.md) and [v0.16.0](./release-notes-v0.16.0.md) too. 0.17.0-rc.0 contains every change of 0.16.0-rc.1 (lease release ownership included). 0.16.0-rc.1 is on npm under `next`, and 0.17.0-rc.0 replaces it there. There is no separate 0.16 publish.
 
 ## What is new
 
@@ -33,6 +33,8 @@ DevGuard now has an official plugin for **Claude Code** and one for **Codex**. B
   - `--prune-project-entries` removes only entries that are exactly DevGuard's own, and keeps and names hand-edited ones.
   - A wrong value is a usage error (exit 2) that writes nothing.
 - `dev-guard doctor --plugin [--json]` (read-only): plugin installed or enabled in each agent, project integrations, duplicate entries, each with its fix.
+- `dev-guard install-hooks` with no agent (or `--agent all`) leaves out the agents the project serves through the plugin, as setup and watch do, so it never undoes a migration. `--agent claude|codex` still installs, and the output notes that the plugin's Stop hook defers to that hook. (Found in the release verification: a bare `install-hooks` re-registered the Claude Code Stop hook.)
+- `dev-guard setup --no-plugin` re-registers DevGuard's Stop hook for each agent that was on the plugin, merged next to the user's hooks. Before, it restored only the MCP entries, and setup's summary still said "Completion hook: ready". The summary now reports a hook as ready only when the agent config names DevGuard's Stop script. (Found in the release verification.)
 - `dev-guard agent support`: new rows "Claude Code + DevGuard plugin" and "Codex + DevGuard plugin".
 - Plugin protocol 1. The CLI refuses a newer protocol with the update command, and keeps older ones working.
 
@@ -56,7 +58,20 @@ DevGuard now has an official plugin for **Claude Code** and one for **Codex**. B
 
 All on macOS:
 
-- **Tests:** build plus the CLI suite: 660 tests, 660 pass, including 22 new plugin tests.
+- **Tests:** build plus the CLI suite: 661 tests, 661 pass, including 23 new plugin tests. Hosted CI: macOS on Node 22 and 24 (required) green. On Ubuntu (experimental), every plugin test passes; 5 watch/timing tests fail there, the same 5 as on `main`.
+- **From GitHub (2026-12-23):**
+  - Claude Code and Codex both added the marketplace from `projectbom/dev-guard` (release branch ref) and installed byte-identical plugin files. They updated to a bumped version pushed to a throwaway branch, then uninstalled and removed the marketplace cleanly.
+  - The README's new-user path worked from a fresh clone.
+- **Real Codex model turns (Codex CLI 0.157, separate login and home, hook trusted by the user in `/hooks`):**
+  - The plugin's MCP tools bound to the project through the thread's rollout, and `npm test` was MATCHED.
+  - The plugin Stop hook (`via=plugin`) closed the task.
+  - In plain `codex exec`, MCP calls were refused by Codex's approval policy. The CLI fallback worked, and the Stop hook did not close the task twice.
+- **Migration and rollback** of a project set up by CLI 0.13.0, with real Claude Code sessions:
+  - With the old project entries still registered, the plugin Stop hook deferred and there was one completion.
+  - After `--prune-project-entries`, there was one DevGuard MCP server and the plugin Stop hook closed the task.
+  - `setup --no-plugin` restored the project entries byte-identical.
+  - CLI 0.16.0-rc.1 and 0.13.0 then worked on the same `.devguard/`.
+- **Black-box install smoke** of the packed CLI: 32/32, including the 0.16.0-rc.1 lease ownership checks (another task's agent shell, and a same-tree `--task-id`, cannot release a lease).
 - **Packed CLI:** installed into a temporary prefix, with isolated agent configs and throwaway repositories.
 - **Claude Code 2.1.197:**
   - plugin validate (strict); marketplace add; install, details, disable, enable, version update, uninstall and reinstall.
@@ -69,8 +84,8 @@ All on macOS:
 
 ## Known limitations
 
-- **Codex:** a real Stop hook after a model turn has not been observed yet. Every part up to it was verified without a model call, which avoided refreshing the maintainer's Codex login in an isolated home.
-- **GitHub marketplace installs** (`owner/repo`) are unverified until the plugins are on GitHub. The verified path is a local clone.
-- **Not run:** desktop apps (Claude desktop, ChatGPT/Codex desktop), Linux and Windows.
+- **GitHub installs were verified from the release branch ref.** The unpinned `projectbom/dev-guard` form reads the default branch, which carries the plugins once this release is merged.
+- **Not run:** desktop apps (Claude desktop, ChatGPT/Codex desktop) and Windows. Linux is covered only by the automated plugin tests on hosted Ubuntu CI. No real agent session was run on Linux.
+- **`codex exec` with approval policy `never`** refuses MCP calls, which is Codex behaviour. Use the CLI there, or `--approve-for-me`.
 - **Not submitted to a public plugin directory.** OpenAI's public plugin directory does not accept plugins with lifecycle hooks and limits local MCP to approved partners. Claude Code's official marketplace needs a separate submission.
 - **Cloud sessions:** plugins do not run in Claude Code on the web or in ChatGPT/Codex cloud tasks. Work done only there stays `NOT_OBSERVABLE` until it reaches a local worktree.

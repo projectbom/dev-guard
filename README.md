@@ -41,8 +41,8 @@ All three paths use the same `dev-guard` CLI and the same `.devguard/` state, so
 | Path | Install | In each project |
 |---|---|---|
 | Standalone CLI | `npm install -g @dev-guard/cli` | `dev-guard watch` |
-| Claude Code plugin | the CLI (0.17.0-rc.0 or newer), then from a clone of this repository: `claude plugin marketplace add ./dev-guard` and `claude plugin install dev-guard@dev-guard` | `dev-guard setup --plugin claude` |
-| Codex plugin | the CLI (0.17.0-rc.0 or newer), then `codex plugin marketplace add ./dev-guard` and `codex plugin add dev-guard@dev-guard` | `dev-guard setup --plugin codex`, then trust the DevGuard Stop hook once in Codex's `/hooks` |
+| Claude Code plugin | the CLI, 0.17.0-rc.0 or newer (`npm install -g @dev-guard/cli@0.17.0-rc.0`), then `claude plugin marketplace add projectbom/dev-guard` and `claude plugin install dev-guard@dev-guard` | `dev-guard setup --plugin claude` |
+| Codex plugin | the CLI, 0.17.0-rc.0 or newer (same command), then `codex plugin marketplace add projectbom/dev-guard` and `codex plugin add dev-guard@dev-guard` | `dev-guard setup --plugin codex`, then trust the DevGuard Stop hook once in Codex's `/hooks` |
 
 The plugins are thin launchers: they give the agent DevGuard's MCP tools, a Stop hook that records each turn's completion, and skills (`workflow`, `setup`, `status`). They never install anything themselves, and they stay inactive in projects that are not set up for DevGuard. Setup, update, migration from a CLI setup, uninstall, compatibility and limits are in the [plugin guide](./docs/plugins.md).
 

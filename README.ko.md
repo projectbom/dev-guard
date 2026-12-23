@@ -41,8 +41,8 @@ context window가 끊기거나, 여러 Agent를 오가거나, 긴 AI 코딩 작�
 | 경로 | 설치 | 프로젝트마다 |
 |---|---|---|
 | Standalone CLI | `npm install -g @dev-guard/cli` | `dev-guard watch` |
-| Claude Code 플러그인 | CLI(0.17.0-rc.0 이상) 설치 후, 이 저장소를 clone한 위치에서 `claude plugin marketplace add ./dev-guard`, `claude plugin install dev-guard@dev-guard` | `dev-guard setup --plugin claude` |
-| Codex 플러그인 | CLI(0.17.0-rc.0 이상) 설치 후 `codex plugin marketplace add ./dev-guard`, `codex plugin add dev-guard@dev-guard` | `dev-guard setup --plugin codex` 후 Codex의 `/hooks`에서 DevGuard Stop hook을 한 번 신뢰(trust) |
+| Claude Code 플러그인 | CLI 0.17.0-rc.0 이상 설치(`npm install -g @dev-guard/cli@0.17.0-rc.0`) 후 `claude plugin marketplace add projectbom/dev-guard`, `claude plugin install dev-guard@dev-guard` | `dev-guard setup --plugin claude` |
+| Codex 플러그인 | CLI 0.17.0-rc.0 이상 설치(같은 명령) 후 `codex plugin marketplace add projectbom/dev-guard`, `codex plugin add dev-guard@dev-guard` | `dev-guard setup --plugin codex` 후 Codex의 `/hooks`에서 DevGuard Stop hook을 한 번 신뢰(trust) |
 
 플러그인은 얇은 launcher입니다. Agent에게 DevGuard MCP 도구, 매 턴의 완료를 기록하는 Stop hook, skill(`workflow`, `setup`, `status`)을 제공합니다. 스스로 아무것도 설치하지 않으며, DevGuard가 설정되지 않은 프로젝트에서는 동작하지 않습니다. 설정, 업데이트, CLI 설정에서의 마이그레이션, 삭제, 호환성, 제한사항은 [플러그인 가이드(영문)](./docs/plugins.md)에 있습니다.
 
