@@ -23,6 +23,29 @@ No setup step and no OpenAI API key are needed; the context broker is determinis
 
 Use it when an AI coding session spans multiple prompts, multiple agents, or a context window reset.
 
+**The verified state layer for AI coding agents.** Keep context. Verify work. Prevent conflicts.
+
+## At a Glance
+
+- **The problem.** An AI coding session loses its state. A new thread or another agent rereads the repository, cannot tell which checks still hold for the current files, and two agents can work on the same deploy or database at once.
+- **What DevGuard does differently.** It records project *state*, not chat: task context, validation evidence with its provenance, freshness and handoff. Evidence is OBSERVED when DevGuard matched it to the agent's own transcript and AGENT_REPORTED when it is the agent's word. A check turns STALE when the files it covered change. All of it lives in the project's local `.devguard/`, for every agent.
+- **Verified Project State.** One answer to "what is done, what was checked, what is still open", folded from an append-only event ledger. An old PASS never stands in for the current files, and another session's or worktree's result never counts as this task's.
+- **Cross-agent continuity.** Start a task in Claude Code, continue it in Codex (or the other way round, or from the CLI). The next agent calls `prepare_task_context` and gets the previous task, its outcome and its evidence.
+- **Parallel task protection.** Tasks in separate Git worktrees stay apart, and resource leases keep two tasks off the same deploy, database or infra target.
+- **Local-first, no API key.** No account, no cloud service, no OpenAI key. Context selection is deterministic.
+
+## Install: Claude Code Plugin, Codex Plugin, or the CLI
+
+All three paths use the same `dev-guard` CLI and the same `.devguard/` state, so they can be mixed in one project.
+
+| Path | Install | In each project |
+|---|---|---|
+| Standalone CLI | `npm install -g @dev-guard/cli` | `dev-guard watch` |
+| Claude Code plugin | the CLI (0.17.0-rc.0 or newer), then from a clone of this repository: `claude plugin marketplace add ./dev-guard` and `claude plugin install dev-guard@dev-guard` | `dev-guard setup --plugin claude` |
+| Codex plugin | the CLI (0.17.0-rc.0 or newer), then `codex plugin marketplace add ./dev-guard` and `codex plugin add dev-guard@dev-guard` | `dev-guard setup --plugin codex`, then trust the DevGuard Stop hook once in Codex's `/hooks` |
+
+The plugins are thin launchers: they give the agent DevGuard's MCP tools, a Stop hook that records each turn's completion, and skills (`workflow`, `setup`, `status`). They never install anything themselves, and they stay inactive in projects that are not set up for DevGuard. Setup, update, migration from a CLI setup, uninstall, compatibility and limits are in the [plugin guide](./docs/plugins.md).
+
 ## Product Boundary
 
 DevGuard provides context around an AI coding agent. It does not replace the agent.
@@ -181,6 +204,8 @@ The first `watch` prepares DevGuard automatically — creates the `.devguard/` c
 In a Git repository, the first run also makes sure DevGuard's local state stays out of Git: it appends `.devguard/` and `devguard.backup-*/` to `.gitignore` (creating it if needed) unless Git already ignores them — existing lines are never changed or reordered. Project integration files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.codex/config.toml`) are not ignored; commit or share them as you like. If `.devguard/` is already tracked, DevGuard warns and leaves the Git index alone (stop tracking it yourself with `git rm -r --cached .devguard`). Outside Git, no `.gitignore` is created.
 
 DevGuard performs lightweight deterministic project discovery on first watch and reuses cached analysis on later runs. Inside git it lists files with `git ls-files`, so anything `.gitignore`d (local secrets, scratch folders, build output) is never analyzed; outside git it walks the tree. Content reads are budgeted and sampled across workspace packages, so large monorepos stay fast without losing packages. Validated on synthetic repositories up to 25K files (not a guarantee for every repository): first `watch` ready in about 1s at 25K files, and `prepare_task_context` around 0.4s at 10K files and 0.6s at 25K. The deep Code Index stays bounded (~1,200 representative files with symbols and tokens); for files outside it, `prepare_task_context` also ranks every project path by filename/path terms, reads only the few best matches for that call, and lets the normal ranking decide — nothing extra is written to the index. Project Knowledge keeps separate bounded lists for UI pages, Next.js API routes, and HTTP-framework handlers (Express, Fastify, Koa, Hono, …), records how many of each were found versus kept, and samples handler files where the framework dependency and route-shaped paths are.
+
+Using the Claude Code or Codex plugin instead of project-level MCP entries: run `dev-guard setup --plugin claude` (or `codex`, or `all`) once in the project. It prepares the same things, but leaves out the MCP entry and Stop hook that the plugin provides, so nothing runs twice. See the [plugin guide](./docs/plugins.md).
 
 Optional — `dev-guard setup` runs the same preparation without starting the watcher and prints a summary (useful for CI/scripts, inspecting what DevGuard detected, or `dev-guard setup --dry-run` to preview changes without writing). It is never required before `watch`.
 

@@ -23,6 +23,29 @@ dev-guard watch   # 첫 실행에서 프로젝트를 자동 준비한 뒤 watch;
 
 context window가 끊기거나, 여러 Agent를 오가거나, 긴 AI 코딩 작업을 다음 세션으로 넘겨야 할 때 사용합니다.
 
+**The verified state layer for AI coding agents.** Keep context. Verify work. Prevent conflicts.
+
+## 한눈에 보기
+
+- **문제.** AI 코딩 세션은 상태를 잃습니다. 새 스레드나 다른 Agent는 레포지토리를 다시 읽어야 하고, 어떤 검증이 현재 파일에도 유효한지 알 수 없습니다. 두 Agent가 같은 배포나 데이터베이스를 동시에 건드릴 수도 있습니다.
+- **기존 방식과의 차이.** DevGuard는 대화가 아니라 프로젝트 *상태*를 기록합니다. 작업 컨텍스트, 검증 증거와 출처(provenance), 최신성(freshness), 인계(handoff)를 기록합니다. Agent의 transcript와 대조해 확인한 증거는 OBSERVED, Agent의 주장일 뿐인 증거는 AGENT_REPORTED입니다. 검증 대상 파일이 바뀌면 그 검증은 STALE이 됩니다. 이 모든 것은 프로젝트의 로컬 `.devguard/`에 저장되며 모든 Agent가 공유합니다.
+- **검증된 프로젝트 상태 (Verified Project State).** append-only 이벤트 ledger에서 접어 만든 하나의 답입니다. 무엇이 끝났고, 무엇을 검증했고, 무엇이 남았는지 알려줍니다. 과거 PASS는 현재 파일의 PASS로 승계되지 않습니다. 다른 세션이나 worktree의 결과도 현재 작업의 결과가 되지 않습니다.
+- **Agent 간 연속성.** Claude Code에서 시작한 작업을 Codex에서 이어갈 수 있습니다. 반대 방향이나 CLI에서도 됩니다. 다음 Agent가 `prepare_task_context`를 호출하면 이전 작업, 결과, 증거를 받습니다.
+- **병렬 작업 보호.** 서로 다른 Git worktree의 작업은 섞이지 않습니다. resource lease는 두 작업이 같은 배포·데이터베이스·인프라 대상을 동시에 쓰지 못하게 막습니다.
+- **로컬 우선, API key 불필요.** 계정, 클라우드 서비스, OpenAI key가 필요 없습니다. 컨텍스트 선택은 결정적으로 동작합니다.
+
+## 설치: Claude Code 플러그인, Codex 플러그인, 또는 CLI
+
+세 경로 모두 같은 `dev-guard` CLI와 같은 `.devguard/` 상태를 사용하므로 한 프로젝트에서 섞어 쓸 수 있습니다.
+
+| 경로 | 설치 | 프로젝트마다 |
+|---|---|---|
+| Standalone CLI | `npm install -g @dev-guard/cli` | `dev-guard watch` |
+| Claude Code 플러그인 | CLI(0.17.0-rc.0 이상) 설치 후, 이 저장소를 clone한 위치에서 `claude plugin marketplace add ./dev-guard`, `claude plugin install dev-guard@dev-guard` | `dev-guard setup --plugin claude` |
+| Codex 플러그인 | CLI(0.17.0-rc.0 이상) 설치 후 `codex plugin marketplace add ./dev-guard`, `codex plugin add dev-guard@dev-guard` | `dev-guard setup --plugin codex` 후 Codex의 `/hooks`에서 DevGuard Stop hook을 한 번 신뢰(trust) |
+
+플러그인은 얇은 launcher입니다. Agent에게 DevGuard MCP 도구, 매 턴의 완료를 기록하는 Stop hook, skill(`workflow`, `setup`, `status`)을 제공합니다. 스스로 아무것도 설치하지 않으며, DevGuard가 설정되지 않은 프로젝트에서는 동작하지 않습니다. 설정, 업데이트, CLI 설정에서의 마이그레이션, 삭제, 호환성, 제한사항은 [플러그인 가이드(영문)](./docs/plugins.md)에 있습니다.
+
 ## 제품 경계
 
 DevGuard는 AI Coding Agent 앞뒤에서 컨텍스트를 제공하는 도구입니다. Agent를 대체하지 않습니다.
@@ -182,6 +205,8 @@ dev-guard watch
 Git 저장소에서는 첫 실행이 DevGuard 로컬 상태를 Git에서 제외합니다. Git이 아직 무시하지 않는 경우에만 `.gitignore`에 `.devguard/`와 `devguard.backup-*/`를 덧붙이고(파일이 없으면 생성), 기존 줄은 바꾸거나 순서를 바꾸지 않습니다. 프로젝트 연동 파일(`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `.codex/config.toml`)은 제외하지 않으니 필요하면 커밋해 공유하세요. `.devguard/`가 이미 Git에 추적되고 있으면 경고만 하고 Git index는 건드리지 않습니다(추적 해제는 직접 `git rm -r --cached .devguard`). Git 밖에서는 `.gitignore`를 만들지 않습니다.
 
 DevGuard는 첫 watch에서 가볍고 결정적인 프로젝트 탐색을 수행하고, 이후 실행에서는 캐시된 분석을 재사용합니다. git 안에서는 `git ls-files`로 파일을 나열하므로 `.gitignore`된 파일(로컬 secret, 임시 폴더, 빌드 산출물)은 분석하지 않고, git 밖에서는 디렉터리를 순회합니다. 파일 내용 읽기는 예산 안에서 workspace package 전반에 고르게 샘플링되어, 큰 monorepo에서도 빠르면서 package가 누락되지 않습니다. 최대 25K 파일의 synthetic 저장소에서 검증했습니다(모든 저장소에 대한 보장은 아닙니다). 첫 `watch`는 25K 파일에서 약 1초에 준비되고, `prepare_task_context`는 10K 파일에서 약 0.4초, 25K에서 약 0.6초입니다. deep Code Index는 대표 파일 약 1,200개(심볼·토큰 포함)로 제한되며, 그 밖의 파일은 `prepare_task_context`가 모든 프로젝트 경로를 파일명/경로 단어로 순위 매긴 뒤 상위 몇 개만 해당 호출에서 읽고 일반 순위 계산에 맡깁니다. 인덱스에는 아무것도 추가로 쓰지 않습니다. Project Knowledge는 UI 페이지, Next.js API 라우트, HTTP 프레임워크 핸들러(Express, Fastify, Koa, Hono 등)를 각각 별도 예산으로 보관하고, 발견한 개수와 보관한 개수를 함께 기록하며, 핸들러는 프레임워크 의존성과 라우트 형태의 경로가 있는 곳부터 샘플링합니다.
+
+프로젝트 수준 MCP 항목 대신 Claude Code 또는 Codex 플러그인을 사용한다면, 프로젝트에서 `dev-guard setup --plugin claude`(또는 `codex`, `all`)를 한 번 실행하세요. 같은 준비를 하되 플러그인이 제공하는 MCP 항목과 Stop hook은 쓰지 않으므로 중복 실행이 없습니다. [플러그인 가이드](./docs/plugins.md)를 참고하세요.
 
 선택 사항 — `dev-guard setup`은 같은 준비 과정을 watch 없이 실행하고 요약을 출력합니다(CI/스크립트, 감지 결과 확인, `dev-guard setup --dry-run`으로 쓰기 없이 미리보기). `watch` 전에 반드시 실행할 필요는 없습니다.
 

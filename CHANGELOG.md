@@ -1,5 +1,18 @@
 # Changelog
 
+## DevGuard v0.17.0-rc.0 (release candidate, not published)
+
+`@dev-guard/cli` 0.17.0-rc.0 / `@dev-guard/core` 0.12.0-rc.0 (unchanged). Official plugins for Claude Code and Codex. Details, verification and limits: [docs/release-notes-v0.17.0.md](./docs/release-notes-v0.17.0.md) and [docs/plugins.md](./docs/plugins.md).
+
+- **Claude Code plugin and Codex plugin** (`plugins/claude-code`, `plugins/codex`, generated from `plugins/shared` by `scripts/sync-plugins.mjs`). They are thin launchers over the installed CLI: DevGuard's four MCP tools, a Stop hook and three skills, all writing to the same `.devguard/`. There is no separate engine. They never download or update anything. They refuse a CLI older than their minimum, and stay inactive outside DevGuard projects. Marketplaces for both agents live in this repository.
+- **CLI:**
+  - `mcp --workspace claude|codex`: per-call project binding; Codex binds through the calling thread's rollout and fails closed when it cannot.
+  - `hook plugin-stop`: defers to a project Stop hook, writes the same hook-state lines with `via=plugin`.
+  - `setup --plugin … [--prune-project-entries] | --no-plugin` and `doctor --plugin`.
+  - Plugin rows in `agent support`.
+  - Existing commands, MCP tools and files are unchanged.
+- **Docs and demo:** README first screen, `docs/plugins.md`, `CONTRIBUTING.md`, and `demo/cross-agent` (Claude → Codex takeover → STALE → parallel worktrees → lease conflict).
+
 ## DevGuard v0.15.0-rc.0 (release candidate, not published)
 
 `@dev-guard/cli` 0.15.0-rc.0 / `@dev-guard/core` 0.11.0 (unchanged). Precision fixes from the 2026-12-18 dogfood audit; no new dependencies, process or ledger file. Details, measurements and limits: [docs/release-notes-v0.15.0.md](./docs/release-notes-v0.15.0.md).
