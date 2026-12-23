@@ -285,6 +285,49 @@ test("setup --plugin all --prune-project-entries removes only DevGuard's own ent
   assert.doesNotMatch(toml, /\[mcp_servers\.dev-guard\]/);
   assert.match(toml, /\[mcp_servers\.other\]\ncommand = "other"/);
   assert.doesNotMatch(await readFile(join(m.root, ".codex/hooks.json"), "utf8"), /codex-stop\.sh/);
+  assert.match((await cli(m, ["setup"])).stdout, /Completion hook:\s+ready \(Claude Code via plugin, Codex via plugin\)\n/, "only the plugin hooks are reported; the emptied project files are not");
+
+  // Rollback: --no-plugin brings back DevGuard's MCP entries and Stop hooks,
+  // next to the user's own entries.
+  const back = await cli(m, ["setup", "--no-plugin"]);
+  assert.equal(back.code, 0, back.stderr);
+  assert.match(back.stdout, /Project Stop hook restored: \.claude\/settings\.json \(updated\), \.codex\/hooks\.json \(updated\)/);
+  assert.match(back.stdout, /Completion hook:\s+ready \(Claude, Codex\)/);
+  const restored = JSON.parse(await readFile(join(m.root, ".claude/settings.json"), "utf8"));
+  assert.deepEqual(restored.permissions, { allow: ["Bash(ls)"] });
+  const restoredCommands = restored.hooks.Stop.flatMap((group) => group.hooks.map((handler) => handler.command));
+  assert.ok(restoredCommands.includes("./my-stop.sh"), "the user's own Stop hook is kept");
+  assert.equal(restoredCommands.filter((command) => command.includes("claude-stop.sh")).length, 1);
+  assert.equal((await readFile(join(m.root, ".codex/hooks.json"), "utf8")).match(/codex-stop\.sh/g)?.length, 1);
+  assert.ok(JSON.parse(await readFile(join(m.root, ".mcp.json"), "utf8")).mcpServers["dev-guard"]);
+  assert.match(await readFile(join(m.root, ".codex/config.toml"), "utf8"), /\[mcp_servers\.dev-guard\]/);
+  const again = await cli(m, ["setup", "--no-plugin"]);
+  assert.doesNotMatch(again.stdout, /Project Stop hook restored/, "an unchanged choice restores nothing twice");
+});
+
+test("install-hooks after a plugin migration: auto/all leave the plugin agents out; a named agent still installs, with a note", async () => {
+  const m = await machine();
+  assert.equal((await cli(m, ["setup"])).code, 0);
+  assert.equal((await cli(m, ["install-hooks", "--agent", "all"])).code, 0);
+  assert.equal((await cli(m, ["setup", "--plugin", "all", "--prune-project-entries"])).code, 0);
+  const devguardStop = async () => ({
+    claude: /claude-stop\.sh/.test(await readFile(join(m.root, ".claude/settings.json"), "utf8").catch(() => "")),
+    codex: /codex-stop\.sh/.test(await readFile(join(m.root, ".codex/hooks.json"), "utf8").catch(() => ""))
+  });
+  assert.deepEqual(await devguardStop(), { claude: false, codex: false });
+
+  for (const args of [["install-hooks"], ["install-hooks", "--agent", "all", "--force"]]) {
+    const run = await cli(m, args);
+    assert.equal(run.code, 0, run.stderr);
+    assert.match(run.stdout, /Claude Code Stop Hook \(provided by the DevGuard plugin for Claude Code\)/, args.join(" "));
+    assert.match(run.stdout, /Codex Stop Hook and notify \(provided by the DevGuard plugin for Codex\)/, args.join(" "));
+    assert.deepEqual(await devguardStop(), { claude: false, codex: false }, `${args.join(" ")} must not undo the migration`);
+  }
+
+  const named = await cli(m, ["install-hooks", "--agent", "claude"]);
+  assert.equal(named.code, 0, named.stderr);
+  assert.match(named.stdout, /set up for the DevGuard plugin for Claude Code; its Stop hook defers/);
+  assert.deepEqual(await devguardStop(), { claude: true, codex: false });
 });
 
 test("setup --prune-project-entries keeps a dev-guard MCP entry the user edited by hand", async () => {

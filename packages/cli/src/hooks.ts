@@ -80,7 +80,7 @@ export async function runInstallHooks(root: string, args: string[]): Promise<voi
     ? uninstall ? await uninstallPolicyHook(root, "claude") : await installClaudePolicyHook(root, { force })
     : agent === "codex-policy"
       ? uninstall ? await uninstallPolicyHook(root, "codex") : await installCodexPolicyHook(root, { force })
-      : await installHooks(root, { force, agent, installDispatcher });
+      : await installHooksForRequest(root, { force, agent, installDispatcher });
   console.log("dev-guard install-hooks");
   console.log(`agent: ${agent}`);
   if (result.created.length > 0) {
@@ -94,12 +94,36 @@ export async function runInstallHooks(root: string, args: string[]): Promise<voi
   console.log(`report: ${result.reportPath}`);
 }
 
-export async function installHooks(root: string, options: { force?: boolean; agent?: InstallAgent; installDispatcher?: boolean; exclude?: ReadonlyArray<"claude" | "codex"> } = {}): Promise<InstallHooksResult> {
+/**
+ * `dev-guard install-hooks` as typed. `auto` and `all` leave out the agents
+ * the project serves through the DevGuard plugin (`integrations` in
+ * `.devguard/config.json`, set by `setup --plugin`), the same as setup and
+ * watch, so a bare `install-hooks` never undoes a plugin migration. Naming
+ * the agent (`--agent claude|codex`) is an explicit request and still
+ * installs; the plugin's Stop hook then defers to the project hook.
+ */
+async function installHooksForRequest(root: string, options: { force: boolean; agent: InstallAgent; installDispatcher: boolean }): Promise<InstallHooksResult> {
+  const { PLUGIN_CLIENTS, readIntegrations, servedByPlugin } = await import("./plugin-integration.js");
+  const integrations = await readIntegrations(root);
+  const pluginClients = PLUGIN_CLIENTS.filter((client) => servedByPlugin(integrations, client));
+  const broad = options.agent === "auto" || options.agent === "all";
+  const result = await installHooks(root, { ...options, ...(broad && pluginClients.length > 0 ? { exclude: pluginClients } : {}) });
+  if (!broad) {
+    const named = options.agent === "claude" ? "claude" : options.agent === "codex" ? "codex" : undefined;
+    if (named && pluginClients.includes(named)) {
+      result.skipped.push(`note: this project is set up for the DevGuard plugin for ${named === "claude" ? "Claude Code" : "Codex"}; its Stop hook defers to the project hook just installed. To go back to the plugin only: dev-guard setup --plugin ${named} --prune-project-entries`);
+    }
+  }
+  return result;
+}
+
+export async function installHooks(root: string, options: { force?: boolean; agent?: InstallAgent; installDispatcher?: boolean; exclude?: ReadonlyArray<"claude" | "codex">; mergeCodexHooks?: boolean } = {}): Promise<InstallHooksResult> {
   const migration = await migrateLegacyDevguardDir(root, { force: options.force });
   const created: string[] = [];
   const skipped: string[] = migration.message ? [migration.message] : [];
   const agent = options.agent ?? "auto";
-  // `exclude`: agents served by the DevGuard plugin (setup/watch only) — the
+  // `exclude`: agents served by the DevGuard plugin (setup, watch and a bare
+  // `install-hooks`; see installHooksForRequest) — the
   // plugin's own Stop hook completes their turns, so no project entry is added.
   const excludeClaude = Boolean(options.exclude?.includes("claude"));
   const excludeCodex = Boolean(options.exclude?.includes("codex"));
@@ -137,7 +161,10 @@ export async function installHooks(root: string, options: { force?: boolean; age
     skipped.push("Claude Code Stop Hook (claude command not detected; run dev-guard install-hooks --agent claude to force)");
   }
   if (installCodexStopHook) {
-    await installJsonHookConfig(root, codexHooksPath, createCodexHookConfig, { ...options, mergeExisting: false }, created, skipped);
+    // An existing .codex/hooks.json is the user's file: only --force or an
+    // explicit merge (setup --no-plugin re-registering DevGuard's own Stop
+    // hook after a plugin migration removed it) adds DevGuard's handler to it.
+    await installJsonHookConfig(root, codexHooksPath, createCodexHookConfig, { ...options, mergeExisting: Boolean(options.mergeCodexHooks) }, created, skipped);
   }
   if (installCodexNotify) {
     const notifyStatus = await getCodexNotifyConfigStatus();

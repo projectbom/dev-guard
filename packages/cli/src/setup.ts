@@ -1,10 +1,10 @@
 import { resolve } from "node:path";
 import { resolveAIAssistOptIn } from "./config.js";
-import { getHookStatus } from "./hooks.js";
+import { installHooks } from "./hooks.js";
 import { readProjectKnowledge } from "./knowledge.js";
 import { planProjectSetup, prepareProject, validateProjectRoot, type PrepareResult, type SetupPlanEntry } from "./prepare.js";
 import { ensureInitialProjectFiles } from "./init.js";
-import { PLUGIN_CLIENTS, parsePluginClients, readIntegrations, writeIntegrations, type Integrations, type PluginClient } from "./plugin-integration.js";
+import { PLUGIN_CLIENTS, parsePluginClients, projectRunsDevguardStopHook, readIntegrations, writeIntegrations, type Integrations, type PluginClient } from "./plugin-integration.js";
 import { findDevguardProjectEntries, pruneDevguardProjectEntries } from "./plugin-setup.js";
 
 export { validateProjectRoot };
@@ -77,10 +77,21 @@ export async function runSetup(root: string, args: string[] = []): Promise<void>
       // The DevGuard workspace (config.json with its defaults) exists before
       // the integration choice is written into it.
       await ensureInitialProjectFiles(root);
+      const previous = await readIntegrations(root);
       const written = await writeIntegrations(root, integrationChanges);
       if (written.changed) {
         const plugin = PLUGIN_CLIENTS.filter((client) => written.integrations[client] === "plugin");
         console.log(`Plugin integration: ${plugin.length > 0 ? plugin.map(clientLabel).join(", ") : "none (project-level MCP and hooks)"} (saved in .devguard/config.json)`);
+      }
+      // Back from the plugin: setup skips hook registration once any hook
+      // file exists, and a plugin migration (--prune-project-entries) leaves
+      // those files without DevGuard's Stop handler. Re-register it for each
+      // agent that was on the plugin, merged next to the user's own hooks.
+      const backToProject = PLUGIN_CLIENTS.filter((client) => previous[client] === "plugin" && written.integrations[client] !== "plugin");
+      if (backToProject.length > 0) {
+        const restored = await installHooks(root, { agent: backToProject.length === PLUGIN_CLIENTS.length ? "all" : backToProject[0], mergeCodexHooks: true });
+        const configs = restored.created.filter((file) => /\.(claude|codex)\//.test(file));
+        if (configs.length > 0) console.log(`Project Stop hook restored: ${configs.join(", ")}`);
       }
     } catch (error) {
       console.error(`dev-guard setup: ${error instanceof Error ? error.message : String(error)}`);
@@ -154,10 +165,11 @@ function printPlan(plan: SetupPlanEntry[]): void {
 }
 
 async function printSummary(root: string, result: PrepareResult, elapsedMs: number): Promise<void> {
-  const [knowledge, hookStatus, aiOptIn] = await Promise.all([
+  const [knowledge, aiOptIn, claudeStop, codexStop] = await Promise.all([
     readProjectKnowledge(root),
-    getHookStatus(root).catch(() => undefined),
-    resolveAIAssistOptIn(root)
+    resolveAIAssistOptIn(root),
+    projectRunsDevguardStopHook(root, "claude").catch(() => ({ registered: false })),
+    projectRunsDevguardStopHook(root, "codex").catch(() => ({ registered: false }))
   ]);
   const gitRoot = result.facts.gitRoot;
   const detected = result.facts.knowledge.detected;
@@ -198,11 +210,14 @@ async function printSummary(root: string, result: PrepareResult, elapsedMs: numb
   printLine("Codex MCP", mcpState(result.facts.mcp.codex));
   printLine("MCP server check", result.facts.mcp.verification === "pass" ? "prepare_task_context available" : result.facts.mcp.verification);
   printLine("Agent instructions", result.facts.instructions.warnings.length > 0 ? "warning" : "ready (AGENTS.md, CLAUDE.md)");
-  const hooks = [hookStatus?.claudeInstalled && hookStatus.claudeHookFile ? "Claude" : undefined, hookStatus?.codexInstalled && hookStatus.codexHookFile ? "Codex" : undefined].filter(Boolean);
+  // Registered = the agent config names DevGuard's Stop script and the script
+  // exists. A hook file alone is not enough: after a plugin migration it can
+  // exist without DevGuard's handler.
+  const hooks = [claudeStop.registered ? "Claude" : undefined, codexStop.registered ? "Codex" : undefined].filter(Boolean);
   const integrations = await readIntegrations(root);
   const pluginHooks = PLUGIN_CLIENTS.filter((client) => integrations[client] === "plugin").map(clientLabel);
   const hookParts = [...hooks, ...pluginHooks.map((label) => `${label} via plugin`)];
-  printLine("Completion hook", hookParts.length > 0 ? `ready (${hookParts.join(", ")})` : result.facts.hooksInstalled ? "configured" : "not installed — run dev-guard done manually");
+  printLine("Completion hook", hookParts.length > 0 ? `ready (${hookParts.join(", ")})` : result.facts.hooksInstalled ? "not registered — run dev-guard install-hooks (or dev-guard done manually)" : "not installed — run dev-guard done manually");
 
   console.log("");
   console.log("AI");
