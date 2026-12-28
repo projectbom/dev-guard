@@ -1,5 +1,16 @@
 # Changelog
 
+## DevGuard v0.17.1-rc.0 (release candidate, not published)
+
+`@dev-guard/cli` 0.17.1-rc.0 / `@dev-guard/core` 0.12.0-rc.0 (unchanged). Reliability fixes from a dogfood audit. Details, measurements and limits: [docs/release-notes-v0.17.1.md](./docs/release-notes-v0.17.1.md).
+
+- **Git Observer:** every worktree is observed in turn (before: only the first 64, reported as complete). Waiting, failing and last-observed state are shown.
+- **Ledger rotation** no longer stops for good when the checkpoint passes 4 MiB. The replaced generation is archived and verified first.
+- **External activity:** an accepted asynchronous request is `REQUESTED`, not `SUCCEEDED`. `external record --settles`, `external reconcile [--apply]`.
+- **Validation:** a check run in an independent clone is never recorded as the main tree's. Undeterminable places are `UNBOUND`.
+- **Decisions** reach only the work they belong to; `PROJECT` decisions always do.
+- **Doctor:** plugin installed / enabled / hook trust are separate; a version table of the CLI, MCP servers, watch, hooks and shell guard.
+
 ## DevGuard v0.17.0-rc.0 (release candidate, not published)
 
 `@dev-guard/cli` 0.17.0-rc.0 / `@dev-guard/core` 0.12.0-rc.0 (unchanged). Official plugins for Claude Code and Codex. Details, verification and limits: [docs/release-notes-v0.17.0.md](./docs/release-notes-v0.17.0.md) and [docs/plugins.md](./docs/plugins.md).

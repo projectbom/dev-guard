@@ -7,6 +7,7 @@
  */
 import type { DevGuardLocale } from "./locale.js";
 import type { BlockerLifecycle, ProjectStateView, ProjectedBlocker, ProjectedDecision, ProjectedValidation, TaskOutcomeStatus } from "./project-state.js";
+import { selectDecisions } from "./project-state.js";
 
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
@@ -35,7 +36,7 @@ function blockerLine(blocker: ProjectedBlocker, reasonToo: boolean, width = 240)
 
 function decisionLine(decision: ProjectedDecision): string {
   const source = decision.verbatim ? "user" : "relayed by agent";
-  return clip(`${decision.decisionId}: ${decision.decision} [${source}, ${decision.scope.toLowerCase()}${decision.holds ? `, holds ${decision.holds.join(" ")}` : ""}]`, 200);
+  return clip(`${decision.decisionId}: ${decision.decision} [${source}, ${decision.scope.toLowerCase()}${decision.appliesBy === "linked-work" ? ", from linked work" : ""}${decision.holds ? `, holds ${decision.holds.join(" ")}` : ""}]`, 200);
 }
 
 export interface CompactVerifiedState {
@@ -46,6 +47,8 @@ export interface CompactVerifiedState {
   blockerCounts?: { inForce: number; showing: number; parked: number; unknown: number; closed: number };
   parked?: string[];
   decisions?: string[];
+  /** Present when some that apply are not listed, or other work is on hold. */
+  decisionCounts?: { applying: number; showing: number; heldElsewhere?: number };
   validations: {
     verified: string[];
     reported?: string[];
@@ -74,6 +77,7 @@ export function compactVerifiedState(view: ProjectStateView | undefined): Compac
   const pointInTime = (view.validations.pointInTime ?? []).slice(0, 2).map((entry) => clip(`${entry.identity.replace("::", " ")}: ${entry.status} at ${entry.completedAt}, a moment, not the present`, 120));
   const shown = view.activeBlockers.slice(0, 3);
   const closed = totals.resolved + totals.superseded;
+  const decisions = selectDecisions(view.activeDecisions, 6);
   return {
     revision: view.ledger.lastEventId ?? "empty",
     outcome,
@@ -81,7 +85,8 @@ export function compactVerifiedState(view: ProjectStateView | undefined): Compac
     ...(shown.length ? { blockers: shown.map((blocker) => blockerLine(blocker, blocker.taskId !== view.outcome?.taskId)) } : {}),
     ...(totals.inForce || totals.parked || totals.unknown || closed ? { blockerCounts: { inForce: totals.inForce, showing: shown.length, parked: totals.parked, unknown: totals.unknown, closed } } : {}),
     ...(view.parkedBlockers?.length ? { parked: view.parkedBlockers.slice(0, 2).map((blocker) => blockerLine(blocker, false, 130)) } : {}),
-    ...(view.activeDecisions.length ? { decisions: view.activeDecisions.slice(0, 5).map(decisionLine) } : {}),
+    ...(decisions.length ? { decisions: decisions.map(decisionLine) } : {}),
+    ...(view.decisions.active > decisions.length || view.decisions.heldElsewhere ? { decisionCounts: { applying: view.decisions.active, showing: decisions.length, ...(view.decisions.heldElsewhere ? { heldElsewhere: view.decisions.heldElsewhere } : {}) } } : {}),
     validations: {
       verified,
       ...(reported.length ? { reported } : {}),

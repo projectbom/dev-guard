@@ -171,12 +171,14 @@ export async function runRecordValidation(root: string, args: string[]): Promise
     summary: options.get("summary"),
     reason: options.get("reason"),
     exitCode,
+    ...(options.get("working-directory") ? { workingDirectory: options.get("working-directory") } : {}),
     source: "cli",
     // The agent thread this shell runs in, when the provider exposes it —
     // the same transcript match MCP gets (never synthesized).
     caller: identityFromShellEnv(process.env)
   });
   console.log(`dev-guard record-validation: recorded ${result.kind} "${result.name}" as ${result.status}`);
+  if (result.bindingNote) console.log(`- not counted for the task: ${result.bindingNote}`);
   console.log("- next: run dev-guard done to regenerate Quality Report / Handoff with this evidence");
 }
 
@@ -201,7 +203,7 @@ export async function runRecordDecision(root: string, args: string[]): Promise<v
   const decision = options.get("decision");
   if (!decision || decision === "true") throw new Error("--decision \"<the user's decision>\" is required");
   const scope = DECISION_SCOPES.find((candidate) => candidate === options.get("scope")?.toUpperCase());
-  const result = await recordUserDecision({ root, decision, scope, supersedes: options.get("supersedes")?.split(","), parks: options.get("parks")?.split(","), verbatim: options.get("verbatim") === "true" });
+  const result = await recordUserDecision({ root, decision, scope, supersedes: options.get("supersedes")?.split(","), parks: options.get("parks")?.split(","), verbatim: options.get("verbatim") === "true", caller: identityFromShellEnv(process.env) });
   console.log(`dev-guard record-decision: recorded ${result.decisionId} (${result.scope}, USER_DECISION)`);
 }
 

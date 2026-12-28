@@ -222,10 +222,11 @@ export interface GitDiscoveryLimits {
   maxDepth: number;
   maxDirs: number;
   maxRepos: number;
+  /** Worktrees listed (stat calls only). Reading their history is bounded separately (DEFAULT_OBSERVED_PER_POLL). */
   maxWorktrees: number;
 }
 
-export const DEFAULT_DISCOVERY_LIMITS: GitDiscoveryLimits = { maxDepth: 4, maxDirs: 5000, maxRepos: 16, maxWorktrees: 64 };
+export const DEFAULT_DISCOVERY_LIMITS: GitDiscoveryLimits = { maxDepth: 4, maxDirs: 5000, maxRepos: 64, maxWorktrees: GIT_LIMITS.worktrees };
 
 export interface DiscoveredWorktree extends GitWorktreeRef {
   admin: string;
@@ -275,6 +276,8 @@ export interface GitDiscovery {
   /** Independent clones were searched (discovery roots given) and the search completed. */
   clonesScanned: boolean;
   truncated: { repos: boolean; worktrees: boolean; dirs: boolean };
+  /** Registered worktrees past `maxWorktrees`: known to exist, not observed. */
+  omittedWorktrees: number;
   dirsScanned: number;
   errors: string[];
 }
@@ -334,10 +337,12 @@ async function locateRepo(cwd: string): Promise<{ top: string; commonDir: string
 }
 
 /** `.git/worktrees/<admin>/gitdir` → worktree path, so a worktree keeps its identity when it moves. */
-async function adminNames(commonDir: string, limit: number): Promise<Map<string, string>> {
+async function adminNames(commonDir: string): Promise<Map<string, string>> {
   const names = new Map<string, string>();
   const entries = await readdir(join(commonDir, "worktrees"), { withFileTypes: true }).catch(() => []);
-  for (const entry of entries.slice(0, limit * 2)) {
+  // Every entry: a worktree whose admin name is not found gets a made-up key
+  // and a reflog path that does not exist, i.e. its commits are never seen.
+  for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const admin = join(commonDir, "worktrees", entry.name);
     const pointer = (await readFile(join(admin, "gitdir"), "utf8").catch(() => "")).trim();
@@ -348,7 +353,7 @@ async function adminNames(commonDir: string, limit: number): Promise<Map<string,
   return names;
 }
 
-async function describeRepo(root: string, located: { top: string; commonDir: string }, kind: DiscoveredRepo["kind"], budget: { worktrees: number }, errors: string[], clone?: { lineage: string; evidence: CloneEvidence }): Promise<{ repo: DiscoveredRepo; worktrees: DiscoveredWorktree[]; truncated: boolean }> {
+async function describeRepo(root: string, located: { top: string; commonDir: string }, kind: DiscoveredRepo["kind"], budget: { worktrees: number }, errors: string[], clone?: { lineage: string; evidence: CloneEvidence }): Promise<{ repo: DiscoveredRepo; worktrees: DiscoveredWorktree[]; omitted: number }> {
   const repoId = repoIdFor(root, located.commonDir);
   const repo: DiscoveredRepo = { repo: repoId, kind, path: displayPath(root, located.top), commonDir: located.commonDir, cwd: located.top, ...(clone ? { evidence: clone.evidence } : {}) };
   let listed = await runReadOnlyGit(located.top, ["worktree", "list", "--porcelain", "-z"]);
@@ -363,14 +368,14 @@ async function describeRepo(root: string, located: { top: string; commonDir: str
     repo.listFailed = true;
   }
   if (records.length === 0) records.push({ path: located.top, detached: false, bare: false, locked: false });
-  const admins = await adminNames(located.commonDir, GIT_LIMITS.worktrees);
+  const admins = await adminNames(located.commonDir);
   const worktrees: DiscoveredWorktree[] = [];
-  let truncated = false;
+  let omitted = 0;
   for (const [index, record] of records.entries()) {
     if (record.bare) continue;
     if (budget.worktrees <= 0) {
-      truncated = true;
-      break;
+      omitted += 1;
+      continue;
     }
     const absPath = await realOrResolved(record.path);
     const main = index === 0;
@@ -413,7 +418,7 @@ async function describeRepo(root: string, located: { top: string; commonDir: str
     });
     budget.worktrees -= 1;
   }
-  return { repo, worktrees, truncated };
+  return { repo, worktrees, omitted };
 }
 
 /** Bounded walk for repositories (`.git` dir or file) under the discovery roots. Never follows symlinks, never leaves the project. */
@@ -473,14 +478,15 @@ async function findRepoDirs(root: string, roots: readonly string[], limits: GitD
 export async function discoverGit(root: string, options: GitDiscoveryOptions = {}): Promise<GitDiscovery> {
   const limits = { ...DEFAULT_DISCOVERY_LIMITS, ...options.limits };
   const realRoot = await realOrResolved(root);
-  const discovery: GitDiscovery = { repos: [], worktrees: [], foreign: [], clonesScanned: false, truncated: { repos: false, worktrees: false, dirs: false }, dirsScanned: 0, errors: [] };
+  const discovery: GitDiscovery = { repos: [], worktrees: [], foreign: [], clonesScanned: false, truncated: { repos: false, worktrees: false, dirs: false }, omittedWorktrees: 0, dirsScanned: 0, errors: [] };
   const primary = await locateRepo(realRoot);
   if (!primary) return discovery;
   const budget = { worktrees: limits.maxWorktrees };
   const first = await describeRepo(realRoot, primary, "PRIMARY", budget, discovery.errors);
   discovery.repos.push(first.repo);
   discovery.worktrees.push(...first.worktrees);
-  discovery.truncated.worktrees ||= first.truncated;
+  discovery.omittedWorktrees += first.omitted;
+  discovery.truncated.worktrees ||= first.omitted > 0;
 
   const roots = options.discoveryRoots ?? [];
   const known = (options.cloneDirs ?? []).map((dir) => (isAbsolute(dir) ? dir : resolve(realRoot, dir)));
@@ -517,7 +523,8 @@ export async function discoverGit(root: string, options: GitDiscoveryOptions = {
     identity.accept(located);
     discovery.repos.push(described.repo);
     discovery.worktrees.push(...described.worktrees);
-    discovery.truncated.worktrees ||= described.truncated;
+    discovery.omittedWorktrees += described.omitted;
+    discovery.truncated.worktrees ||= described.omitted > 0;
   }
   discovery.clonesScanned = !discovery.truncated.dirs && !discovery.truncated.repos;
   return discovery;
@@ -714,6 +721,10 @@ export interface GitObserveOptions {
   backfillDays?: number;
   /** Override the backfill window start (ISO); otherwise now - backfillDays. */
   backfillSince?: string;
+  /** Read only these worktrees this time, in this order (the others wait: see ObservationQueue). Unset: all. */
+  only?: readonly string[];
+  /** Worktrees that existed when the observer started but were not read yet: finding them now is not live activity. */
+  catchUp?: ReadonlySet<string>;
 }
 
 export type GitEventDraft = Extract<ProjectEvent, { type: "GIT_ACTIVITY_OBSERVED" }>;
@@ -727,6 +738,10 @@ export interface GitObservationStats {
   skippedDuplicateCommits: number;
   /** Worktrees deferred to the next poll (a git call timed out, was denied or aborted). */
   incomplete: string[];
+  /** Of `incomplete`: never started (soft call budget). The others were started and failed. */
+  notStarted: string[];
+  /** Read, but more new reflog entries are left than one poll records. */
+  partial: string[];
 }
 
 export const BACKFILL_LIMITS = { days: 14, commitDetails: GIT_LIMITS.commitDetails, commitCount: GIT_LIMITS.commitCount, transitions: 50 } as const;
@@ -768,7 +783,9 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
     backfill: { commits: 0, commitDetails: 0, transitions: 0, transitionsOmitted: 0, truncated: false },
     live: { commits: 0, transitions: 0 },
     skippedDuplicateCommits: 0,
-    incomplete: []
+    incomplete: [],
+    notStarted: [],
+    partial: []
   };
   const refsByRepo = new Map<string, Promise<RefIndex>>();
   const refsFor = (worktree: DiscoveredWorktree) => {
@@ -776,7 +793,11 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
     if (!refs) refsByRepo.set(worktree.repo, (refs = loadRefs(worktree.repoCwd)));
     return refs;
   };
-  const ordered = [...discovery.worktrees].sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.key.localeCompare(b.key));
+  for (const worktree of discovery.worktrees) stats.byKind[worktree.kind] += 1;
+  const inOrder = [...discovery.worktrees].sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.key.localeCompare(b.key));
+  const byKey = new Map(inOrder.map((worktree) => [worktree.key, worktree]));
+  const ordered = options.only ? options.only.map((key) => byKey.get(key)).filter((worktree): worktree is DiscoveredWorktree => worktree !== undefined) : inOrder;
+  let knownMissing = (state?.worktrees ?? []).filter((worktree) => worktree.status === "MISSING").length;
   const batches = new Map<string, { worktree: DiscoveredWorktree; pending: PendingActivity[]; finalCursor?: GitReflogCursor; summary?: GitBackfillSummary; backfillCursor?: GitReflogCursor }>();
   let backfillCommits: CommitCandidate[] = [];
   let backfillTransitions: Array<{ worktree: string; pending: PendingActivity; ts: number }> = [];
@@ -791,7 +812,7 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
     const chain = previous?.lastActivityId ?? "first";
     let order = 0;
     const firstSeen = !previous;
-    const stateMode: GitObservationMode = liveSince ? "LIVE" : "BACKFILL";
+    const stateMode: GitObservationMode = liveSince && !options.catchUp?.has(worktree.key) ? "LIVE" : "BACKFILL";
     const headFields = { ...(worktree.head ? { head: worktree.head } : {}), ...(worktree.detached ? { detached: true } : worktree.branch ? { branch: worktree.branch, detached: false } : {}), locked: worktree.locked };
 
     // Readability of its history is part of the worktree's state.
@@ -803,6 +824,12 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
       reason = "reflog unreadable";
     }
     if (firstSeen) {
+      if (status === "MISSING") {
+        // The fold keeps a bounded number of missing worktrees; announcing
+        // one it cannot keep would repeat at every poll.
+        if (knownMissing >= GIT_LIMITS.missingWorktrees) return;
+        knownMissing += 1;
+      }
       batch.pending.push({ activity: "WORKTREE_DISCOVERED", mode: stateMode, identity: `${worktree.key}|discovered`, source: "WORKTREE_LIST", fields: { status, ...(reason ? { reason } : {}), ...headFields }, order: order++ });
     } else {
       if (worktree.status === "PRESENT" && previous.path !== worktree.path) {
@@ -842,7 +869,10 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
     const isLive = (entry: ReflogEntry) => Boolean(liveSince && entry.at >= liveSince);
     const backfillEntries = fresh.filter((entry) => !isLive(entry));
     let liveEntries = fresh.filter(isLive);
-    if (liveEntries.length > LIVE_ENTRIES_PER_POLL) liveEntries = liveEntries.slice(0, LIVE_ENTRIES_PER_POLL);
+    if (liveEntries.length > LIVE_ENTRIES_PER_POLL) {
+      liveEntries = liveEntries.slice(0, LIVE_ENTRIES_PER_POLL);
+      stats.partial.push(worktree.key);
+    }
     const last = liveEntries.at(-1) ?? backfillEntries.at(-1);
     if (last) batch.finalCursor = { entryId: last.id, at: last.at };
 
@@ -924,12 +954,12 @@ export async function observeGitActivity(root: string, state: FoldedGitState | u
     }
   };
   for (const worktree of ordered) {
-    stats.byKind[worktree.kind] += 1;
     // Past the soft budget, a worktree not yet started waits for the next
     // poll (its cursor did not move), so every poll still finishes at least
     // the worktrees it began and none is starved for good.
     if (budget && budget.calls >= budget.softCalls) {
       incomplete.add(worktree.key);
+      stats.notStarted.push(worktree.key);
       continue;
     }
     const before = budgetFailures(budget);
@@ -1164,6 +1194,8 @@ async function headCompare(worktree: DiscoveredWorktree, previous: FoldedGitWork
 
 /** Worktrees whose uncommitted changes are probed in one poll, at most. */
 export const MAX_STATUS_PROBES_PER_POLL = 4;
+/** Of those, places a signalled edit may take from the worktrees waiting longest (one place always stays theirs). */
+const SIGNALLED_PROBES_PER_POLL = MAX_STATUS_PROBES_PER_POLL - 1;
 const STATUS_ARGS = ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=dirty"] as const;
 const CONFLICT_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 
@@ -1255,6 +1287,170 @@ export async function gitFingerprint(root: string, discovery: Pick<GitDiscovery,
   return hash(signatures.join("\n"), 32);
 }
 
+// --- observation queue ------------------------------------------------------------
+
+/** Worktrees whose history one poll reads, at most (DEFAULT_GIT_CALL_LIMITS bounds the git calls on top). */
+export const DEFAULT_OBSERVED_PER_POLL = 64;
+/** Paths / errors named in a coverage record (the counts stay exact). */
+const COVERAGE_LISTED = 5;
+
+/**
+ * How much of what is registered has really been observed. Facts for status,
+ * doctor and the dashboard: anything but `waiting: 0, failing: 0, omitted: 0,
+ * inaccessible: 0, unlistedRepos: 0, clonesTruncated: false` is not a complete
+ * observation, and is never shown as one.
+ */
+export interface GitObservationCoverage {
+  /** Worktrees Git lists (repository + linked + clones), omitted ones included. */
+  registered: number;
+  /** Read at least once by this observer. */
+  observed: number;
+  /** Never read by this observer yet. */
+  neverObserved: number;
+  /** Changed since they were last read, or never read: waiting for their turn. */
+  waiting: number;
+  waitingPaths: string[];
+  /** Tried, and the last attempt failed: retried in turn. */
+  failing: number;
+  errors: Array<{ path: string; error: string; at: string }>;
+  /** Registered past the hard bound: not observed at all. */
+  omitted: number;
+  /** Directory or reflog unreadable. */
+  inaccessible: number;
+  /** Repositories whose worktree list could not be read this time. */
+  unlistedRepos: number;
+  /** The search for independent clones hit a bound: there may be more. */
+  clonesTruncated: boolean;
+  /** The least / most recent time a worktree's history was read. */
+  oldestObservedAt?: string;
+  newestObservedAt?: string;
+  /** Separate worktrees `git status` was never run in by this observer, and the oldest check. */
+  uncommittedNeverChecked: number;
+  oldestUncommittedCheckAt?: string;
+}
+
+export function coverageComplete(coverage: GitObservationCoverage): boolean {
+  return coverage.waiting === 0 && coverage.failing === 0 && coverage.omitted === 0 && coverage.inaccessible === 0 && coverage.unlistedRepos === 0 && !coverage.clonesTruncated;
+}
+
+/** What moves whenever a poll of this worktree could find something new (stat calls only). */
+async function worktreeSignature(worktree: DiscoveredWorktree): Promise<{ signature: string; reflogMtimeMs: number }> {
+  const info = await stat(worktree.reflogPath).catch((error: NodeJS.ErrnoException) => error);
+  const reflog = info instanceof Error ? `!${info.code ?? "ERR"}` : `${info.ino}:${info.size}:${info.mtimeMs}`;
+  return {
+    signature: [reflog, worktree.status, worktree.path, worktree.head ?? "", worktree.branch ?? "", worktree.detached, worktree.locked].join("|"),
+    reflogMtimeMs: info instanceof Error ? 0 : info.mtimeMs
+  };
+}
+
+interface QueueEntry {
+  /** Signature at the last successful read. */
+  signature?: string;
+  observedAt?: string;
+  /** Position in line since this moment (sequence number); absent = nothing new to read. */
+  waitingSince?: number;
+  error?: { path: string; error: string; at: string };
+}
+
+/**
+ * Which worktrees a poll reads. Every registered worktree is stat-ed each
+ * poll; those that are new or changed queue first come, first served, so a
+ * per-poll bound delays a worktree but can never starve it. A failed one goes
+ * to the back of the line. Free places re-read the least recently read ones.
+ */
+class ObservationQueue {
+  private readonly entries = new Map<string, QueueEntry>();
+  private sequence = 0;
+
+  async plan(worktrees: readonly DiscoveredWorktree[], limit: number): Promise<{ keys: string[]; signatures: Map<string, string> }> {
+    const present = new Set(worktrees.map((worktree) => worktree.key));
+    for (const key of [...this.entries.keys()]) if (!present.has(key)) this.entries.delete(key);
+    this.sequence += 1;
+    const signatures = new Map<string, string>();
+    const mtimes = new Map<string, number>();
+    for (const worktree of worktrees) {
+      const { signature, reflogMtimeMs } = await worktreeSignature(worktree);
+      signatures.set(worktree.key, signature);
+      mtimes.set(worktree.key, reflogMtimeMs);
+      const entry = this.entries.get(worktree.key) ?? {};
+      if (entry.signature !== signature) entry.waitingSince ??= this.sequence;
+      this.entries.set(worktree.key, entry);
+    }
+    const line = (worktree: DiscoveredWorktree) => this.entries.get(worktree.key)?.waitingSince ?? Number.POSITIVE_INFINITY;
+    const readAt = (worktree: DiscoveredWorktree) => this.entries.get(worktree.key)?.observedAt ?? "";
+    const compare = (a: number, b: number) => (a === b ? 0 : a < b ? -1 : 1);
+    const chosen = [...worktrees]
+      .sort(
+        (a, b) =>
+          compare(line(a), line(b)) ||
+          (line(a) === Number.POSITIVE_INFINITY ? readAt(a).localeCompare(readAt(b)) : 0) ||
+          // Same place in line (a start): the project's own tree, then the most recently active.
+          Number(b.kind === "MAIN") - Number(a.kind === "MAIN") ||
+          compare(mtimes.get(b.key) ?? 0, mtimes.get(a.key) ?? 0) ||
+          a.key.localeCompare(b.key)
+      )
+      .slice(0, Math.max(1, limit));
+    chosen.sort((a, b) => compare(line(a), line(b)) || kindRank(a.kind) - kindRank(b.kind) || a.key.localeCompare(b.key));
+    return { keys: chosen.map((worktree) => worktree.key), signatures };
+  }
+
+  /** After the poll's events were recorded (never before: a failed write must be recomputed). */
+  settle(worktrees: readonly DiscoveredWorktree[], keys: readonly string[], signatures: ReadonlyMap<string, string>, stats: GitObservationStats, at: string): void {
+    const paths = new Map(worktrees.map((worktree) => [worktree.key, worktree.path]));
+    const incomplete = new Set(stats.incomplete);
+    const notStarted = new Set(stats.notStarted);
+    const partial = new Set(stats.partial);
+    for (const key of keys) {
+      const entry = this.entries.get(key);
+      if (!entry || notStarted.has(key)) continue;
+      if (incomplete.has(key)) {
+        entry.error = { path: paths.get(key) ?? key, error: "a git call timed out or was refused by the poll's budget; nothing of it was recorded", at };
+        entry.waitingSince = this.sequence + 1;
+        continue;
+      }
+      delete entry.error;
+      entry.observedAt = at;
+      if (partial.has(key)) {
+        entry.waitingSince = this.sequence + 1;
+        continue;
+      }
+      entry.signature = signatures.get(key);
+      delete entry.waitingSince;
+    }
+  }
+
+  everRead(key: string): boolean {
+    return this.entries.get(key)?.observedAt !== undefined;
+  }
+
+  coverage(discovery: GitDiscovery, state: FoldedGitState | undefined, clonesTruncated: boolean, probedAt: ReadonlyMap<string, string>): GitObservationCoverage {
+    const rows = discovery.worktrees.map((worktree) => ({ worktree, entry: this.entries.get(worktree.key) ?? {} }));
+    const waiting = rows.filter(({ entry }) => entry.waitingSince !== undefined);
+    const failing = rows.flatMap(({ entry }) => (entry.error ? [entry.error] : []));
+    const times = rows.flatMap(({ entry }) => (entry.observedAt ? [entry.observedAt] : [])).sort();
+    const unreadable = new Set((state?.worktrees ?? []).filter((worktree) => worktree.status === "INACCESSIBLE").map((worktree) => worktree.key));
+    const separate = discovery.worktrees.filter((worktree) => worktree.kind !== "MAIN" && worktree.status === "PRESENT");
+    const checks = separate.flatMap((worktree) => probedAt.get(worktree.key) ?? []).sort();
+    return {
+      registered: rows.length + discovery.omittedWorktrees,
+      observed: times.length,
+      neverObserved: rows.length - times.length + discovery.omittedWorktrees,
+      waiting: waiting.length,
+      waitingPaths: waiting.sort((a, b) => (a.entry.waitingSince ?? 0) - (b.entry.waitingSince ?? 0)).slice(0, COVERAGE_LISTED).map(({ worktree }) => worktree.path),
+      failing: failing.length,
+      errors: failing.slice(0, COVERAGE_LISTED),
+      omitted: discovery.omittedWorktrees,
+      inaccessible: discovery.worktrees.filter((worktree) => worktree.status === "INACCESSIBLE" || (worktree.status === "PRESENT" && unreadable.has(worktree.key))).length,
+      unlistedRepos: discovery.repos.filter((repo) => repo.listFailed).length,
+      clonesTruncated: clonesTruncated || discovery.truncated.repos || discovery.truncated.dirs,
+      ...(times[0] ? { oldestObservedAt: times[0] } : {}),
+      ...(times.length ? { newestObservedAt: times[times.length - 1] } : {}),
+      uncommittedNeverChecked: separate.length - checks.length,
+      ...(checks[0] ? { oldestUncommittedCheckAt: checks[0] } : {})
+    };
+  }
+}
+
 // --- observer --------------------------------------------------------------------
 
 /**
@@ -1288,6 +1484,8 @@ export interface GitObserverOptions extends GitDiscoveryOptions {
   softGitCalls?: number;
   /** No git call starts after this much time in one poll (0 = none). */
   pollTimeoutMs?: number;
+  /** Worktrees whose history one poll reads (default DEFAULT_OBSERVED_PER_POLL); the rest take their turn. */
+  maxObservedPerPoll?: number;
   /** Independent clone directories known to the caller right now (the watch's separate Git trees). */
   cloneDirsProvider?: () => readonly string[];
   /**
@@ -1305,8 +1503,9 @@ export interface GitPollResult {
   written: boolean;
   /** Computed events another process had already recorded (dropped before the append). */
   alreadyRecorded: number;
-  /** Every worktree was fully observed (no deferred worktree, no failed discovery call). */
+  /** Every registered worktree is observed up to now (none waiting, deferred or omitted; no failed discovery call). */
   complete: boolean;
+  coverage: GitObservationCoverage;
   incomplete: string[];
   gitCalls: number;
   /** Separate worktrees whose uncommitted changes were checked this poll (`probe`). */
@@ -1341,6 +1540,8 @@ function applyNew(state: FoldedGitState | undefined, events: readonly GitEventDr
  * so a failed write is simply recomputed — same identities — next time.
  * Polls never overlap: a second call while one runs is refused.
  */
+export type ProbeSelector = (worktree: DiscoveredWorktree) => boolean | "signalled";
+
 export class GitObserver {
   private state: FoldedGitState | undefined;
   private loaded = false;
@@ -1349,7 +1550,14 @@ export class GitObserver {
   private lastDiscovery: Pick<GitDiscovery, "repos" | "worktrees"> | undefined;
   private lastFingerprint: string | undefined;
   /** Worktrees this instance already ran `git status` in: a later change is LIVE. */
-  private readonly probedKeys = new Set<string>();
+  private readonly probedAt = new Map<string, string>();
+  /** Same worktrees by when a check was last attempted (a failing one must not hold its place in line). */
+  private readonly probeTurn = new Map<string, number>();
+  private probeSequence = 0;
+  private readonly queue = new ObservationQueue();
+  /** Worktrees that were there at the first poll and have not been read yet. */
+  private catchUp: Set<string> | undefined;
+  private cloneScanTruncated = false;
   private scannedClones: string[] = [];
   private lastCloneScanAt = Number.NEGATIVE_INFINITY;
   private lastCloneKey = "";
@@ -1421,13 +1629,15 @@ export class GitObserver {
     const realRoot = await realOrResolved(this.root);
     const walk = await findRepoDirs(realRoot, ["."], { ...DEFAULT_DISCOVERY_LIMITS, ...this.options.limits }).catch(() => undefined);
     if (walk) this.scannedClones = walk.dirs;
+    this.cloneScanTruncated = !walk || walk.truncatedDirs;
   }
 
   /**
    * `probe`: which separate worktrees (LINKED / CLONE, present) to run `git
-   * status` in this poll. Unset: none — commits and HEAD moves only.
+   * status` in this poll ("signalled": an edit was seen there). Unset: none —
+   * commits and HEAD moves only.
    */
-  async poll(control: { signal?: AbortSignal; probe?: (worktree: DiscoveredWorktree) => boolean } = {}): Promise<GitPollResult> {
+  async poll(control: { signal?: AbortSignal; probe?: ProbeSelector } = {}): Promise<GitPollResult> {
     if (this.polling) throw new Error("git-observer: a poll is already running");
     this.polling = true;
     try {
@@ -1443,14 +1653,23 @@ export class GitObserver {
    * (WORKTREE_DIRTY), or an observed dirty state that is gone (WORKTREE_CLEAN).
    * A failed or denied call records nothing — unknown is not clean.
    */
-  private async probeUncommitted(discovery: GitDiscovery, state: FoldedGitState | undefined, deferred: readonly string[], probe: (worktree: DiscoveredWorktree) => boolean, now: Date): Promise<{ events: GitEventDraft[]; results: UncommittedProbeResult[] }> {
+  private async probeUncommitted(discovery: GitDiscovery, state: FoldedGitState | undefined, deferred: readonly string[], probe: ProbeSelector, now: Date): Promise<{ events: GitEventDraft[]; results: UncommittedProbeResult[] }> {
     const known = new Map((state?.worktrees ?? []).map((worktree) => [worktree.key, worktree]));
     const skip = new Set(deferred);
-    const candidates = discovery.worktrees.filter((worktree) => worktree.kind !== "MAIN" && worktree.status === "PRESENT" && !skip.has(worktree.key) && probe(worktree)).slice(0, MAX_STATUS_PROBES_PER_POLL);
+    // Longest-unchecked first, so the per-poll bound never leaves the same
+    // worktrees out; signalled edits go ahead of them, up to all places but one.
+    const due = discovery.worktrees
+      .filter((worktree) => worktree.kind !== "MAIN" && worktree.status === "PRESENT" && !skip.has(worktree.key))
+      .map((worktree) => ({ worktree, due: probe(worktree) }))
+      .filter((entry) => entry.due)
+      .sort((a, b) => (this.probeTurn.get(a.worktree.key) ?? 0) - (this.probeTurn.get(b.worktree.key) ?? 0));
+    const signalled = due.filter((entry) => entry.due === "signalled").slice(0, SIGNALLED_PROBES_PER_POLL);
+    const candidates = [...signalled, ...due.filter((entry) => !signalled.includes(entry))].slice(0, MAX_STATUS_PROBES_PER_POLL).map((entry) => entry.worktree);
     const observedAt = now.toISOString();
     const events: GitEventDraft[] = [];
     const results: UncommittedProbeResult[] = [];
     for (const worktree of candidates) {
+      this.probeTurn.set(worktree.key, (this.probeSequence += 1));
       const outcome = await probeWorktreeStatus(worktree);
       const base = { key: worktree.key, path: worktree.path, kind: worktree.kind };
       if (!outcome.ok) {
@@ -1459,8 +1678,8 @@ export class GitObserver {
       }
       const { summary } = outcome;
       results.push({ ...base, state: summary.state, files: summary.files });
-      const mode: GitObservationMode = this.probedKeys.has(worktree.key) ? "LIVE" : "BACKFILL";
-      this.probedKeys.add(worktree.key);
+      const mode: GitObservationMode = this.probedAt.has(worktree.key) ? "LIVE" : "BACKFILL";
+      this.probedAt.set(worktree.key, observedAt);
       const previous = known.get(worktree.key);
       const seen = previous?.uncommitted;
       const changed = summary.state === "DIRTY" ? !(seen?.state === "DIRTY" && seen.digest === summary.digest) : seen?.state === "DIRTY";
@@ -1489,7 +1708,7 @@ export class GitObserver {
     return { events, results };
   }
 
-  private async pollOnce(signal: AbortSignal | undefined, probe: ((worktree: DiscoveredWorktree) => boolean) | undefined): Promise<GitPollResult> {
+  private async pollOnce(signal: AbortSignal | undefined, probe: ProbeSelector | undefined): Promise<GitPollResult> {
     if (signal?.aborted) throw abortError();
     const ledger = this.usesLedger ? this.options.ledger : undefined;
     if (ledger) {
@@ -1510,23 +1729,24 @@ export class GitObserver {
     const observedState = this.state;
     await this.refreshClones();
     const cloneDirs = this.knownCloneDirs();
-    const { discovery, events, stats, fingerprint, uncommitted } = await withGitCallBudget(budget, async () => {
+    const { discovery, events, stats, fingerprint, uncommitted, plan } = await withGitCallBudget(budget, async () => {
       const discovery = await discoverGit(this.root, { ...this.options, cloneDirs });
       // Taken right after discovery, before any reflog is read: a change made
       // while this poll runs moves the signature, so the next check polls.
       const fingerprint = this.options.discoveryRoots?.length ? undefined : await gitFingerprint(await realOrResolved(this.root), discovery).catch(() => undefined);
+      const plan = await this.queue.plan(discovery.worktrees, this.options.maxObservedPerPoll ?? DEFAULT_OBSERVED_PER_POLL);
       const observed = await observeGitActivity(this.root, observedState, discovery, {
         now,
+        only: plan.keys,
+        ...(this.catchUp ? { catchUp: this.catchUp } : {}),
         ...(this.firstPollAt ? { liveSince: this.firstPollAt } : {}),
         ...(this.options.backfillDays !== undefined ? { backfillDays: this.options.backfillDays } : {}),
         ...(this.options.backfillSince ? { backfillSince: this.options.backfillSince } : {})
       });
       const probed = probe ? await this.probeUncommitted(discovery, observedState, observed.stats.incomplete, probe, now) : { events: [], results: [] };
-      return { discovery, fingerprint, ...observed, events: [...observed.events, ...probed.events], uncommitted: probed.results };
+      return { discovery, fingerprint, plan, ...observed, events: [...observed.events, ...probed.events], uncommitted: probed.results };
     });
     if (signal?.aborted) throw abortError();
-    const complete = budgetFailures(budget) === 0 && stats.incomplete.length === 0;
-
     // Right before the append: another process may have recorded the same
     // activity meanwhile (same identities) — drop what the fold already has.
     let base = observedState;
@@ -1549,8 +1769,22 @@ export class GitObserver {
       this.state = projected;
     }
     this.firstPollAt ??= now.toISOString();
+    this.queue.settle(discovery.worktrees, plan.keys, plan.signatures, stats, now.toISOString());
+    this.catchUp ??= new Set(discovery.worktrees.map((worktree) => worktree.key));
+    for (const key of [...this.catchUp]) if (this.queue.everRead(key)) this.catchUp.delete(key);
+    const registered = new Set(discovery.worktrees.map((worktree) => worktree.key));
+    for (const key of [...this.probeTurn.keys()]) {
+      if (registered.has(key)) continue;
+      this.probeTurn.delete(key);
+      this.probedAt.delete(key);
+    }
+    const coverage = this.queue.coverage(discovery, this.state, this.cloneScanTruncated, this.probedAt);
+    const complete = budgetFailures(budget) === 0 && stats.incomplete.length === 0 && coverageComplete(coverage);
     this.lastDiscovery = { repos: discovery.repos, worktrees: discovery.worktrees };
-    this.lastFingerprint = complete ? fingerprint : undefined;
+    // Something still to read or list: the next check must poll. What a poll
+    // cannot improve (an unreadable directory, a bound) does not force one.
+    const settled = budgetFailures(budget) === 0 && stats.incomplete.length === 0 && coverage.waiting === 0 && coverage.unlistedRepos === 0;
+    this.lastFingerprint = settled ? fingerprint : undefined;
     this.lastCloneKey = this.cloneKey(cloneDirs);
     return {
       events,
@@ -1558,6 +1792,7 @@ export class GitObserver {
       written,
       alreadyRecorded: events.length - kept.length,
       complete,
+      coverage,
       incomplete: stats.incomplete,
       gitCalls: budget.calls,
       uncommitted,

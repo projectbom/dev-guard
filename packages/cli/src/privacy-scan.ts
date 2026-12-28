@@ -11,6 +11,8 @@
  */
 import { open, readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { readLedgerArchive } from "./ledger-archive.js";
+import { devguardPaths } from "./paths.js";
 import { findSensitive, projectPrivacyOptions, type SensitiveKind } from "./privacy.js";
 
 const SCAN_LIMIT_BYTES = 64 * 1024 * 1024;
@@ -83,6 +85,13 @@ export async function scanDevguardPrivacy(root: string): Promise<PrivacyScanResu
     files.push({ path: `.devguard/${path}`, bytes: result.bytes, counts: result.counts, ...(result.truncated ? { truncated: true } : {}), regenerated: GENERATED.test(path) });
     for (const [kind, count] of Object.entries(result.counts) as Array<[SensitiveKind, number]>) totals[kind] = (totals[kind] ?? 0) + count;
   }
+  // Archived ledger generations are the same lines, compressed.
+  for await (const generation of readLedgerArchive(join(root, devguardPaths.projectEvents))) {
+    const counts = generation.text ? findSensitive(generation.text, options) : {};
+    if (Object.keys(counts).length === 0) continue;
+    files.push({ path: `.devguard/events/archive/${generation.file}`, bytes: Buffer.byteLength(generation.text ?? ""), counts, regenerated: false });
+    for (const [kind, count] of Object.entries(counts) as Array<[SensitiveKind, number]>) totals[kind] = (totals[kind] ?? 0) + count;
+  }
   return { files, totals };
 }
 
@@ -108,5 +117,5 @@ export async function runPrivacy(root: string, args: string[]): Promise<void> {
     console.log(`  ${file.path}: ${kinds}${file.truncated ? " (first 64 MB scanned)" : ""}${file.regenerated ? " — masked at its next regeneration" : ""}`);
   }
   console.log("  New records are masked when written. Records written before 0.15 are kept as they are (append-only integrity);");
-  console.log("  documents generated from them are masked. A rotated generation (`*.1`) is replaced at its next rotation.");
+  console.log("  documents generated from them are masked. A rotated generation (`*.1`) is archived as it is at its next rotation (events/archive/).");
 }

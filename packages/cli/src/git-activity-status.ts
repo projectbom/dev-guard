@@ -114,7 +114,8 @@ export function observationScope(assessment: GitObserverAssessment): Observation
   const fileState: ScopeState = watcher.state !== "RUNNING" ? (watcher.state === "STOPPED" ? "STOPPED" : "UNKNOWN") : fileWatcher.state === "READY" ? "OBSERVED" : fileWatcher.state === "DEGRADED" ? "DEGRADED" : "UNKNOWN";
   const gitState: ScopeState = observer.state === "RUNNING" || observer.state === "ENABLED" ? "OBSERVED" : observer.state === "DEGRADED" ? "DEGRADED" : observer.state === "DISABLED" ? "DISABLED" : observer.state === "STOPPED" ? "STOPPED" : "UNKNOWN";
   const uncommitted = observer.uncommitted;
-  const dirtyState: ScopeState = gitState !== "OBSERVED" ? gitState : uncommitted ? "OBSERVED" : "UNKNOWN";
+  const unchecked = observer.coverage?.uncommittedNeverChecked ?? 0;
+  const dirtyState: ScopeState = gitState !== "OBSERVED" ? gitState : !uncommitted ? "UNKNOWN" : unchecked > 0 ? "DEGRADED" : "OBSERVED";
   return [
     {
       scope: "Main worktree edits (file watcher)",
@@ -135,7 +136,9 @@ export function observationScope(assessment: GitObserverAssessment): Observation
           : `checked on a slow periodic cadence (no edit signal here); ${uncommitted.checks} check(s) so far`
         : dirtyState === "UNKNOWN" && gitState === "OBSERVED"
           ? "the running watch does not report it (it predates this build)"
-          : observer.reason
+          : gitState === "OBSERVED"
+            ? `${unchecked} separate worktree(s) not checked yet; they are checked in turn`
+            : observer.reason
     },
     {
       scope: "Plain copies without Git inside the project",
@@ -204,6 +207,16 @@ export function gitStatusLines(assessment: GitObserverAssessment, view: GitActiv
     if (observer.uncommitted) {
       lines.push(`  Uncommitted checks: ${observer.uncommitted.mode === "fs-events" ? `on edit signals (${observer.uncommitted.signalWatches} worktree watch(es))` : "periodic fallback"}; ${observer.uncommitted.checks} check(s)${observer.uncommitted.lastCheckAt ? `, last ${ago(observer.uncommitted.lastCheckAt, now)}` : ""}`);
     }
+  }
+  const { coverage } = observer;
+  if (coverage) {
+    lines.push(`  Coverage: ${coverage.observed} of ${coverage.registered} registered worktree(s) read by this watch; never read ${coverage.neverObserved}, waiting ${coverage.waiting}, failing ${coverage.failing}${coverage.inaccessible ? `, not readable ${coverage.inaccessible}` : ""}${coverage.omitted ? `, past the bound ${coverage.omitted}` : ""}`);
+    if (coverage.newestObservedAt) lines.push(`  History last read: newest ${ago(coverage.newestObservedAt, now)}, oldest ${ago(coverage.oldestObservedAt, now)} (unchanged worktrees are checked by file stats at every poll)`);
+    if (coverage.waitingPaths.length) lines.push(`  Waiting: ${coverage.waitingPaths.join(", ")}${coverage.waiting > coverage.waitingPaths.length ? `, … (+${coverage.waiting - coverage.waitingPaths.length})` : ""}`);
+    for (const entry of coverage.errors) lines.push(`  Failed: ${entry.path} — ${clip(entry.error, 140)} (${ago(entry.at, now)})`);
+    if (observer.uncommitted) lines.push(`  Uncommitted checks: never checked ${coverage.uncommittedNeverChecked} separate worktree(s)${coverage.oldestUncommittedCheckAt ? `; oldest check ${ago(coverage.oldestUncommittedCheckAt, now)}` : ""}`);
+  } else if (observer.state === "RUNNING" || observer.state === "DEGRADED") {
+    lines.push("  Coverage: UNKNOWN — the running watch does not report it (it predates this build)");
   }
   lines.push(`  Registered worktrees: ${worktreeSummary(view)}`);
 
@@ -299,6 +312,8 @@ export interface DashboardGitActivity {
   scope: ObservationScopeEntry[];
   /** Same sentence as status when nothing is recorded. */
   absence?: string;
+  /** How much of what is registered the running watch has observed. */
+  coverage?: GitObserverAssessment["observer"]["coverage"];
 }
 
 export function dashboardGitActivity(view: GitActivityView | undefined, assessment: GitObserverAssessment, now = Date.now()): DashboardGitActivity {
@@ -310,6 +325,7 @@ export function dashboardGitActivity(view: GitActivityView | undefined, assessme
     ...(assessment.fileWatcher.excludedPaths?.length ? { excludedPaths: assessment.fileWatcher.excludedPaths } : {}),
     observer: observer.state,
     observerReason: observer.reason,
+    ...(observer.coverage ? { coverage: observer.coverage } : {}),
     ...(observer.lastPollAt ? { lastPollAt: observer.lastPollAt } : {}),
     ...(observer.lastFailureAt ? { lastFailureAt: observer.lastFailureAt } : {}),
     ...(observer.lastError ? { lastError: clip(observer.lastError, 200) } : {}),

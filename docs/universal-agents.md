@@ -446,7 +446,7 @@ dev-guard external observe --adapter fixture --file observations.json           
 
 | Evidence | Meaning |
 | --- | --- |
-| `CONTROLLED` | Ran through `dev-guard agent exec`: the command and its exit code were observed. The service's resulting state was not. |
+| `CONTROLLED` | Ran through `dev-guard agent exec`: the command and its exit code were observed. The service's resulting state was not. A command that only submits a job (`--async`, `--no-wait`) is `REQUESTED` until its end is recorded (`external record --settles <eventId>`). |
 | `API_OBSERVED` | An adapter read the service's own API or audit log. Only the `fixture` test adapter exists; GitHub, Vercel, Supabase and Google Cloud are listed as `PLANNED`. |
 | `AGENT_REPORTED` | The agent's word. |
 | `NOT_OBSERVABLE` | DevGuard can neither observe nor control the change. |

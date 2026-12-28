@@ -3,7 +3,10 @@ import { resolve } from "node:path";
 import { resolveExecutionContext } from "./execution-worktree.js";
 import { readFolded, recordExternal } from "./governance.js";
 import { readRuntimeState, resolveCurrentTaskState } from "./runtime-state.js";
-import { boundText, redactText, type ExternalActivityPayload, type ExternalEvidence } from "./agent-governance.js";
+import { boundText, redactText, type ExternalActivityPayload, type ExternalEvidence, type FoldedExternal } from "./agent-governance.js";
+import { rejudgeOldRecord } from "./external-state.js";
+import { devguardPaths } from "./paths.js";
+import { fromRoot } from "./fs.js";
 
 /**
  * External services (GitHub, Supabase, Vercel, Google Cloud, …) in the
@@ -30,6 +33,8 @@ export interface ExternalObservation {
   observedAt: string;
   ref?: string;
   detail?: string;
+  /** The earlier REQUESTED record (its eventId) whose end this observation shows. */
+  settles?: string;
 }
 
 export interface ExternalAdapterInfo {
@@ -58,8 +63,8 @@ export const fixtureAdapter: ExternalAdapter = {
     return parsed.slice(0, 50).map((entry, index) => {
       const value = entry as Partial<ExternalObservation>;
       if (!value.service || !value.action || !value.observedAt) throw new Error(`fixture entry ${index}: service, action and observedAt are required`);
-      const status = value.status === "SUCCEEDED" || value.status === "FAILED" ? value.status : "UNKNOWN";
-      return { service: String(value.service), action: String(value.action), status, observedAt: new Date(value.observedAt).toISOString(), ...(value.target ? { target: String(value.target) } : {}), ...(value.ref ? { ref: String(value.ref) } : {}), ...(value.detail ? { detail: String(value.detail) } : {}) };
+      const status = value.status === "SUCCEEDED" || value.status === "FAILED" || value.status === "REQUESTED" ? value.status : "UNKNOWN";
+      return { service: String(value.service), action: String(value.action), status, observedAt: new Date(value.observedAt).toISOString(), ...(value.target ? { target: String(value.target) } : {}), ...(value.ref ? { ref: String(value.ref) } : {}), ...(value.detail ? { detail: String(value.detail) } : {}), ...(value.settles ? { settles: String(value.settles) } : {}) };
     });
   }
 };
@@ -99,6 +104,59 @@ export async function observeWith(root: string, adapterId: string, options: Reco
   return { recorded, skipped };
 }
 
+export interface ExternalCorrection {
+  eventId: string;
+  at: string;
+  service: string;
+  action: string;
+  recorded: string;
+  corrected: string;
+  because: string;
+}
+
+/**
+ * Records from before requests and outcomes were told apart said SUCCEEDED
+ * for exit 0 alone. Every such record the ledger still holds gets one
+ * correction event naming it and why; the record itself is never touched.
+ * Without `apply` nothing is written. A second run finds nothing to do.
+ */
+export async function reconcileExternal(root: string, options: { apply: boolean }): Promise<{ applied: boolean; corrections: ExternalCorrection[] }> {
+  const path = fromRoot(root, devguardPaths.projectEvents);
+  const records = new Map<string, FoldedExternal>();
+  const corrected = new Set<string>();
+  for (const file of [`${path}.1`, path]) {
+    for (const line of (await readFile(file, "utf8").catch(() => "")).split("\n")) {
+      if (!line.includes('"EXTERNAL_ACTIVITY"')) continue;
+      let event: { type?: string; eventId?: string; timestamp?: string; taskId?: string; payload?: ExternalActivityPayload };
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (event.type !== "EXTERNAL_ACTIVITY" || !event.eventId || !event.payload) continue;
+      if (event.payload.corrects) corrected.add(event.payload.corrects);
+      else records.set(event.eventId, { ...event.payload, eventId: event.eventId, recordedAt: event.timestamp ?? event.payload.observedAt, ...(event.taskId ? { taskId: event.taskId } : {}) });
+    }
+  }
+  // Older ones live on in the checkpoint's state.
+  for (const entry of (await readFolded(root)).agents?.external ?? []) {
+    if (entry.correction) corrected.add(entry.eventId);
+    if (!records.has(entry.eventId)) records.set(entry.eventId, entry);
+  }
+  const corrections: ExternalCorrection[] = [];
+  for (const entry of records.values()) {
+    const judged = corrected.has(entry.eventId) ? undefined : rejudgeOldRecord(entry);
+    if (!judged) continue;
+    corrections.push({ eventId: entry.eventId, at: entry.observedAt, service: entry.service, action: entry.action, recorded: entry.status, corrected: judged.status, because: judged.because });
+    if (!options.apply) continue;
+    await recordExternal(root, {
+      ...(entry.taskId ? { taskId: entry.taskId } : {}),
+      payload: { service: entry.service, action: entry.action, ...(entry.target ? { target: entry.target } : {}), evidence: "CONTROLLED", status: judged.status, observedAt: new Date().toISOString(), adapter: "correction", corrects: entry.eventId, basis: judged.because, completion: "NOT_OBSERVED" }
+    });
+  }
+  return { applied: options.apply && corrections.length > 0, corrections };
+}
+
 export async function runExternal(root: string, args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const value = (flag: string) => {
@@ -120,9 +178,11 @@ export async function runExternal(root: string, args: string[]): Promise<void> {
       const service = value("--service");
       const action = value("--action");
       const status = value("--status")?.toUpperCase();
-      if (!service || !action || !status || !["SUCCEEDED", "FAILED", "UNKNOWN"].includes(status)) {
-        throw new Error("Usage: dev-guard external record --service <name> --action <what> --status <SUCCEEDED|FAILED|UNKNOWN> [--target <t>] [--ref <id>] [--detail <text>] [--task-id <id>]");
+      if (!service || !action || !status || !["REQUESTED", "SUCCEEDED", "FAILED", "UNKNOWN"].includes(status)) {
+        throw new Error("Usage: dev-guard external record --service <name> --action <what> --status <REQUESTED|SUCCEEDED|FAILED|UNKNOWN> [--settles <eventId of the request>] [--target <t>] [--ref <id>] [--detail <text>] [--task-id <id>]");
       }
+      const settles = value("--settles")?.trim();
+      if (settles && !(await readFolded(project)).agents?.external.some((entry) => entry.eventId === settles)) throw new Error(`No external record ${settles} in this project's state. See the eventId values in: dev-guard agent status --json`);
       const target = value("--target");
       const ref = value("--ref");
       const detail = value("--detail");
@@ -137,10 +197,16 @@ export async function runExternal(root: string, args: string[]): Promise<void> {
           adapter: "agent-report",
           ...(target ? { target: boundText(redactText(target), 120) } : {}),
           ...(ref ? { ref: boundText(ref, 120) } : {}),
+          ...(settles ? { settles } : {}),
           ...(detail ? { detail: redactText(detail) } : {})
         }
       });
       process.stdout.write(`${JSON.stringify({ ok: true, eventId, evidence: "AGENT_REPORTED", note: "Recorded as the agent's report about a moment: not verified against the service, never shown as current." })}\n`);
+      return;
+    }
+    if (sub === "reconcile") {
+      const result = await reconcileExternal(project, { apply: rest.includes("--apply") });
+      process.stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
       return;
     }
     if (sub === "observe") {
@@ -151,7 +217,7 @@ export async function runExternal(root: string, args: string[]): Promise<void> {
       process.stdout.write(`${JSON.stringify({ ok: true, adapter, ...result })}\n`);
       return;
     }
-    throw new Error("Usage: dev-guard external adapters | record … | observe --adapter <id> …");
+    throw new Error("Usage: dev-guard external adapters | record … | observe --adapter <id> … | reconcile [--apply]");
   } catch (error) {
     process.stderr.write(`dev-guard external: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 2;

@@ -1,7 +1,10 @@
 import { existsSync } from "node:fs";
+import { agentHomes, pluginServes, readAgentPluginState, type AgentPluginState } from "./agent-plugin-state.js";
+import { collectComponentVersions, formatComponentVersions, type ComponentVersionReport } from "./component-versions.js";
 import { buildAgentOverview, claudePolicyHookInstalled, codexPolicyHookInstalled } from "./agent-gateway.js";
 import { CLIENT_SUPPORT, CAPABILITY_MEANING, SUPPORT_CAPABILITIES, configuredHere, supportMatrixMarkdown, type LocalSupportState } from "./client-support.js";
 import { desktopCommanderHistoryPath, shellAttribution } from "./agent-sessions.js";
+import { findDevguardProjectEntries } from "./plugin-setup.js";
 import { getHookStatus } from "./hooks.js";
 import { ensureMcpSetup } from "./mcp-setup.js";
 import { remoteStatus } from "./remote-mcp.js";
@@ -25,28 +28,39 @@ export interface GovernanceDiagnostics {
   sessions: { total: number; open: number; waitingApproval: number; concurrent: boolean };
   policy: { mode: string; claudePolicyHook: boolean; codexPolicyHook: boolean; pendingApprovals: number };
   hooks: { claudeStop: string; codexStop: string };
+  /** Which DevGuard build each part runs. */
+  versions: ComponentVersionReport;
   auth: string;
   uncontrolled: string[];
   next: string[];
 }
 
 export async function collectGovernanceDiagnostics(root: string, env: NodeJS.ProcessEnv = process.env): Promise<GovernanceDiagnostics> {
-  const [overview, mcp, remote, hooks, policyHook, codexHook, guard] = await Promise.all([
+  const homes = agentHomes(env);
+  const [overview, mcp, remote, hooks, policyHook, codexHook, guard, claudePlugin, codexPlugin, versions] = await Promise.all([
     buildAgentOverview(root, { includeDesktopCommander: false }),
     ensureMcpSetup(root, { dryRun: true }).catch(() => undefined),
     remoteStatus(root),
     getHookStatus(root).catch(() => undefined),
     claudePolicyHookInstalled(root),
     codexPolicyHookInstalled(root),
-    dcShellGuardState(env)
+    dcShellGuardState(env),
+    readAgentPluginState(root, "claude", homes),
+    readAgentPluginState(root, "codex", homes),
+    collectComponentVersions(root, { env, homes })
   ]);
   const shellGuard = !guard.installed ? "NOT_INSTALLED" : guard.cliExists === false ? "STALE" : "INSTALLED";
   const activeCredentials = remote.tokens.filter((token) => token.state === "ACTIVE").length;
   const pendingApprovals = overview.approvals.filter((approval) => approval.state === "PENDING").length;
   const open = overview.sessions.filter((session) => !["COMPLETED", "BLOCKED"].includes(session.status)).length;
-  const mcpState = (value: string | undefined) => (value === "already_configured" ? "REGISTERED" : value === "created" || value === "updated" ? "NOT_REGISTERED (dev-guard watch/setup registers it)" : value === "warning" ? "WARNING" : "UNKNOWN");
-  const hookState = (installed: boolean | undefined, success: boolean | undefined) => (!installed ? "NOT_INSTALLED" : success === undefined ? "INSTALLED (never fired)" : success ? "OK" : "LAST_RUN_FAILED");
+  const mcpState = (value: string | undefined, plugin: AgentPluginState) => (value === "plugin" ? (pluginServes(plugin) ? "PLUGIN" : "PLUGIN EXPECTED, BUT NOT INSTALLED OR OFF (dev-guard doctor --plugin)") : value !== "already_configured" && pluginServes(plugin) ? "PLUGIN" : value === "already_configured" ? "REGISTERED" : value === "created" || value === "updated" ? "NOT_REGISTERED (dev-guard watch/setup registers it)" : value === "warning" ? "WARNING" : "UNKNOWN");
+  const hookState = (installed: boolean | undefined, success: boolean | undefined, plugin: AgentPluginState) => (!installed && pluginServes(plugin) ? `PLUGIN (${plugin.hookTrust === "DISABLED" ? "turned off in Codex" : success === undefined ? (plugin.hookTrust === "NOT_RECORDED" ? "not trusted in Codex yet" : "never fired") : success ? "OK" : "last run failed"})` : !installed ? "NOT_INSTALLED" : success === undefined ? "INSTALLED (never fired)" : success ? "OK" : "LAST_RUN_FAILED");
+  // The hook files may exist for other hooks: what counts is DevGuard's Stop entry.
+  const entries = await findDevguardProjectEntries(root, ["claude", "codex"]).catch(() => []);
+  const hasStop = (dir: string) => entries.some((entry) => entry.kind === "stop-hook" && entry.file.includes(dir));
+  const [claudeConfigured, codexConfigured] = [hasStop(".claude"), hasStop(".codex")];
   const next: string[] = [];
+  if (!versions.consistent) next.push("Some DevGuard parts run another version (see Versions above; each line says how to update it).");
   if (!overview.watchRunning) next.push("Start `dev-guard watch` so file changes (also from remote agents) are detected.");
   if (pendingApprovals) next.push(`${pendingApprovals} approval request(s) wait for you: \`dev-guard approval list\` (answer from your own terminal).`);
   if (overview.policy.mode === "observe") next.push("Policy is observe: nothing is stopped. To hold risky commands run through `dev-guard agent exec`, set `dev-guard config set policy.mode guard` (from your own terminal).");
@@ -63,7 +77,7 @@ export async function collectGovernanceDiagnostics(root: string, env: NodeJS.Pro
       ...(located?.execution ? { worktree: located.execution.absPath } : {})
     },
     watch: overview.watchRunning ? "RUNNING" : "NOT_RUNNING",
-    localMcp: { claude: mcpState(mcp?.claude), codex: mcpState(mcp?.codex) },
+    localMcp: { claude: mcpState(mcp?.claude, claudePlugin), codex: mcpState(mcp?.codex, codexPlugin) },
     remoteMcp: { credentials: activeCredentials, server: remote.server.running ? `RUNNING ${remote.server.url}${remote.server.loopbackOnly ? " (loopback)" : " (NOT loopback)"}` : "NOT_RUNNING", oauth: "NOT_IMPLEMENTED" },
     desktopCommander: {
       history: existsSync(desktopCommanderHistoryPath(env)) ? "FOUND" : "NOT_FOUND",
@@ -74,7 +88,8 @@ export async function collectGovernanceDiagnostics(root: string, env: NodeJS.Pro
     },
     sessions: { total: overview.sessions.length, open, waitingApproval: overview.sessions.filter((session) => session.status === "WAITING_APPROVAL").length, concurrent: Boolean(overview.concurrent) },
     policy: { mode: overview.policy.mode, claudePolicyHook: policyHook, codexPolicyHook: codexHook, pendingApprovals },
-    hooks: { claudeStop: hookState(hooks?.claudeInstalled, hooks?.claudeLastSuccess), codexStop: hookState(hooks?.codexInstalled, hooks?.codexLastSuccess) },
+    hooks: { claudeStop: hookState(claudeConfigured, hooks?.claudeLastSuccess, claudePlugin), codexStop: hookState(codexConfigured, hooks?.codexLastSuccess, codexPlugin) },
+    versions,
     auth: activeCredentials ? `${activeCredentials} active remote credential(s), bearer only; approvals only from a local terminal` : "no remote credentials; approvals only from a local terminal",
     uncontrolled: overview.policy.uncontrolled,
     next
@@ -104,6 +119,9 @@ export function printGovernanceDiagnostics(diag: GovernanceDiagnostics): void {
   console.log(`- sessions: ${diag.sessions.total} recent, ${diag.sessions.open} open, ${diag.sessions.waitingApproval} waiting for approval${diag.sessions.concurrent ? ", CONCURRENT activity" : ""}`);
   console.log(`- policy: ${diag.policy.mode}${diag.policy.mode !== "observe" ? ` (enforced on dev-guard agent exec/run${diag.policy.claudePolicyHook ? ", Claude Code Bash" : ""}${diag.policy.codexPolicyHook ? ", Codex Bash (once trusted)" : ""}${diag.desktopCommander.shellGuard === "INSTALLED" ? ", Desktop Commander zsh commands" : ""})` : " (records only)"}, ${diag.policy.pendingApprovals} pending approval(s)`);
   console.log(`- stop hooks: Claude ${diag.hooks.claudeStop}, Codex ${diag.hooks.codexStop}`);
+  const [summary, ...parts] = formatComponentVersions(diag.versions);
+  console.log(`- ${summary}`);
+  for (const line of parts) console.log(`  ${line}`);
   console.log(`- auth: ${diag.auth}`);
   console.log("- not controlled:");
   for (const line of diag.uncontrolled) console.log(`    ${line}`);
@@ -112,18 +130,21 @@ export function printGovernanceDiagnostics(diag: GovernanceDiagnostics): void {
 }
 
 export async function collectLocalSupportState(root: string, env: NodeJS.ProcessEnv = process.env): Promise<LocalSupportState> {
-  const [overview, mcp, remote, claudeHook, codexHook, guard] = await Promise.all([
+  const homes = agentHomes(env);
+  const [overview, mcp, remote, claudeHook, codexHook, guard, claudePlugin, codexPlugin] = await Promise.all([
     buildAgentOverview(root, { includeDesktopCommander: false }),
     ensureMcpSetup(root, { dryRun: true }).catch(() => undefined),
     remoteStatus(root),
     claudePolicyHookInstalled(root),
     codexPolicyHookInstalled(root),
-    dcShellGuardState(env)
+    dcShellGuardState(env),
+    readAgentPluginState(root, "claude", homes),
+    readAgentPluginState(root, "codex", homes)
   ]);
   return {
     watchRunning: overview.watchRunning,
-    claudeMcp: mcp?.claude === "already_configured",
-    codexMcp: mcp?.codex === "already_configured",
+    claudeMcp: mcp?.claude === "already_configured" || pluginServes(claudePlugin),
+    codexMcp: mcp?.codex === "already_configured" || pluginServes(codexPlugin),
     claudePolicyHook: claudeHook,
     codexPolicyHook: codexHook,
     dcShellGuard: guard.installed && guard.cliExists !== false,

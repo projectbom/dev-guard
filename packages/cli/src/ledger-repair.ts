@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat, unlink } from "node:fs/promises";
 import { PROJECT_CHECKPOINT_MAX_BYTES, PROJECT_EVENTS_RETENTION, ROTATED_SUFFIX, acquireRotateLock } from "./artifact-retention.js";
 import { appendTextFile, fromRoot } from "./fs.js";
+import { summarizeLedgerArchive } from "./ledger-archive.js";
 import { devguardPaths } from "./paths.js";
 import {
   checkpointEvent,
@@ -212,7 +213,12 @@ function printRecord(record: LedgerRotationRecord | undefined): void {
     return;
   }
   console.log(`  Last rotation:   ${record.status} at ${record.at}${record.reason ? ` (${record.reason}${record.code ? `, ${record.code}` : ""})` : ""}`);
-  if (record.deleted && record.deleted.lines > 0) console.log(`  Deleted then:    ${record.deleted.lines} lines, ${record.deleted.from ?? "?"} … ${record.deleted.to ?? "?"} (audit detail only; its state is in the checkpoint)`);
+  if (record.checkpointBytes !== undefined) console.log(`  Checkpoint:      ${record.checkpointBytes} bytes${record.mode ? `, ${record.mode}` : ""}${record.oversized ? " — above its target size; everything left in it is still needed" : ""}`);
+  if (record.deleted && record.deleted.lines > 0) {
+    const span = `${record.deleted.lines} lines, ${record.deleted.from ?? "?"} … ${record.deleted.to ?? "?"}`;
+    if (record.archive) console.log(`  Archived then:   ${span} → ${record.archive.file} (${record.archive.compressedBytes} bytes, verified)`);
+    else if (record.status === "OK") console.log(`  Deleted then:    ${span} (audit detail only; its state is in the checkpoint)`);
+  }
 }
 
 export async function runLedger(root: string, args: string[]): Promise<void> {
@@ -250,14 +256,16 @@ export async function runLedger(root: string, args: string[]): Promise<void> {
     const [live, rotated] = await Promise.all([stat(path).catch(() => undefined), stat(`${path}${ROTATED_SUFFIX}`).catch(() => undefined)]);
     const record = await readLedgerRotationRecord(root);
     const plan = await planLedgerRepair(root, { texts });
-    const status = { live: live?.size ?? 0, rotated: rotated?.size ?? 0, rotateBytes: PROJECT_EVENTS_RETENTION.rotateBytes, lastRotation: record ?? null, repairNeeded: plan.needed, repairReason: plan.reason, openTasks: plan.before.openTasks.length };
+    const archive = await summarizeLedgerArchive(path);
+    const status = { live: live?.size ?? 0, rotated: rotated?.size ?? 0, rotateBytes: PROJECT_EVENTS_RETENTION.rotateBytes, lastRotation: record ?? null, repairNeeded: plan.needed, repairReason: plan.reason, openTasks: plan.before.openTasks.length, archive };
     if (json) {
       console.log(JSON.stringify(status, null, 2));
       return;
     }
     console.log("DevGuard ledger");
     console.log(`  Live file:       ${status.live} bytes (rotates past ${status.rotateBytes})`);
-    console.log(`  Rotated (.1):    ${status.rotated} bytes — the only older generation; deleted at the next rotation, after its state is checkpointed`);
+    console.log(`  Rotated (.1):    ${status.rotated} bytes — the previous generation; archived at the next rotation, after its state is checkpointed`);
+    console.log(`  Archive:         ${archive.generations} older generation(s), ${archive.compressedBytes} bytes compressed (${archive.dir}); DevGuard never deletes them`);
     printRecord(record);
     console.log(`  Open tasks:      ${status.openTasks}`);
     console.log(`  Repair:          ${plan.needed ? `available — ${plan.reason} (dev-guard ledger repair)` : plan.reason}`);

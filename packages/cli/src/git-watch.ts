@@ -34,7 +34,7 @@ import { open, stat } from "node:fs/promises";
 import { ROTATED_SUFFIX } from "./artifact-retention.js";
 import { fromRoot } from "./fs.js";
 import { applyGitActivity, type FoldedGitState } from "./git-activity.js";
-import { GitObserver, type DiscoveredWorktree, type GitLedgerSource, type GitObserverOptions, type GitPollResult } from "./git-observer.js";
+import { GitObserver, type DiscoveredWorktree, type GitLedgerSource, type GitObservationCoverage, type GitObserverOptions, type GitPollResult } from "./git-observer.js";
 import { devguardPaths } from "./paths.js";
 import { parseLedgerText, resolveLedgerTexts, type ProjectEvent } from "./project-state.js";
 
@@ -398,8 +398,10 @@ export interface GitWatchStats {
   lastCheckAt?: string;
   lastFailureAt?: string;
   lastError?: string;
-  /** The last poll deferred a worktree (budget, timeout, discovery error). */
+  /** The last poll deferred a worktree (budget, timeout, discovery error), or not everything registered is observed yet. */
   lastIncomplete?: boolean;
+  /** How much of what is registered the last poll had observed. */
+  coverage?: GitObservationCoverage;
   lastWarning?: string;
   /** `git status` runs in separate worktrees, and the latest one's time. */
   uncommittedChecks: number;
@@ -410,6 +412,19 @@ export interface GitWatchStats {
   clones?: number;
   foreignClones?: number;
   signals?: WorktreeChangeSignalStats;
+}
+
+/** Why the observation is not complete, or undefined when it is (no counts that change every poll: the warning is not repeated). */
+export function coverageGap(coverage: GitObservationCoverage): string | undefined {
+  const parts = [
+    coverage.omitted ? `${coverage.omitted} registered worktree(s) are past the bound and not observed` : "",
+    coverage.unlistedRepos ? `the worktree list of ${coverage.unlistedRepos} repositor${coverage.unlistedRepos === 1 ? "y" : "ies"} could not be read` : "",
+    coverage.inaccessible ? `${coverage.inaccessible} worktree(s) are not readable` : "",
+    coverage.clonesTruncated ? "the search for independent clones hit its bound (there may be more)" : "",
+    coverage.failing ? `${coverage.failing} worktree(s) failed and wait for a retry` : "",
+    coverage.waiting ? "some worktrees are still waiting for their turn (commits there are recorded later, none is skipped)" : ""
+  ].filter(Boolean);
+  return parts.length ? parts.join("; ") : undefined;
 }
 
 function errorText(error: unknown): string {
@@ -561,7 +576,7 @@ export class GitWatchLoop {
       const known = new Set(this.observer.worktrees.map((worktree) => worktree.key));
       const pollStartedAt = Date.now();
       // Due, or not seen by any poll yet (first look: what is already there).
-      const result = await this.observer.poll({ signal, ...(this.planner ? { probe: (worktree: DiscoveredWorktree) => due.has(worktree.key) || !known.has(worktree.key) } : {}) });
+      const result = await this.observer.poll({ signal, ...(this.planner ? { probe: (worktree: DiscoveredWorktree) => (this.signals?.peek(worktree.key) !== undefined ? "signalled" : due.has(worktree.key) || !known.has(worktree.key)) } : {}) });
       if (this.planner) {
         const checked = result.uncommitted.filter((entry) => !entry.error);
         // A timeout / budget / abort is retried next tick; any other failure (a
@@ -594,6 +609,7 @@ export class GitWatchLoop {
       // "complete"), but that worktree's uncommitted state is unknown until a
       // check succeeds: DEGRADED with the reason, never the last state as current.
       const failedChecks = [...this.failedChecks.values()];
+      this.stats.coverage = result.coverage;
       this.stats.lastIncomplete = !result.complete || failedChecks.length > 0;
       delete this.stats.lastError;
       // Independent clones: one line per clone the first time it is seen,
@@ -616,8 +632,11 @@ export class GitWatchLoop {
       }
       if (this.stats.lastIncomplete) {
         this.stats.incompletePolls += 1;
+        const gap = result.incomplete.length === 0 ? coverageGap(result.coverage) : undefined;
         this.warnOnce(
-          result.complete || (result.incomplete.length === 0 && failedChecks.length > 0)
+          gap
+            ? `git observer: ${gap}`
+            : result.complete || (result.incomplete.length === 0 && failedChecks.length > 0)
             ? `git observer: uncommitted-changes check failed in ${failedChecks.map((entry) => entry.path).slice(0, 2).join(", ")} (${failedChecks[0]?.error ?? "error"}); nothing recorded — its uncommitted state is unknown until a check succeeds`
             : `git observer: ${result.incomplete.length} worktree(s) deferred to the next poll${result.discovery.errors.length ? ` (${result.discovery.errors.slice(0, 2).join("; ")})` : ""}`
         );

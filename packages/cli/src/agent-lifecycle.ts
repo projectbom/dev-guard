@@ -29,7 +29,7 @@ import { listParallelTasks, readParallelTask, writeParallelTask, type ParallelTa
 import { ExecutionContextError, executionLabel, locateExecutionWorktree, resolveExecutionContext, sameExecution, type ExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
 import type { AgentAttribution } from "./agent-governance.js";
 import { shellAttribution } from "./agent-sessions.js";
-import { gateCommand, runAgentHeartbeat, runAgentStatus, serviceActionsOf, recordManagedRunEnd, recordManagedRunStart } from "./agent-gateway.js";
+import { gateCommand, runAgentHeartbeat, runAgentStatus, serviceActionsOf, requestOnlyOf, recordManagedRunEnd, recordManagedRunStart } from "./agent-gateway.js";
 
 /**
  * One task lifecycle for every agent, whatever reaches DevGuard:
@@ -598,7 +598,9 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
   const completedAt = new Date();
   await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode);
   if (gate.leases?.length) await releaseLeasesOfHolder(project, process.pid, { reason: "RUN_ENDED", ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}) });
-  const status = outcome.exitCode === 0 ? "PASS" : outcome.exitCode !== undefined ? "FAIL" : "UNKNOWN";
+  // A job that was only submitted has checked nothing yet.
+  const requestOnly = outcome.exitCode === 0 ? requestOnlyOf(gate.evaluation) : undefined;
+  const status = requestOnly ? "UNKNOWN" : outcome.exitCode === 0 ? "PASS" : outcome.exitCode !== undefined ? "FAIL" : "UNKNOWN";
   const recorded = await recordQAExecutionResult(
     project,
     {
@@ -611,7 +613,7 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
       durationMs: completedAt.getTime() - startedAt.getTime(),
       source: "devguard-run",
       ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
-      ...(outcome.reason ? { reason: outcome.reason } : {}),
+      ...(requestOnly ? { reason: `request accepted, result not observed (${requestOnly})` } : outcome.reason ? { reason: outcome.reason } : {}),
       summary: outcome.exitCode !== undefined ? `exit ${outcome.exitCode} in ${Math.round((completedAt.getTime() - startedAt.getTime()) / 100) / 10}s (run by DevGuard)` : outcome.reason
     },
     caller,
@@ -653,8 +655,10 @@ async function runAgentExec(root: string, args: string[]): Promise<void> {
   if (!gate.proceed) return;
   const runId = await recordManagedRunStart(project, gate.taskId, "action", gate.command);
   const outcome = await runChild(argv, cwd);
-  await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode, serviceActionsOf(gate.evaluation), gate.command);
-  if (gate.leases?.length) await releaseLeasesOfHolder(project, process.pid, { reason: "RUN_ENDED", ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}) });
+  const requested = await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode, serviceActionsOf(gate.evaluation), gate.command);
+  const requestOnly = outcome.exitCode === 0 ? requestOnlyOf(gate.evaluation) : undefined;
+  if (gate.leases?.length) await releaseLeasesOfHolder(project, process.pid, { reason: "RUN_ENDED", ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}), ...(requestOnly ? { effect: "UNKNOWN", note: `request accepted, completion not observed (${requestOnly})` } : {}) });
+  if (requestOnly) process.stderr.write(`dev-guard agent exec: the service accepted the request; whether it finished is not known (${requestOnly}). Recorded as REQUESTED — check the service, then record how it ended: ${requested.map((id) => `dev-guard external record --settles ${id} --service <s> --action <a> --status SUCCEEDED|FAILED`).join("; ")}\n`);
   process.stderr.write(`dev-guard agent exec: ${outcome.exitCode !== undefined ? `exit ${outcome.exitCode}` : outcome.reason} — recorded${gate.taskId ? ` for task ${gate.taskId}` : " (no open task)"}${gate.approvalUsed ? `, approval ${gate.approvalUsed} used` : ""}\n`);
   process.exitCode = outcome.exitCode ?? 1;
 }

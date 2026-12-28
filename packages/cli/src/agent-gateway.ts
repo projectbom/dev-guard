@@ -7,6 +7,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { SESSION_ACTIVE_WINDOW_MS, capabilityFor, CAPABILITY_NOTES, deriveSessions, linkDesktopCommanderSessions, readDesktopCommanderActivity, shellAttribution, type CapabilityInputs, type SessionsOverview, type DesktopCommanderActivity } from "./agent-sessions.js";
 import type { ExecutionWorktree } from "./execution-worktree.js";
+import { externalStateOf, outcomeOfRun, type RunFacts } from "./external-state.js";
+import type { FoldedExternal } from "./agent-governance.js";
 import { resolveExecutionContext } from "./execution-worktree.js";
 import { fromRoot } from "./fs.js";
 import { consumeApproval, displayCommand, loadPolicy, readFolded, recordActivity, recordExternal, recordPolicyDecision, requestApproval, approvalViews } from "./governance.js";
@@ -202,6 +204,11 @@ function newRunId(): string {
   return `run_${randomBytes(6).toString("hex")}`;
 }
 
+function shownState(entry: FoldedExternal): { status: string; recordedStatus?: string; because?: string } {
+  const state = externalStateOf(entry);
+  return { status: state.status, ...(state.status !== entry.status ? { recordedStatus: entry.status } : {}), ...(state.because ? { because: state.because } : {}) };
+}
+
 export async function recordManagedRunStart(project: string, taskId: string | undefined, runKind: "check" | "action", command: string): Promise<string | undefined> {
   if (!taskId) return undefined;
   const runId = newRunId();
@@ -212,32 +219,49 @@ export async function recordManagedRunStart(project: string, taskId: string | un
 
 const SERVICE_ACTIONS: readonly RiskAction[] = ["PRODUCTION_DEPLOY", "PACKAGE_PUBLISH", "DB_MIGRATION", "PRODUCTION_DB", "IAM_CHANGE", "SECRET_CHANGE", "INFRA_CHANGE", "SERVICE_SHUTDOWN", "TRAFFIC_CHANGE"];
 
-export function serviceActionsOf(evaluation: PolicyEvaluation): Array<{ action: RiskAction; target?: string }> {
-  return evaluation.actions.filter((entry) => SERVICE_ACTIONS.includes(entry.action)).map((entry) => ({ action: entry.action, ...(entry.target ? { target: entry.target } : {}) }));
+export interface ServiceAction {
+  action: RiskAction;
+  target?: string;
+  run?: RunFacts;
+}
+
+export function serviceActionsOf(evaluation: PolicyEvaluation): ServiceAction[] {
+  return evaluation.actions.filter((entry) => SERVICE_ACTIONS.includes(entry.action)).map((entry) => ({ action: entry.action, ...(entry.target ? { target: entry.target } : {}), ...(entry.run ? { run: entry.run } : {}) }));
+}
+
+/** Why exit 0 of this command says only that a service took the request, or undefined. */
+export function requestOnlyOf(evaluation: PolicyEvaluation): string | undefined {
+  return serviceActionsOf(evaluation).find((entry) => entry.run?.requestOnly)?.run?.requestOnly;
 }
 
 /**
  * The end of a managed run. An external-service action run here is
  * recorded as CONTROLLED: DevGuard saw the command and its exit code — not
  * the service's resulting state (that needs an adapter reading the service).
+ * A request the command does not wait for is REQUESTED, never SUCCEEDED
+ * (external-state.ts). Returns the REQUESTED records' event ids.
  */
-export async function recordManagedRunEnd(project: string, taskId: string | undefined, runId: string | undefined, exitCode: number | undefined, services: Array<{ action: RiskAction; target?: string }> = [], command?: string): Promise<void> {
+export async function recordManagedRunEnd(project: string, taskId: string | undefined, runId: string | undefined, exitCode: number | undefined, services: ServiceAction[] = [], command?: string): Promise<string[]> {
+  const requested: string[] = [];
   if (taskId && runId) await recordActivity(project, taskId, { kind: "run-end", runId, ...(exitCode !== undefined ? { exitCode } : {}) }).catch(() => undefined);
   for (const service of services) {
-    await recordExternal(project, {
+    const outcome = outcomeOfRun(exitCode, service.run ?? {});
+    const eventId = await recordExternal(project, {
       ...(taskId ? { taskId } : {}),
       payload: {
         service: service.target ?? "unknown",
         action: service.action,
         evidence: "CONTROLLED",
-        status: exitCode === 0 ? "SUCCEEDED" : exitCode === undefined ? "UNKNOWN" : "FAILED",
+        ...outcome,
         observedAt: new Date().toISOString(),
         adapter: "managed-command",
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(command ? { detail: `${command} — the command's exit code, not the service's state` } : {})
       }
     }).catch(() => undefined);
+    if (eventId && outcome.status === "REQUESTED") requested.push(eventId);
   }
+  return requested;
 }
 
 // --- status ---------------------------------------------------------------------
@@ -247,7 +271,7 @@ export interface AgentOverview extends SessionsOverview {
   policy: { mode: string; uncontrolled: string[] };
   approvals: ReturnType<typeof approvalViews>;
   recentPolicy: Array<{ at: string; verdict: string; enforced: boolean; actions: string[]; command: string; path: string; taskId?: string; approvalId?: string }>;
-  external: Array<{ at: string; service: string; action: string; evidence: string; status: string; taskId?: string; adapter: string }>;
+  external: Array<{ at: string; service: string; action: string; evidence: string; status: string; /** What was written, when the status now differs from it. */ recordedStatus?: string; because?: string; eventId: string; taskId?: string; adapter: string }>;
   desktopCommander?: DesktopCommanderActivity & { guard?: { installed: boolean; file: string; stale?: boolean } };
   /**
    * Tasks running beside the current one. STALE: no activity for the active
@@ -340,7 +364,7 @@ export async function buildAgentOverview(project: string, options: { includeDesk
     policy: { mode: inputs.policyMode, uncontrolled: uncontrolledPaths(inputs.policyMode) },
     approvals: approvalViews(agents?.approvals ?? [], now).reverse().slice(0, 20),
     recentPolicy: (agents?.policy ?? []).slice(-10).reverse().map((entry) => ({ at: entry.at, verdict: entry.verdict, enforced: entry.enforced, actions: entry.actions, command: entry.command, path: entry.path, ...(entry.taskId ? { taskId: entry.taskId } : {}), ...(entry.approvalId ? { approvalId: entry.approvalId } : {}) })),
-    external: (agents?.external ?? []).slice(-10).reverse().map((entry) => ({ at: entry.observedAt, service: entry.service, action: entry.action, evidence: entry.evidence, status: entry.status, adapter: entry.adapter, ...(entry.taskId ? { taskId: entry.taskId } : {}) })),
+    external: (agents?.external ?? []).slice(-10).reverse().map((entry) => ({ at: entry.observedAt, service: entry.service, action: entry.action, evidence: entry.evidence, ...shownState(entry), eventId: entry.eventId, adapter: entry.adapter, ...(entry.taskId ? { taskId: entry.taskId } : {}) })),
     ...(desktopCommander ? { desktopCommander } : {}),
     parallelTasks: (await listParallelTasks(project).catch(() => [])).map((lane) => {
       const session = overview.sessions.find((entry) => entry.taskId === lane.sessionId);

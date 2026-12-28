@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { shellAttribution } from "./agent-sessions.js";
-import { gateCommand, recordManagedRunEnd, recordManagedRunStart } from "./agent-gateway.js";
+import { gateCommand, recordManagedRunEnd, recordManagedRunStart, requestOnlyOf } from "./agent-gateway.js";
 import { HEARTBEAT_MIN_INTERVAL_MS, loadPolicy, readFolded, recordActivity } from "./governance.js";
 import { emptyFolded } from "./project-state.js";
 import { devguardPaths } from "./paths.js";
@@ -366,7 +366,8 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
   if (!kind) return leaseHolder ? leaseToken() : { exitCode: 0 };
   const runId = await recordManagedRunStart(project, taskId, "check", gate.command);
   if (!runId) return leaseHolder ? leaseToken() : { exitCode: 0 };
-  const token = Buffer.from(JSON.stringify({ project, taskId, runId, kind, startedAt: Date.now(), ...(execution ? { worktree: execution.absPath } : {}), ...(leaseHolder ? { leaseHolder } : {}) })).toString("base64url");
+  const requestOnly = requestOnlyOf(gate.evaluation);
+  const token = Buffer.from(JSON.stringify({ project, taskId, runId, kind, ...(requestOnly ? { requestOnly } : {}), startedAt: Date.now(), ...(execution ? { worktree: execution.absPath } : {}), ...(leaseHolder ? { leaseHolder } : {}) })).toString("base64url");
   return { exitCode: 0, stdout: `track:${token}` };
 }
 
@@ -409,7 +410,7 @@ export async function dcShellEnd(env: NodeJS.ProcessEnv = process.env): Promise<
   const exitText = env.DEV_GUARD_DC_EXIT;
   const script = env.DEV_GUARD_DC_COMMAND ?? "";
   if (!token) return;
-  let run: { project: string; taskId?: string; runId?: string; kind?: ValidationEvidenceKind; startedAt: number; worktree?: string; leaseHolder?: number };
+  let run: { project: string; taskId?: string; runId?: string; kind?: ValidationEvidenceKind; startedAt: number; worktree?: string; leaseHolder?: number; requestOnly?: string };
   try {
     run = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
   } catch {
@@ -427,13 +428,14 @@ export async function dcShellEnd(env: NodeJS.ProcessEnv = process.env): Promise<
     {
       name: command.length > 80 ? `${command.slice(0, 79)}…` : command,
       kind: run.kind,
-      status: exitCode === 0 ? "PASS" : exitCode !== undefined ? "FAIL" : "UNKNOWN",
+      status: exitCode === 0 ? (run.requestOnly ? "UNKNOWN" : "PASS") : exitCode !== undefined ? "FAIL" : "UNKNOWN",
       command,
       startedAt: new Date(run.startedAt).toISOString(),
       completedAt: completedAt.toISOString(),
       durationMs: completedAt.getTime() - run.startedAt,
       source: "devguard-run",
       ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(exitCode === 0 && run.requestOnly ? { reason: `request accepted, result not observed (${run.requestOnly})` } : {}),
       summary: exitCode !== undefined ? `exit ${exitCode} observed by the Desktop Commander shell guard` : "exit status not seen"
     },
     undefined,

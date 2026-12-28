@@ -26,7 +26,8 @@ import { dirname, join } from "node:path";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { fromRoot } from "./fs.js";
-import type { GitWatchStats } from "./git-watch.js";
+import type { GitObservationCoverage } from "./git-observer.js";
+import { coverageGap, type GitWatchStats } from "./git-watch.js";
 import { devguardPaths } from "./paths.js";
 import { writeAtomicTextFile, type AtomicWriteOptions } from "./runtime-state.js";
 
@@ -60,6 +61,8 @@ export interface GitObserverHealthRecord {
   failures: number;
   polls: number;
   eventsWritten: number;
+  /** How much of what is registered was observed (absent: a build before 0.17.1 — then completeness is unknown). */
+  coverage?: GitObservationCoverage;
   /** Uncommitted changes in separate worktrees (absent: a build before it, or turned off). */
   uncommitted?: {
     /** fs-events: a recursive watch per separate worktree signals edits; periodic: a slow fallback cadence only. */
@@ -202,6 +205,7 @@ export function observerHealthFromStats(enabled: boolean, intervalMs: number, st
     ...(stats.lastError ? { lastError: stats.lastError } : {}),
     ...(stats.lastWarning ? { lastWarning: stats.lastWarning } : {}),
     ...(stats.lastIncomplete ? { lastIncomplete: true } : {}),
+    ...(stats.coverage ? { coverage: stats.coverage } : {}),
     consecutiveFailures: stats.consecutiveFailures,
     failures: stats.failures,
     polls: stats.polls,
@@ -278,6 +282,7 @@ export interface GitObserverAssessment {
     lastWarning?: string;
     consecutiveFailures?: number;
     uncommitted?: GitObserverHealthRecord["uncommitted"];
+    coverage?: GitObservationCoverage;
   };
   versions: {
     installed: string;
@@ -390,13 +395,17 @@ export function assessGitObserver(input: AssessInput): GitObserverAssessment {
       ...(health.lastError ? { lastError: health.lastError } : {}),
       ...(health.lastWarning ? { lastWarning: health.lastWarning } : {}),
       consecutiveFailures: health.consecutiveFailures,
-      ...(health.uncommitted ? { uncommitted: { ...health.uncommitted } } : {})
+      ...(health.uncommitted ? { uncommitted: { ...health.uncommitted } } : {}),
+      ...(health.coverage ? { coverage: health.coverage } : {})
     };
     const checkAge = ageOf(health.lastCheckAt, now);
     const startAge = ageOf(health.startedAt ?? record?.startedAt, now);
     const staleAfter = observerStaleAfterMs(health.intervalMs);
     if (health.consecutiveFailures >= 2) {
       observer = { state: "DEGRADED", reason: `${health.consecutiveFailures} polls in a row failed${health.lastError ? `: ${health.lastError}` : ""}`, ...detail };
+    } else if (health.coverage && coverageGap(health.coverage)) {
+      const { registered, observed, waiting } = health.coverage;
+      observer = { state: "DEGRADED", reason: `observation is not complete — ${observed} of ${registered} registered worktree(s) read, ${waiting} waiting: ${coverageGap(health.coverage)}`, ...detail };
     } else if (health.lastIncomplete) {
       observer = { state: "DEGRADED", reason: `the last poll left a worktree unchecked${health.lastWarning ? `: ${health.lastWarning}` : ""}`, ...detail };
     } else if (checkAge === undefined) {

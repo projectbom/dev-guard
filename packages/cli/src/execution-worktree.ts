@@ -18,7 +18,7 @@
  * `git worktree list` and a read of the admin `gitdir` file.
  */
 import { execFile } from "node:child_process";
-import { access, readdir, readFile, realpath } from "node:fs/promises";
+import { access, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { computeWorkingTreeContentHash } from "./git.js";
@@ -213,6 +213,54 @@ export function linkedWorktreeOf(worktrees: readonly LinkedWorktreeRef[], dir: s
     for (const spelling of spellings) if (isInside(worktree.absPath, spelling)) return worktree;
   }
   return undefined;
+}
+
+/** Which tree a directory (or a file) lies in, decided by Git. `id` is equal for the same tree. */
+export type TreePlace =
+  | { kind: "PROJECT"; id: string; /** Undefined = the project's own (main) tree. */ execution?: ExecutionWorktree }
+  | { kind: "INDEPENDENT"; id: string; key: string; path: string; absPath: string; head?: string; branch?: string; detached: boolean }
+  | { kind: "NONE"; id: string; path: string; reason: string };
+
+export async function describeTree(projectRootInput: string, target: string): Promise<TreePlace> {
+  const projectRoot = await realOr(projectRootInput);
+  // The nearest directory that exists: a file, or a file a check has since removed.
+  let dir: string | undefined;
+  let missing = false;
+  for (let path = resolve(target), up = 0; ; path = dirname(path), up += 1) {
+    const info = await stat(path).catch(() => undefined);
+    if (info) {
+      dir = await realOr(info.isDirectory() ? path : dirname(path));
+      missing = up > 0;
+      break;
+    }
+    if (dirname(path) === path) break;
+  }
+  const none = (reason: string): TreePlace => ({ kind: "NONE", id: `none:${resolve(target)}`, path: displayPath(projectRoot, resolve(target)), reason });
+  if (!dir) return none("gone");
+  const [there, project] = await Promise.all([locate(dir), locate(projectRoot)]);
+  // A removed clone or worktree: what is left above it says nothing about it.
+  if (missing && (!there || there.top === project?.top) && !(there && (await isTracked(there.top, resolve(target))))) return none("no longer there");
+  if (!project) return !there && isInside(projectRoot, dir) ? { kind: "PROJECT", id: "main" } : there ? independent(projectRoot, there) : none("not in a Git repository");
+  if (!there) return none("not in a Git repository");
+  if (there.commonDir === project.commonDir) {
+    if (there.top === project.top) return { kind: "PROJECT", id: "main" };
+    const admin = adminOf(there);
+    if (admin) return { kind: "PROJECT", id: `linked:${admin}`, execution: await describeLinked(projectRoot, there, admin) };
+    return none("a working tree Git does not list");
+  }
+  // A submodule is part of the tree that holds it.
+  const holder = await git(there.top, ["rev-parse", "--show-superproject-working-tree"]);
+  return holder ? describeTree(projectRoot, holder) : independent(projectRoot, there);
+}
+
+async function independent(projectRoot: string, there: Located): Promise<TreePlace> {
+  const admin = there.gitDir === there.commonDir ? "main" : adminOf(there) ?? "main";
+  const key = worktreeKeyFor(projectRoot, there.commonDir, admin);
+  return { kind: "INDEPENDENT", id: `clone:${key}`, key, path: displayPath(projectRoot, there.top), absPath: there.top, ...(await headOf(there.top)) };
+}
+
+async function isTracked(top: string, path: string): Promise<boolean> {
+  return Boolean(await git(top, ["ls-files", "--", path]));
 }
 
 // --- helpers -------------------------------------------------------------------

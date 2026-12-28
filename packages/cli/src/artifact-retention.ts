@@ -47,12 +47,19 @@ export const TELEMETRY_RETENTION: JsonlRetentionPolicy = { rotateBytes: 4 * MiB 
  * Structured task events. Rotated by project-state.ts (rotateProjectLedger),
  * not by rotateJsonlIfNeeded: the state checkpoint is appended to the live
  * file BEFORE it is renamed, so deleting the previous `.1` never deletes the
- * only copy of current state. `.1` therefore holds ≤ rotateBytes of events
- * plus one checkpoint (≤ PROJECT_CHECKPOINT_MAX_BYTES).
+ * only copy of current state. The previous `.1` itself is not deleted: it is
+ * kept, compressed and verified, under events/archive/ (ledger-archive.ts).
  */
 export const PROJECT_EVENTS_RETENTION: JsonlRetentionPolicy = { rotateBytes: 2 * MiB };
-/** A checkpoint larger than this is not written: the rotation is blocked and reported instead. */
+/** A repair never writes a checkpoint larger than this. */
 export const PROJECT_CHECKPOINT_MAX_BYTES = 4 * MiB;
+/**
+ * What a rotation aims for: only past it do still-valid old checks of closed
+ * tasks leave the checkpoint (their events stay in the archive). Not a limit —
+ * a rotation is never refused for size, because the un-rotated file is larger
+ * still and would grow without end (0.17.0: blocked for good past 4 MiB).
+ */
+export const PROJECT_CHECKPOINT_TARGET_BYTES = 4 * MiB;
 
 /** Suffix of the single rotated generation kept next to each bounded log. */
 export const ROTATED_SUFFIX = ".1";
