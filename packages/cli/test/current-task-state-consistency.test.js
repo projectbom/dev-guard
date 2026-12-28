@@ -94,9 +94,9 @@ test("Test A: Quality Report and Handoff show identical QA facts (typecheck/test
   // Evidence must be recorded while a task is active (Task Binding
   // Contract) or it is UNBOUND and excluded from current-task QA facts.
   await prepareTaskContext({ root, task: "Fix admin dashboard filter." });
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", command: "vitest run" });
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "http", status: "PASS", command: "curl http://localhost" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", command: "vitest run" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "http", status: "PASS", command: "curl http://localhost" });
   await processDoneEvent(root);
 
   const quality = await readQuality(root);
@@ -193,7 +193,7 @@ test("Test D: a full-repo build/test constraint is not forced as a completion bl
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await writeFile(join(root, "src.js"), "export const x = 1;\n");
-  await recordValidationEvidence({ root, kind: "TEST", name: "targeted", status: "PASS", command: "pnpm --filter admin test" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", name: "targeted", status: "PASS", command: "pnpm --filter admin test" });
   await prepareTaskContext({ root, task: "Fix admin dashboard filter bug. Constraints: no full repo build, no full repo test." });
   const result = await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -210,9 +210,9 @@ test("Test E: QA Confidence states exactly what is recorded — no false PASS, n
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await writeFile(join(root, "src.js"), "export const x = 1;\n");
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", command: "vitest run" });
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "http", status: "PASS", command: "curl http://localhost" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", command: "vitest run" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "http", status: "PASS", command: "curl http://localhost" });
   await prepareTaskContext({ root, task: "Update the admin UI component and check the interaction." });
   await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -377,9 +377,9 @@ test("PartnerFlow fixture: Admin UI Audit Phase 2 produces internally consistent
     root,
     task: "Admin UI Audit Phase 2: template source viewer + version editor improvement. Constraints: no DevGuard CLI, no full repo build, no full repo test, no commit, no push."
   });
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
-  await recordValidationEvidence({ root, kind: "TEST", name: "targeted", status: "PASS", command: "pnpm --filter admin test" });
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "http", status: "PASS", command: "curl http://localhost:3000" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", name: "targeted", status: "PASS", command: "pnpm --filter admin test" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "http", status: "PASS", command: "curl http://localhost:3000" });
   await processDoneEvent(root);
 
   const quality = await readQuality(root);

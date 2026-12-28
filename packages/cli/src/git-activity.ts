@@ -45,7 +45,14 @@ export type GitActivitySource = "REFLOG" | "HEAD_COMPARE" | "WORKTREE_LIST" | "F
 
 /** Bounds: the fold (and therefore every checkpoint) stays small. */
 export const GIT_LIMITS = {
-  worktrees: 64,
+  /**
+   * Worktrees whose read-through cursor is kept. It must hold every
+   * registered worktree: one that is dropped is "discovered" again at the
+   * next poll and its cursor is lost (before 0.17.1 this was 64).
+   */
+  worktrees: 2000,
+  /** Of those, removed / pruned ones kept for the record. */
+  missingWorktrees: 128,
   seenCommits: 1000,
   recent: 50,
   checkpointRecent: 20,
@@ -372,8 +379,14 @@ function isDuplicate(git: FoldedGitState, worktree: FoldedGitWorktree | undefine
   }
 }
 
-/** Keeps ≤ GIT_LIMITS.worktrees: missing ones go first, then the least recently active. */
+/** Keeps ≤ GIT_LIMITS.worktrees (≤ missingWorktrees of them missing): missing ones go first, then the least recently active. */
 function pruneWorktrees(git: FoldedGitState): void {
+  const missing = git.worktrees.filter((entry) => entry.status === "MISSING");
+  if (missing.length > GIT_LIMITS.missingWorktrees) {
+    const at = (entry: FoldedGitWorktree) => entry.lastActivityAt ?? entry.firstSeenAt;
+    const drop = new Set(missing.sort((a, b) => at(a).localeCompare(at(b))).slice(0, missing.length - GIT_LIMITS.missingWorktrees));
+    git.worktrees = git.worktrees.filter((entry) => !drop.has(entry));
+  }
   if (git.worktrees.length <= GIT_LIMITS.worktrees) return;
   const rank = (entry: FoldedGitWorktree) => `${entry.status === "PRESENT" ? 1 : 0}:${entry.lastActivityAt ?? entry.firstSeenAt}`;
   const drop = new Set([...git.worktrees].sort((a, b) => rank(a).localeCompare(rank(b))).slice(0, git.worktrees.length - GIT_LIMITS.worktrees));

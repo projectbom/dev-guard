@@ -25,7 +25,7 @@ import { execFile } from "node:child_process";
 import { readdir, readFile, rename, stat, statfs, unlink } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { promisify } from "node:util";
-import { PROJECT_CHECKPOINT_MAX_BYTES, PROJECT_EVENTS_RETENTION, ROTATED_SUFFIX, acquireRotateLock } from "./artifact-retention.js";
+import { PROJECT_CHECKPOINT_TARGET_BYTES, PROJECT_EVENTS_RETENTION, ROTATED_SUFFIX, acquireRotateLock } from "./artifact-retention.js";
 import { appendTextFile, fromRoot, writeTextFile } from "./fs.js";
 import { applyGitActivity, compactGitForCheckpoint, projectGitActivity, type FoldedGitState, type GitActivityPayload, type GitActivityView } from "./git-activity.js";
 import {
@@ -46,6 +46,7 @@ import { perfMark } from "./perf-debug.js";
 import { commandKey, normalizeCommand, type Verification } from "./observed-commands.js";
 import { listLinkedWorktrees, worktreeCodeStateHash } from "./execution-worktree.js";
 import { computeWorkingTreeContentHash } from "./git.js";
+import { archiveGeneration, ledgerArchiveWarning, type ArchivedGeneration, type LedgerArchiveWarning } from "./ledger-archive.js";
 import { devguardPaths } from "./paths.js";
 import { projectPrivacyOptions, redactDeep } from "./privacy.js";
 import {
@@ -175,6 +176,8 @@ export interface ValidationRecordedPayload {
   binding: "BOUND" | "UNBOUND" | "COMPLETED_TASK";
   /** Where the check ran when that was a linked worktree (its HEAD at that moment). */
   execution?: ExecutionRecord;
+  /** Whose code it ran on and how that is known (run-place.ts); absent before 0.17.1. */
+  attribution?: { tree: "MAIN" | "LINKED" | "INDEPENDENT" | "UNKNOWN"; basis: string; path?: string; note?: string };
   /** Imported from pre-0.12 runtime state: never stronger than AGENT_REPORTED/UNVERIFIED. */
   legacy?: boolean;
   /** Matches QAExecutionResult.completedAt, to join with runtime qaResults. */
@@ -266,8 +269,12 @@ export interface StateCheckpointPayload {
 }
 
 export interface CheckpointRetention {
-  /** COMPACT = settled history retired; LOSSLESS = no live fact retired; FULL = the fold as is. */
-  mode: "COMPACT" | "LOSSLESS" | "FULL";
+  /**
+   * COMPACT = settled history retired; LOSSLESS = no live fact retired; FULL =
+   * the fold as is; ARCHIVED = COMPACT, and the oldest passed checks of closed
+   * tasks left the state too (their events are in the ledger archive).
+   */
+  mode: "COMPACT" | "LOSSLESS" | "FULL" | "ARCHIVED";
   /** What this checkpoint retired (cumulative totals live in FoldedState.retired). */
   retired: RetiredHistory;
 }
@@ -280,8 +287,12 @@ export interface CheckpointRetention {
  * back, so totals do not shift at a rotation.
  */
 export interface RetiredHistory {
-  /** `uncertain`: settled UNCERTAIN checks (absent in checkpoints written before it existed). */
-  validations: { stale: number; pointInTime: number; unbound: number; superseded: number; uncertain?: number };
+  /**
+   * `uncertain`: settled UNCERTAIN checks (absent in checkpoints written before it existed).
+   * `archived`: passed checks of closed tasks that were still CURRENT when they
+   * left the state for size — no longer judged, so never offered as evidence.
+   */
+  validations: { stale: number; pointInTime: number; unbound: number; superseded: number; uncertain?: number; archived?: number };
   tasks: number;
   blockers: { resolved: number; superseded: number };
   decisions: { superseded: number };
@@ -298,6 +309,7 @@ function addRetired(into: RetiredHistory | undefined, add: RetiredHistory): Reti
   base.validations.unbound += add.validations.unbound;
   base.validations.superseded += add.validations.superseded;
   if (add.validations.uncertain) base.validations.uncertain = (base.validations.uncertain ?? 0) + add.validations.uncertain;
+  if (add.validations.archived) base.validations.archived = (base.validations.archived ?? 0) + add.validations.archived;
   base.tasks += add.tasks;
   base.blockers.resolved += add.blockers.resolved;
   base.blockers.superseded += add.blockers.superseded;
@@ -306,7 +318,7 @@ function addRetired(into: RetiredHistory | undefined, add: RetiredHistory): Reti
 }
 
 function retiredTotal(retired: RetiredHistory): number {
-  return retired.validations.stale + retired.validations.pointInTime + retired.validations.unbound + retired.validations.superseded + (retired.validations.uncertain ?? 0) + retired.tasks + retired.decisions.superseded;
+  return retired.validations.stale + retired.validations.pointInTime + retired.validations.unbound + retired.validations.superseded + (retired.validations.uncertain ?? 0) + (retired.validations.archived ?? 0) + retired.tasks + retired.decisions.superseded;
 }
 
 interface EventEnvelope<T extends string, P> {
@@ -343,18 +355,24 @@ export type ProjectEvent =
   | EventEnvelope<"RESOURCE_LEASE", ResourceLeasePayload>;
 
 export interface ResourceLeasePayload {
-  op: "ACQUIRED" | "RELEASED";
+  /** PENDING: the command ended, its change is not known to have: the lease stays. */
+  op: "ACQUIRED" | "PENDING" | "RELEASED";
   resource: string;
   actions: string[];
   command: string;
   path: string;
   holderPid: number;
-  reason?: "RUN_ENDED" | "MANUAL";
+  reason?: "RUN_ENDED" | "SETTLED" | "MANUAL";
+  /** SETTLED: the external record's request (event id) that ended. */
+  settledBy?: string;
+  /** Other runs of the same task still protect the resource. */
+  runsLeft?: number;
+  runsReleased?: number;
   exitCode?: number;
   effect?: "SUCCEEDED" | "FAILED" | "UNKNOWN";
   note?: string;
   releasedByTask?: string;
-  statusAtRelease?: "HELD" | "ORPHANED";
+  statusAtRelease?: "HELD" | "PENDING" | "ORPHANED";
 }
 
 export type ProjectEventType = ProjectEvent["type"];
@@ -843,6 +861,20 @@ function requiredTasks(state: FoldedState): Set<FoldedTask> {
     const task = byId.get(id);
     if (task) required.add(task);
   }
+  // A line carries its LINEAGE decisions over its recent tasks (RECENT_LINE_TASKS):
+  // a task in between must stay, or work that resumes the line through it
+  // would no longer reach them.
+  const deciding = new Set(state.decisions.filter((decision) => !decision.supersededBy && decision.scope === "LINEAGE" && decision.taskId).map((decision) => decision.taskId as string));
+  for (const task of ordered) {
+    const path: FoldedTask[] = [];
+    for (let cursor: FoldedTask | undefined = task; cursor && path.length < RECENT_LINE_TASKS && !path.includes(cursor); cursor = cursor.continues ? byId.get(cursor.continues) : undefined) {
+      path.push(cursor);
+      if (deciding.has(cursor.taskId)) {
+        for (const entry of path) required.add(entry);
+        break;
+      }
+    }
+  }
   return required;
 }
 
@@ -894,6 +926,7 @@ function retireTasks(state: FoldedState, options: { keepRecent: number; limit?: 
     if (pin !== undefined && task.closedAt > pin && changesCodeOrConfig(task)) continue;
     drop.add(task);
   }
+  keepLinkNeighbours(ordered, drop);
   if (drop.size === 0) return;
   const blockers = ordered.filter((task) => !drop.has(task) && isBlockerOutcome(task));
   for (const task of drop) {
@@ -905,6 +938,29 @@ function retireTasks(state: FoldedState, options: { keepRecent: number; limit?: 
   }
   retired.tasks += drop.size;
   state.tasks = state.tasks.filter((task) => !drop.has(task));
+}
+
+/**
+ * linkTasks compares a task with the one right before it (and the one before
+ * it in its thread). Dropping that neighbour would put another task in its
+ * place, and the next fold could link — and so close a blocker — where
+ * nothing was linked before. Such a neighbour stays.
+ */
+function keepLinkNeighbours(ordered: readonly FoldedTask[], drop: Set<FoldedTask>): void {
+  while (drop.size > 0) {
+    const kept = ordered.filter((task) => !drop.has(task));
+    const relinked = kept.map((task) => ({ ...task }));
+    linkTasks(relinked);
+    const before = drop.size;
+    kept.forEach((task, index) => {
+      if (task.continues || !relinked[index].continues) return;
+      const position = ordered.indexOf(task);
+      if (position > 0) drop.delete(ordered[position - 1]);
+      const inThread = task.ownerThread ? ordered.slice(0, position).filter((entry) => entry.ownerThread === task.ownerThread).at(-1) : undefined;
+      if (inThread) drop.delete(inThread);
+    });
+    if (drop.size === before) return;
+  }
 }
 
 /** Tasks whose blocker must survive pruning: still open, or parked by a live hold. */
@@ -965,6 +1021,12 @@ export interface ProjectedDecision {
   holds?: string[];
   /** The text is the user's own words; otherwise it is relayed by the agent. */
   verbatim?: boolean;
+  /**
+   * Why it applies to the task the view is for: said in it, in the work it
+   * continues, in work it is linked to by an identifier or next step, about
+   * held work it touches, or for the whole project.
+   */
+  appliesBy?: "task" | "lineage" | "linked-work" | "held-work" | "project";
 }
 
 export interface ProjectStateView {
@@ -975,6 +1037,8 @@ export interface ProjectStateView {
     lastEventId?: string;
     /** Settled history carried only as counts (already included in the totals below). */
     retired?: RetiredHistory;
+    /** The archive of replaced generations grew past what is worth mentioning (ledger-archive.ts). Nothing is deleted. */
+    archive?: LedgerArchiveWarning;
     /** The last ledger rotation that did not complete (blocked or failed): current state is intact, the live file keeps growing. */
     rotation?: LedgerRotationIssue;
   };
@@ -989,7 +1053,7 @@ export interface ProjectStateView {
   /** Most recently closed (RESOLVED/SUPERSEDED). */
   closedBlockers: ProjectedBlocker[];
   activeDecisions: ProjectedDecision[];
-  decisions: { active: number; superseded: number; dormant: number; recentlySuperseded: ProjectedDecision[] };
+  decisions: { active: number; superseded: number; dormant: number; /** Of the dormant: holds on other work, still in force there. */ heldElsewhere?: number; recentlySuperseded: ProjectedDecision[] };
   validations: {
     current: ProjectedValidation[];
     stale: ProjectedValidation[];
@@ -997,7 +1061,7 @@ export interface ProjectStateView {
     mismatched: ProjectedValidation[];
     uncertain: ProjectedValidation[];
     pointInTime: ProjectedValidation[];
-    counts: { current: number; verified: number; stale: number; superseded: number; mismatched: number; unbound: number; uncertain: number; pointInTime: number; ambiguous: number };
+    counts: { current: number; verified: number; stale: number; superseded: number; mismatched: number; unbound: number; /** Of the unbound: ran in an independent clone, or nobody knows where. */ unattributed?: number; uncertain: number; pointInTime: number; ambiguous: number; /** Left the state for size while still CURRENT: not judged any more, never evidence. */ archived?: number };
   };
   /** Validation-like commands the latest task ran (OBSERVED), newest first. */
   currentEvidence: Array<{ command: string; exitCode?: number; observedAt: string }>;
@@ -1026,11 +1090,42 @@ export interface CurrentFileState {
   workspace?: WorkspacePackages;
   /** Code state of each linked worktree a live check ran in (undefined = could not be located). */
   worktreeCodeStates?: Record<string, string | undefined>;
+  /** The task the decisions are for (default: the one started last). */
+  focusTaskId?: string;
+  /** Where the project's independent clones are (Git Observer), for checks recorded without their place. */
+  clonePaths?: readonly string[];
+}
+
+/** Independent clones the Git Observer knows, project-relative. */
+function clonePathsOf(folded: FoldedState): { clonePaths?: string[] } {
+  const paths = (folded.git?.worktrees ?? []).filter((worktree) => worktree.kind === "CLONE" && worktree.path && worktree.path !== "." && !worktree.path.startsWith("<")).map((worktree) => worktree.path);
+  return paths.length ? { clonePaths: paths } : {};
+}
+
+/** The clone a check's own command names, for one recorded as the main tree's before places were looked at (0.17.0 and older). */
+function cloneNamedBy(validation: FoldedValidation, now: CurrentFileState): string | undefined {
+  if (validation.attribution || !validation.command || validationWorktree(validation)) return undefined;
+  const command = `${validation.command} `;
+  return now.clonePaths?.find((path) => {
+    const at = command.indexOf(path);
+    return at !== -1 && (at === 0 || /[\s/="':]/.test(command[at - 1])) && /[\s/"':]/.test(command[at + path.length]);
+  });
 }
 
 /** The linked worktree a check ran in ("" = the project's main working tree). */
 export function validationWorktree(validation: { scope: ValidationScope }): string {
   return validation.scope.mode === "WORKTREE" ? validation.scope.worktree ?? "" : "";
+}
+
+/**
+ * At most `limit` decisions: the task's own line first, with room kept for the
+ * project's policies, so neither crowds out the other.
+ */
+const PROJECT_DECISION_SLOTS = 3;
+export function selectDecisions(decisions: readonly ProjectedDecision[], limit: number): ProjectedDecision[] {
+  const policies = decisions.filter((decision) => decision.appliesBy === "project");
+  const line = decisions.filter((decision) => decision.appliesBy !== "project").slice(0, limit - Math.min(PROJECT_DECISION_SLOTS, policies.length));
+  return [...line, ...policies.slice(0, limit - line.length)];
 }
 
 const LIST_CAPS = { current: 8, stale: 5, superseded: 5, mismatched: 5, uncertain: 3, pointInTime: 3, blockers: 5, unknownBlockers: 3, closedBlockers: 3, decisions: 8, evidence: 5 } as const;
@@ -1102,8 +1197,10 @@ export function projectFoldedState(folded: FoldedState, now: CurrentFileState, g
   for (let cursor = latest; cursor && !chain.has(cursor.taskId); cursor = cursor.continues ? taskById.get(cursor.continues) : undefined) chain.add(cursor.taskId);
   // A TASK-scoped decision is about one task: only a recorded continuation
   // carries it, not a derived link to work that merely shares an identifier.
+  // `focus`: with several tasks open, the one asking — not whichever started last.
+  const focus = (now.focusTaskId ? taskById.get(now.focusTaskId) : undefined) ?? latest;
   const taskChain = new Set<string>();
-  for (let cursor = latest; cursor && !taskChain.has(cursor.taskId); cursor = cursor.continues && (cursor.continuesBy === "workstream" || cursor.continuesBy === "continue-request" || !cursor.continuesBy) ? taskById.get(cursor.continues) : undefined) taskChain.add(cursor.taskId);
+  for (let cursor = focus; cursor && !taskChain.has(cursor.taskId); cursor = cursor.continues && (cursor.continuesBy === "workstream" || cursor.continuesBy === "continue-request" || !cursor.continuesBy) ? taskById.get(cursor.continues) : undefined) taskChain.add(cursor.taskId);
 
   // Holds: a live one parks what it names, whatever later work on the line
   // reported. Explicit `resolves`/`supersedes` ends a parked blocker; so does
@@ -1172,22 +1269,41 @@ export function projectFoldedState(folded: FoldedState, now: CurrentFileState, g
   // Long derived chains must not resurrect every old instruction: beyond the
   // recorded lineage, a line's decisions travel only over its recent tasks.
   const recentLine = new Set<string>();
-  for (let cursor = latest; cursor && !recentLine.has(cursor.taskId) && recentLine.size < RECENT_LINE_TASKS; cursor = cursor.continues ? taskById.get(cursor.continues) : undefined) recentLine.add(cursor.taskId);
-  const relevant = (decision: ProjectedDecision, lineage: string | undefined) =>
-    decision.scope === "PROJECT" || Boolean(decision.holds) || (decision.taskId !== undefined && (taskChain.has(decision.taskId) || recentLine.has(decision.taskId))) || (lineage !== undefined && lineage === latest?.lineageId);
+  for (let cursor = focus; cursor && !recentLine.has(cursor.taskId) && recentLine.size < RECENT_LINE_TASKS; cursor = cursor.continues ? taskById.get(cursor.continues) : undefined) recentLine.add(cursor.taskId);
+  // Why a decision applies to the current task, or undefined when it is about
+  // other work. A hold is no exception: it stays in force for what it holds
+  // (parkedBlockers), and is told to the task that picks that work up — not to
+  // every later task (before 0.17.1 other work's holds came first and crowded
+  // out the task's own decisions and the project's policies).
+  const chainBlockers = new Set([...taskChain, ...recentLine].map(blockerIdFor));
+  const identifiers = focus ? ownIdentifiers(focus) : new Set<string>();
+  const appliesBy = (decision: ProjectedDecision, lineage: string | undefined): ProjectedDecision["appliesBy"] => {
+    if (decision.taskId !== undefined && decision.taskId === focus?.taskId) return "task";
+    if ((decision.taskId !== undefined && taskChain.has(decision.taskId)) || (lineage !== undefined && lineage === focus?.lineageId)) return "lineage";
+    if (decision.taskId !== undefined && recentLine.has(decision.taskId)) return "linked-work";
+    if (decision.holds && (decision.holds.some((blocker) => chainBlockers.has(blocker)) || intersects(strongTokens(decision.decision), identifiers))) return "held-work";
+    return decision.scope === "PROJECT" ? "project" : undefined;
+  };
   const current = decisionViews.filter((decision) => decision.lifecycle === "CURRENT");
+  const lineageOfDecision = new Map(folded.decisions.map((entry) => [entry.decisionId, entry.lineageId ?? lineageOf(entry.taskId)]));
   const activeDecisions = current
-    .filter((decision) => relevant(decision, folded.decisions.find((entry) => entry.decisionId === decision.decisionId)?.lineageId ?? lineageOf(decision.taskId)))
-    .sort((a, b) => Number(Boolean(b.holds)) - Number(Boolean(a.holds)) || b.recordedAt.localeCompare(a.recordedAt));
+    .flatMap((decision) => {
+      const by = appliesBy(decision, lineageOfDecision.get(decision.decisionId));
+      return by ? [{ ...decision, appliesBy: by }] : [];
+    })
+    .sort((a, b) => Number(a.appliesBy === "project") - Number(b.appliesBy === "project") || Number(Boolean(b.holds)) - Number(Boolean(a.holds)) || b.recordedAt.localeCompare(a.recordedAt));
+  const heldElsewhere = current.filter((decision) => decision.holds && !activeDecisions.some((entry) => entry.decisionId === decision.decisionId)).length;
   const supersededDecisions = decisionViews.filter((decision) => decision.lifecycle === "SUPERSEDED").sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
 
   // Validations.
   const laterChanges = laterChangesOf(tasks);
   const views: ProjectedValidation[] = [];
   let unbound = 0;
+  let unattributed = 0;
   for (const validation of folded.validations) {
     if (validation.binding === "UNBOUND") {
       unbound += 1;
+      if (validation.attribution?.tree === "INDEPENDENT" || validation.attribution?.tree === "UNKNOWN") unattributed += 1;
       continue;
     }
     const base: ProjectedValidation = {
@@ -1251,11 +1367,12 @@ export function projectFoldedState(folded: FoldedState, now: CurrentFileState, g
     parkedBlockers: parkedBlockers.slice(0, LIST_CAPS.blockers),
     unknownBlockers: unknownBlockers.slice(0, LIST_CAPS.unknownBlockers),
     closedBlockers: closedBlockers.slice(0, LIST_CAPS.closedBlockers).map(({ reason: _reason, ...blocker }) => blocker),
-    activeDecisions: activeDecisions.slice(0, LIST_CAPS.decisions),
+    activeDecisions: selectDecisions(activeDecisions, LIST_CAPS.decisions),
     decisions: {
       active: activeDecisions.length,
       superseded: supersededDecisions.length + (retired?.decisions.superseded ?? 0),
       dormant: current.length - activeDecisions.length,
+      ...(heldElsewhere ? { heldElsewhere } : {}),
       recentlySuperseded: supersededDecisions.slice(0, 3)
     },
     validations: {
@@ -1272,9 +1389,11 @@ export function projectFoldedState(folded: FoldedState, now: CurrentFileState, g
         superseded: superseded.length + (retired?.validations.superseded ?? 0),
         mismatched: mismatched.length,
         unbound: unbound + (retired?.validations.unbound ?? 0),
+        ...(unattributed ? { unattributed } : {}),
         uncertain: uncertain.length + (retired?.validations.uncertain ?? 0),
         pointInTime: pointInTime.length + (retired?.validations.pointInTime ?? 0),
-        ambiguous: currentValidations.filter((entry) => entry.verification === "AMBIGUOUS").length
+        ambiguous: currentValidations.filter((entry) => entry.verification === "AMBIGUOUS").length,
+        ...(retired?.validations.archived ? { archived: retired.validations.archived } : {})
       }
     },
     currentEvidence,
@@ -1336,6 +1455,8 @@ function judgeFreshness(
     if (ended) return { lifecycle: "STALE", because: "an earlier attempt: the work moved on without rerunning this check" };
   }
   if (validationNature(validation) === "POINT_IN_TIME") return { lifecycle: "POINT_IN_TIME", because: `observed at ${validation.observedAt ?? validation.completedAt}; a live system can change after that` };
+  const clone = cloneNamedBy(validation, now);
+  if (clone) return { lifecycle: "UNCERTAIN", because: `its command names the independent clone ${clone}, but it was recorded as this tree's check: whose code it ran on is not known`, settled: true };
   const scope = validation.scope;
   if (scope.mode === "WORKTREE") {
     const nowHash = scope.worktree ? now.worktreeCodeStates?.[scope.worktree] : now.codeStateHash;
@@ -1654,6 +1775,83 @@ export function planCheckpoint(folded: FoldedState, now?: CurrentFileState): Che
   return { folded: structuredClone(folded), mode: "FULL", retired: emptyRetired() };
 }
 
+/**
+ * The checkpoint a rotation writes: planCheckpoint, and — only while it is
+ * larger than `targetBytes` — without the oldest passed checks of closed
+ * tasks. Those are the one kind of live detail that grows with every working
+ * day and that no later task needs to be right: without the check, the same
+ * work is simply verified again. Never leaving, whatever the size: open
+ * tasks, every user decision, blockers, unresolved failures, mismatches, the
+ * latest line of work, the newest checks. Whether it fits or not, the
+ * rotation goes on: the checkpoint is still smaller than what it replaces.
+ */
+export function planRotationCheckpoint(folded: FoldedState, now: CurrentFileState, targetBytes: number = PROJECT_CHECKPOINT_TARGET_BYTES): CheckpointPlan {
+  // Judged by what a reader gets back from the checkpoint, not by the plan's
+  // own state: folding it again links, settles and prunes once more.
+  const before = stateDigest(folded, now);
+  const readsBack = (candidate: CheckpointPlan) => sameWork(before, stateDigest(foldEvents([checkpointEvent(candidate, { events: 0 })]), now));
+  const compact = planCheckpoint(folded, now);
+  if (!readsBack(compact)) {
+    const retired = emptyRetired();
+    const lossless: CheckpointPlan = { folded: compactState(folded, "LOSSLESS", now, retired), mode: "LOSSLESS", retired };
+    return readsBack(lossless) ? lossless : { folded: structuredClone(folded), mode: "FULL", retired: emptyRetired() };
+  }
+  const reduced = archiveOldChecks(compact, now, targetBytes);
+  return reduced && readsBack(reduced) ? reduced : compact;
+}
+
+/** `plan` without the oldest passed checks of closed tasks, down to `targetBytes`; undefined when it fits or none can go. */
+function archiveOldChecks(plan: CheckpointPlan, now: CurrentFileState, targetBytes: number): CheckpointPlan | undefined {
+  const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  const over = size(plan.folded) - targetBytes;
+  if (over <= 0) return undefined;
+  // The counts written for what leaves take a little room themselves.
+  let excess = over + 1024;
+
+  const state = structuredClone(plan.folded);
+  const ordered = [...state.tasks].sort(byStart);
+  const byId = new Map(ordered.map((task) => [task.taskId, task]));
+  const guarded = new Set<string>([...ordered.filter((task) => !task.closedAt), ...ordered.slice(-CHECKPOINT_RECENT_TASKS), ...protectedLine(ordered, byId), ...liveBlockerTasks(state)].map((task) => task.taskId));
+  const laterChanges = laterChangesOf(ordered);
+  const live = state.validations.filter((entry) => !entry.supersededBy);
+  const newest = new Set(live.slice(-CHECKPOINT_VALIDATION_WINDOW));
+  const retired = emptyRetired();
+  const drop = new Set<FoldedValidation>();
+  for (const entry of [...live].sort((a, b) => a.recordedAt.localeCompare(b.recordedAt))) {
+    if (excess <= 0) break;
+    if (newest.has(entry) || entry.status !== "PASS" || entry.verification === "MISMATCH" || entry.binding === "UNBOUND" || !entry.taskId || guarded.has(entry.taskId)) continue;
+    const lifecycle = judgeFreshness(entry, now, byId.get(entry.taskId), ordered.at(-1), laterChanges)?.lifecycle;
+    if (lifecycle === "STALE") retired.validations.stale += 1;
+    else if (lifecycle === "POINT_IN_TIME") retired.validations.pointInTime += 1;
+    else if (lifecycle === "UNCERTAIN") retired.validations.uncertain = (retired.validations.uncertain ?? 0) + 1;
+    else retired.validations.archived = (retired.validations.archived ?? 0) + 1;
+    drop.add(entry);
+    excess -= size(entry) + 1;
+  }
+  if (drop.size === 0) return undefined;
+  state.validations = state.validations.filter((entry) => !drop.has(entry));
+  stripIrrelevantFileLists(state, now);
+  retireTasks(state, { keepRecent: CHECKPOINT_RECENT_TASKS }, retired);
+  state.retired = addRetired(state.retired, retired);
+  // What is left is needed whatever its size: giving up valid checks would not bring it down.
+  if (size(state) > targetBytes) return undefined;
+  return { folded: state, mode: "ARCHIVED", retired: addRetired(plan.retired, retired) };
+}
+
+/** Everything but which passed checks are listed: task, outcome, blockers, decisions, open work, next step, Git cursor. */
+function sameWork(before: StateDigest, after: StateDigest): boolean {
+  const work = (digest: StateDigest) => {
+    const { validations: _validations, ...rest } = JSON.parse(digest.view) as ProjectStateView;
+    return JSON.stringify(rest);
+  };
+  if (work(before) !== work(after) || before.open !== after.open || before.git !== after.git) return false;
+  for (const [id, lifecycle] of before.blockers) {
+    const kept = after.blockers.get(id);
+    if (kept === undefined ? !(lifecycle === "RESOLVED" || lifecycle === "SUPERSEDED") : kept !== lifecycle) return false;
+  }
+  return true;
+}
+
 /** What a checkpoint carries (planCheckpoint's state). */
 export function compactForCheckpoint(folded: FoldedState, now?: CurrentFileState): FoldedState {
   return planCheckpoint(folded, now).folded;
@@ -1665,10 +1863,16 @@ function compactState(folded: FoldedState, mode: "COMPACT" | "LOSSLESS", now: Cu
   retireSupersededDecisions(state, KEEP_SUPERSEDED_DECISIONS, retired);
   if (mode === "COMPACT") {
     retireSettledValidations(state, now, retired);
+    if (now) stripIrrelevantFileLists(state, now);
     retireTasks(state, { keepRecent: CHECKPOINT_RECENT_TASKS }, retired);
-    stripSettledFileLists(state);
+    if (!now) stripSettledFileLists(state);
     // Only a blocker's earlier outcomes can matter (a hold matches their words).
     state.tasks = state.tasks.map((task) => (isBlockerOutcome(task) ? task : { ...task, outcomes: task.outcomes.slice(-1) }));
+    // Why an outcome that later work replaced was reported is shown nowhere —
+    // unless a hold, live or released, keeps or can bring back its blocker.
+    const shown = new Set([...liveBlockerTasks(state), ...state.decisions.flatMap((decision) => heldBy(decision, state.tasks))]);
+    const recent = new Set([...state.tasks].sort(byStart).slice(-CHECKPOINT_RECENT_TASKS));
+    state.tasks = state.tasks.map((task) => (recent.has(task) || shown.has(task) || !task.closedAt || !task.outcomeSupersededBy ? task : { ...task, outcomes: task.outcomes.map(({ reason: _reason, ...outcome }) => outcome) }));
   }
   state.commands = keepCommands(state, CHECKPOINT_KEEP_COMMANDS);
   if (state.git) state.git = compactGitForCheckpoint(state.git);
@@ -1693,6 +1897,7 @@ function retireSettledValidations(state: FoldedState, now: CurrentFileState | un
   const laterChanges = laterChangesOf(ordered);
   const reference: CurrentFileState = now ?? { fingerprints: {} };
   const live = state.validations.filter((entry) => !entry.supersededBy);
+  const lastSeenState = latestCodeStates(state.validations);
   const window = new Set(live.slice(-CHECKPOINT_VALIDATION_WINDOW));
   // The newest of each list stay whatever else is retired.
   const shown = new Set<FoldedValidation>();
@@ -1723,7 +1928,7 @@ function retireSettledValidations(state: FoldedState, now: CurrentFileState | un
       retired.validations.unbound += 1;
       continue;
     }
-    const lifecycle = retirableLifecycle(entry, now, task, latest, laterChanges);
+    const lifecycle = retirableLifecycle(entry, now, task, latest, laterChanges, lastSeenState);
     if (!lifecycle) continue;
     drop.add(entry);
     if (lifecycle === "STALE") retired.validations.stale += 1;
@@ -1738,7 +1943,7 @@ function retireSettledValidations(state: FoldedState, now: CurrentFileState | un
  * could still be (or become) current. UNCERTAIN only when settled: closed
  * tasks' changes (history) are what it cannot rule out, never its own files.
  */
-function retirableLifecycle(validation: FoldedValidation, now: CurrentFileState | undefined, task: FoldedTask | undefined, latest: FoldedTask | undefined, laterChanges: readonly LaterChange[]): "STALE" | "POINT_IN_TIME" | "UNCERTAIN" | undefined {
+function retirableLifecycle(validation: FoldedValidation, now: CurrentFileState | undefined, task: FoldedTask | undefined, latest: FoldedTask | undefined, laterChanges: readonly LaterChange[], lastSeenState: ReadonlyMap<string, string>): "STALE" | "POINT_IN_TIME" | "UNCERTAIN" | undefined {
   const ended = task?.outcomes.at(-1)?.status === "PASS" || Boolean(task?.outcomeSupersededBy);
   if (validation.status !== "PASS") return ended ? "STALE" : undefined; // an unresolved failure always stays
   if (validationNature(validation) === "POINT_IN_TIME") return "POINT_IN_TIME";
@@ -1746,12 +1951,82 @@ function retirableLifecycle(validation: FoldedValidation, now: CurrentFileState 
   if (validation.scope.mode === "SESSION") return validation.taskId && validation.taskId === latest?.taskId ? undefined : "STALE";
   if (!now) return undefined;
   if (validation.scope.mode === "WORKTREE") {
-    const nowHash = validation.scope.worktree ? now.worktreeCodeStates?.[validation.scope.worktree] : now.codeStateHash;
+    // A rotation does not hash every worktree. A later check that saw the same
+    // tree in another state proves this one's state is gone just as well.
+    const nowHash = (validation.scope.worktree ? now.worktreeCodeStates?.[validation.scope.worktree] : now.codeStateHash) ?? lastSeenState.get(validation.scope.worktree ?? "");
     return validation.scope.codeStateHash && nowHash && validation.scope.codeStateHash !== nowHash ? "STALE" : undefined;
   }
   const judged = judgeFreshness(validation, now, task, latest, laterChanges);
   if (judged?.lifecycle === "STALE") return "STALE";
   return judged?.lifecycle === "UNCERTAIN" && judged.settled ? "UNCERTAIN" : undefined;
+}
+
+/** The code state each working tree was last seen in by a check ("" = the main tree). */
+function latestCodeStates(validations: readonly FoldedValidation[]): Map<string, string> {
+  const latest = new Map<string, { at: string; hash: string }>();
+  for (const entry of validations) {
+    if (entry.scope.mode !== "WORKTREE" || !entry.scope.codeStateHash || entry.binding === "UNBOUND") continue;
+    const key = entry.scope.worktree ?? "";
+    const seen = latest.get(key);
+    if (!seen || seen.at <= entry.recordedAt) latest.set(key, { at: entry.recordedAt, hash: entry.scope.codeStateHash });
+  }
+  return new Map([...latest].map(([key, value]) => [key, value.hash]));
+}
+
+/**
+ * Closed tasks' changed-file lists, reduced to the files that say something
+ * about a check still kept (judgeFreshness reads them for nothing else). What
+ * a closed task changed is history: a file without effect on any kept check
+ * now has none later, and a later check only looks at later tasks. The
+ * `CHECKPOINT_RECENT_TASKS` newest keep their whole list; counts always stay.
+ */
+function stripIrrelevantFileLists(state: FoldedState, now: CurrentFileState): void {
+  const ordered = [...state.tasks].sort(byStart);
+  const byId = new Map(ordered.map((task) => [task.taskId, task]));
+  const recent = new Set(ordered.slice(-CHECKPOINT_RECENT_TASKS));
+  const laterChanges = laterChangesOf(ordered);
+  const relevant = new Map<string, Set<string>>();
+  const keep = (taskId: string, file: string) => {
+    const files = relevant.get(taskId) ?? new Set<string>();
+    files.add(file);
+    relevant.set(taskId, files);
+  };
+  for (const validation of state.validations) {
+    if (validation.supersededBy || validation.binding === "UNBOUND" || validation.scope.mode !== "SCOPED" || validation.settledStale) continue;
+    const { files } = validation.scope;
+    const coverage = checkCoverage(validation, now.workspace);
+    const own = validation.taskId ? byId.get(validation.taskId) : undefined;
+    let decided = false;
+    if (own?.closed && own.closedAt && own.closedAt > validation.recordedAt) {
+      for (const file of Object.keys(own.closed.ownedFingerprints ?? {})) {
+        if (file in files) continue;
+        const role = classifyFile(file, validation, coverage, now.workspace);
+        if (role === "INPUT" || role === "UNKNOWN_DEPENDENCY") keep(own.taskId, file);
+        if (role === "INPUT") decided = true;
+      }
+    }
+    // Same order and the same stop as judgeFreshness: past the change that
+    // already makes it STALE, nothing is read.
+    if (decided) continue;
+    if (coverage.level !== "PACKAGE" && coverage.level !== "PROJECT" && coverage.level !== "UNKNOWN") continue;
+    for (const change of laterChanges) {
+      if (change.taskId === validation.taskId || change.closedAt <= validation.recordedAt || change.worktree !== validationWorktree(validation)) continue;
+      for (const file of change.files) {
+        if (file in files) continue;
+        const effect = coverageEffect(file, validation, coverage, now.workspace);
+        if (effect === "stale" || effect === "uncertain") keep(change.taskId, file);
+        if (effect === "stale") decided = true;
+      }
+      if (decided) break;
+    }
+  }
+  state.tasks = state.tasks.map((task) => {
+    if (recent.has(task) || !task.closed) return task;
+    const wanted = relevant.get(task.taskId);
+    const { ownedFingerprints, ...closed } = task.closed;
+    const kept = Object.entries(ownedFingerprints ?? {}).filter(([file]) => wanted?.has(file));
+    return { ...task, closed: { ...closed, taskOwnedChanges: closed.taskOwnedChanges.filter((file) => wanted?.has(file)), ...(kept.length ? { ownedFingerprints: Object.fromEntries(kept) } : {}) } };
+  });
 }
 
 /** Closed, older tasks' changed-file lists once no kept check can be staled by them (counts stay). */
@@ -1808,7 +2083,7 @@ function sameState(before: StateDigest, after: StateDigest): boolean {
 export async function currentFileStateFor(root: string, folded: FoldedState): Promise<CurrentFileState> {
   const fingerprints = await fingerprintFiles(root, filesNeededForProjection(folded));
   const workspace = await readWorkspacePackages(root).catch(() => undefined);
-  return { fingerprints, ...(workspace ? { workspace } : {}) };
+  return { fingerprints, ...clonePathsOf(folded), ...(workspace ? { workspace } : {}) };
 }
 
 /** A checkpoint event for `plan`, covering the ledger through `lastEventId`. */
@@ -1827,7 +2102,7 @@ export function checkpointEvent(plan: CheckpointPlan, covers: { lastEventId?: st
 
 export interface LedgerRotationIssue {
   status: "BLOCKED" | "FAILED";
-  /** checkpoint-too-large | disk-space | append-failed | rename-failed */
+  /** archive-failed | disk-space | append-failed | rename-failed (0.13–0.17.0 also: checkpoint-too-large) */
   reason: string;
   at: string;
   liveBytes: number;
@@ -1854,8 +2129,12 @@ export interface LedgerRotationRecord {
   source?: "LEDGER" | "REFOLDED_ROTATED";
   /** Settled history this checkpoint retired (counts only). */
   retired?: RetiredHistory;
-  /** The generation this rotation deleted (audit detail only; its state is in the checkpoint). */
+  /** The generation this rotation replaced: its state is in the checkpoint, its raw events in `archive` (before 0.17.1: deleted). */
   deleted?: LedgerGenerationSpan;
+  /** The verified, compressed copy of that generation (ledger-archive.ts). */
+  archive?: ArchivedGeneration;
+  /** The checkpoint is larger than PROJECT_CHECKPOINT_TARGET_BYTES: what is left is all still needed. */
+  oversized?: boolean;
   /** The generation kept as `.1` until the next rotation. */
   kept?: LedgerGenerationSpan;
   /** The covering checkpoint this attempt appended (a failed rename retries only for it). */
@@ -1865,6 +2144,8 @@ export interface LedgerRotationRecord {
 }
 
 export interface LedgerRotationOps {
+  /** Keeps the generation about to be replaced (throws when it cannot be written and verified). */
+  archive(path: string, content: Buffer, lastEventAt?: string): Promise<ArchivedGeneration>;
   appendFile(path: string, text: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   /** Free bytes for the ledger's directory (undefined: unknown, no check). */
@@ -1872,6 +2153,7 @@ export interface LedgerRotationOps {
 }
 
 const defaultRotationOps: LedgerRotationOps = {
+  archive: archiveGeneration,
   appendFile: appendTextFile,
   rename: (from, to) => rename(from, to),
   freeBytes: async (dir) => {
@@ -1940,11 +2222,13 @@ function budgetBytes(size: number, base: number): number {
  * checkpoint pass rotateBytes:
  *  1. under the rotation lock, fold everything the ledger holds
  *     (completeLedgerEvents) and plan a checkpoint (planCheckpoint);
- *  2. refuse when it cannot be written safely (too large, not enough disk)
- *     — recorded as BLOCKED, the live file keeps growing, state is intact;
+ *  2. refuse when it cannot be written safely (not enough disk) — recorded
+ *     as BLOCKED, the live file keeps growing, state is intact. Size alone
+ *     never refuses: see planRotationCheckpoint; keep the previous `.1` in
+ *     the archive, verified (ledger-archive.ts) — if that fails, stop here;
  *  3. append the checkpoint to the LIVE file, covering its last line;
- *  4. rename live → `.1` (deleting the previous `.1`, whose state the
- *     checkpoint now carries);
+ *  4. rename live → `.1` (replacing the previous `.1`, whose state the
+ *     checkpoint now carries and whose events the archive holds);
  *  5. seed the new live file with a copy of that checkpoint (covering the
  *     checkpoint in `.1`). Readers of this build get the same events either
  *     way; a pre-0.13 build — a long-running MCP server started before the
@@ -1975,7 +2259,9 @@ export async function rotateProjectLedger(root: string, options: { ops?: Partial
       }
       if (budgetBytes(info.size, known.base) <= PROJECT_EVENTS_RETENTION.rotateBytes) return { status: "NOT_NEEDED" };
     }
-    if (previous && previous.status !== "OK" && !options.force) {
+    // 0.13–0.17.0 stopped for good at 4 MiB; that is no reason to wait any more.
+    const obsoleteBlock = previous?.reason === "checkpoint-too-large";
+    if (previous && previous.status !== "OK" && !options.force && !obsoleteBlock) {
       const grown = info.size - previous.liveBytes;
       const recent = Date.now() - Date.parse(previous.at) < ROTATION_RETRY_AFTER_MS;
       if (grown < ROTATION_RETRY_GROWTH && (previous.status === "BLOCKED" || recent)) return { status: "DEFERRED" };
@@ -1996,7 +2282,8 @@ export async function rotateProjectLedger(root: string, options: { ops?: Partial
 async function rotateLocked(root: string, path: string, statusPath: string, ops: LedgerRotationOps, now: CurrentFileState | undefined, pendingCheckpointId: string | undefined): Promise<LedgerRotationResult> {
   const current = await stat(path).catch(() => undefined);
   if (!current || current.size <= PROJECT_EVENTS_RETENTION.rotateBytes) return { status: "NOT_NEEDED" };
-  const [rotatedText, liveText] = await Promise.all([readFile(`${path}${ROTATED_SUFFIX}`, "utf8").catch(() => ""), readFile(path, "utf8")]);
+  const [rotatedRaw, liveText] = await Promise.all([readFile(`${path}${ROTATED_SUFFIX}`).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return Buffer.alloc(0); throw error; }), readFile(path, "utf8")]);
+  const rotatedText = rotatedRaw.toString("utf8");
   const liveBase = ledgerCheckpointBase(liveText);
   checkpointBase.set(path, { ino: current.ino, base: liveBase });
   const at = new Date().toISOString();
@@ -2030,17 +2317,29 @@ async function rotateLocked(root: string, path: string, statusPath: string, ops:
   } else {
     const complete = completeLedgerEvents(rotatedText, liveText);
     const folded = foldEvents(complete.events);
-    const plan = planCheckpoint(folded, now ?? (await currentFileStateFor(root, folded)));
+    const plan = planRotationCheckpoint(folded, now ?? (await currentFileStateFor(root, folded)));
     covering = checkpointEvent(plan, { lastEventId: complete.lastEventId, events: complete.lines }) as Extract<ProjectEvent, { type: "STATE_CHECKPOINT" }>;
     const line = `${JSON.stringify(covering)}\n`;
     const bytes = Buffer.byteLength(line);
-    base = { liveBytes: current.size, checkpointBytes: bytes, mode: plan.mode, source: complete.source, retired: plan.retired, deleted, kept, checkpointId: covering.eventId };
-    if (bytes > PROJECT_CHECKPOINT_MAX_BYTES) return finish({ ...base, status: "BLOCKED", at, reason: "checkpoint-too-large" });
-    // Room for the checkpoint, its seed copy and a reserve.
+    base = { liveBytes: current.size, checkpointBytes: bytes, mode: plan.mode, source: complete.source, retired: plan.retired, deleted, kept, checkpointId: covering.eventId, ...(bytes > PROJECT_CHECKPOINT_TARGET_BYTES ? { oversized: true } : {}) };
+    // Room for the checkpoint, its seed copy, the archived generation and a reserve.
     const free = await ops.freeBytes(dirname(path)).catch(() => undefined);
-    if (free !== undefined && free < bytes * 2 + ROTATION_DISK_RESERVE) return finish({ ...base, status: "BLOCKED", at, reason: "disk-space" });
+    if (free !== undefined && free < bytes * 2 + rotatedRaw.length + ROTATION_DISK_RESERVE) return finish({ ...base, status: "BLOCKED", at, reason: "disk-space" });
+  }
+  // Nothing has changed on disk so far. The generation about to be replaced is kept first.
+  if (rotatedRaw.length > 0) {
     try {
-      await ops.appendFile(path, line);
+      base = { ...base, archive: await ops.archive(path, rotatedRaw, deleted.to) };
+    } catch (error) {
+      return finish({ ...base, status: "FAILED", at, reason: "archive-failed", ...(errorCode(error) ? { code: errorCode(error) } : {}) });
+    }
+  }
+  // Planning a large ledger can outlast the lock's stale time: if another
+  // process rotated meanwhile, this plan is about a file that is `.1` now.
+  if ((await stat(path).catch(() => undefined))?.ino !== current.ino) return { status: "BUSY" };
+  if (!renameOnly) {
+    try {
+      await ops.appendFile(path, `${JSON.stringify(covering)}\n`);
     } catch (error) {
       return finish({ ...base, status: "FAILED", at, reason: "append-failed", ...(errorCode(error) ? { code: errorCode(error) } : {}) });
     }
@@ -2264,6 +2563,8 @@ export interface ComputeProjectStateOptions {
   write?: boolean;
   /** The open task; `touched` is called only when that task has scoped checks to judge. */
   openTask?: { taskId: string; touched: () => Promise<string[]> };
+  /** The task the view's decisions are for (default: the one started last). */
+  focusTaskId?: string;
   /** Already-computed code states of linked worktrees (the rest needed are resolved here). */
   worktreeCodeStates?: Record<string, string | undefined>;
 }
@@ -2311,11 +2612,13 @@ export async function computeProjectState(root: string, options: ComputeProjectS
     perfMark(`projection:worktree-hashes(${toHash.length} needed, ${toHash.filter((key) => byKey.has(key)).length} exist)`);
   }
   perfMark("projection:inputs-ready");
-  const view = projectFoldedState(folded, { fingerprints, codeStateHash, worktreeCodeStates, ...(workspace ? { workspace } : {}), ...(openTask && touched ? { openTask: { taskId: openTask.taskId, touched } } : {}) });
+  const view = projectFoldedState(folded, { fingerprints, codeStateHash, worktreeCodeStates, ...clonePathsOf(folded), ...(options.focusTaskId ?? openTask?.taskId ? { focusTaskId: options.focusTaskId ?? openTask?.taskId } : {}), ...(workspace ? { workspace } : {}), ...(openTask && touched ? { openTask: { taskId: openTask.taskId, touched } } : {}) });
   const rotation = await readLedgerRotationRecord(root);
   if (rotation && rotation.status !== "OK") {
     view.ledger.rotation = { status: rotation.status, reason: rotation.reason ?? "unknown", at: rotation.at, liveBytes: rotation.liveBytes, ...(rotation.checkpointBytes !== undefined ? { checkpointBytes: rotation.checkpointBytes } : {}), ...(rotation.code ? { code: rotation.code } : {}) };
   }
+  const archive = await ledgerArchiveWarning(fromRoot(root, devguardPaths.projectEvents)).catch(() => undefined);
+  if (archive) view.ledger.archive = archive;
   if (options.write !== false) await writeProjectStateCache(root, view).catch(() => undefined);
   return view;
 }

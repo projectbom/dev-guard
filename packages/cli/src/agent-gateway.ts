@@ -1,5 +1,5 @@
 import { listParallelTasks, touchParallelTask } from "./parallel-tasks.js";
-import { acquireLeases, leaseResourcesOf, listLeases, type LeaseStatus } from "./resource-leases.js";
+import { acquireLeases, endLeaseRun, leaseResourcesOf, listLeases, type LeaseStatus, type ResourceLease, type RunEnd } from "./resource-leases.js";
 import { readFile, realpath } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { basename, relative, resolve } from "node:path";
@@ -7,6 +7,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { SESSION_ACTIVE_WINDOW_MS, capabilityFor, CAPABILITY_NOTES, deriveSessions, linkDesktopCommanderSessions, readDesktopCommanderActivity, shellAttribution, type CapabilityInputs, type SessionsOverview, type DesktopCommanderActivity } from "./agent-sessions.js";
 import type { ExecutionWorktree } from "./execution-worktree.js";
+import { externalStateOf, outcomeOfRun, type RunFacts } from "./external-state.js";
+import type { FoldedExternal } from "./agent-governance.js";
 import { resolveExecutionContext } from "./execution-worktree.js";
 import { fromRoot } from "./fs.js";
 import { consumeApproval, displayCommand, loadPolicy, readFolded, recordActivity, recordExternal, recordPolicyDecision, requestApproval, approvalViews } from "./governance.js";
@@ -46,8 +48,9 @@ export interface GateResult {
   /** Redacted command (what the ledger keeps). */
   command: string;
   approvalUsed?: string;
-  /** Resources leased for this run (`deploy:<target>` …): given back when the run's end is seen. */
+  /** Resources leased for this run (`deploy:<target>` …): given back when their change is known to have ended (`finishLeasedRun`). */
   leases?: string[];
+  leaseRunId?: string;
 }
 
 /**
@@ -70,7 +73,7 @@ export async function gateCommand(input: GateInput): Promise<GateResult> {
     holderPid: input.holderPid ?? process.pid,
     ...(input.execution?.path ? { worktree: input.execution.path } : {})
   });
-  if (leased.ok) return { ...gate, ...(leased.acquired.length ? { leases: leased.acquired.map((lease) => lease.resource) } : {}) };
+  if (leased.ok) return { ...gate, ...(leased.acquired.length ? { leases: leased.acquired.map((lease) => lease.resource), leaseRunId: leased.runId } : {}) };
   const holders = leased.conflicts.map((lease) => ({ resource: lease.resource, status: lease.status, ...(lease.taskId ? { taskId: lease.taskId } : {}), command: lease.command, since: lease.acquiredAt }));
   const described = holders.length
     ? holders.map((entry) => `${entry.resource} (${entry.status}${entry.taskId ? `, task ${entry.taskId}` : ""})`).join(", ")
@@ -80,12 +83,15 @@ export async function gateCommand(input: GateInput): Promise<GateResult> {
     return gate;
   }
   const orphaned = holders.some((entry) => entry.status === "ORPHANED");
+  const pending = holders.some((entry) => entry.status === "PENDING");
   refuse({
     refused: "resource_busy",
     holders,
-    error: holders.length ? `Another task holds ${described}: its run on that target has not been seen to end. This command was not run.` : `DevGuard could not take ${described}. This command was not run.`,
+    error: holders.length ? `Another task holds ${described}: its change of that target is not known to have ended. This command was not run.` : `DevGuard could not take ${described}. This command was not run.`,
     next: orphaned
       ? "The holder is gone and whether its change took effect is unknown. Ask the user to check the target, then release it in their own terminal: dev-guard lease release <resource> --effect succeeded|failed|unknown"
+      : pending
+      ? "That task's command ended, but whether its change finished is unknown (dev-guard lease list says why). It must be checked on the service first: the holding task records how it ended (dev-guard external record --settles <request> …), or the user checks the target and releases it in their own terminal: dev-guard lease release <resource> --effect succeeded|failed|unknown"
       : "Wait for that run to finish (dev-guard lease list), then run this command again."
   });
   return { ...gate, proceed: false };
@@ -202,6 +208,11 @@ function newRunId(): string {
   return `run_${randomBytes(6).toString("hex")}`;
 }
 
+function shownState(entry: FoldedExternal): { status: string; recordedStatus?: string; because?: string } {
+  const state = externalStateOf(entry);
+  return { status: state.status, ...(state.status !== entry.status ? { recordedStatus: entry.status } : {}), ...(state.because ? { because: state.because } : {}) };
+}
+
 export async function recordManagedRunStart(project: string, taskId: string | undefined, runKind: "check" | "action", command: string): Promise<string | undefined> {
   if (!taskId) return undefined;
   const runId = newRunId();
@@ -212,31 +223,80 @@ export async function recordManagedRunStart(project: string, taskId: string | un
 
 const SERVICE_ACTIONS: readonly RiskAction[] = ["PRODUCTION_DEPLOY", "PACKAGE_PUBLISH", "DB_MIGRATION", "PRODUCTION_DB", "IAM_CHANGE", "SECRET_CHANGE", "INFRA_CHANGE", "SERVICE_SHUTDOWN", "TRAFFIC_CHANGE"];
 
-export function serviceActionsOf(evaluation: PolicyEvaluation): Array<{ action: RiskAction; target?: string }> {
-  return evaluation.actions.filter((entry) => SERVICE_ACTIONS.includes(entry.action)).map((entry) => ({ action: entry.action, ...(entry.target ? { target: entry.target } : {}) }));
+export interface ServiceAction {
+  action: RiskAction;
+  target?: string;
+  run?: RunFacts;
+}
+
+export function serviceActionsOf(evaluation: PolicyEvaluation): ServiceAction[] {
+  return evaluation.actions.filter((entry) => SERVICE_ACTIONS.includes(entry.action)).map((entry) => ({ action: entry.action, ...(entry.target ? { target: entry.target } : {}), ...(entry.run ? { run: entry.run } : {}) }));
+}
+
+/** Why exit 0 of this command says only that a service took the request, or undefined. */
+export function requestOnlyOf(evaluation: PolicyEvaluation): string | undefined {
+  return serviceActionsOf(evaluation).find((entry) => entry.run?.requestOnly)?.run?.requestOnly;
 }
 
 /**
  * The end of a managed run. An external-service action run here is
  * recorded as CONTROLLED: DevGuard saw the command and its exit code — not
  * the service's resulting state (that needs an adapter reading the service).
+ * A request the command does not wait for is REQUESTED, never SUCCEEDED
+ * (external-state.ts). Returns what is known, per service action.
+ * `onlyOpen` (checks): only a change not known to have ended gets a record, so that it can be settled.
  */
-export async function recordManagedRunEnd(project: string, taskId: string | undefined, runId: string | undefined, exitCode: number | undefined, services: Array<{ action: RiskAction; target?: string }> = [], command?: string): Promise<void> {
+export interface RecordedService extends ServiceAction {
+  status: ReturnType<typeof outcomeOfRun>["status"];
+  basis?: string;
+  eventId?: string;
+}
+
+export async function recordManagedRunEnd(project: string, taskId: string | undefined, runId: string | undefined, exitCode: number | undefined, services: ServiceAction[] = [], command?: string, options: { onlyOpen?: boolean } = {}): Promise<RecordedService[]> {
+  const recorded: RecordedService[] = [];
   if (taskId && runId) await recordActivity(project, taskId, { kind: "run-end", runId, ...(exitCode !== undefined ? { exitCode } : {}) }).catch(() => undefined);
   for (const service of services) {
-    await recordExternal(project, {
+    const outcome = outcomeOfRun(exitCode, service.run ?? {});
+    const ended = outcome.status === "SUCCEEDED" || outcome.status === "FAILED";
+    const eventId = ended && options.onlyOpen ? undefined : await recordExternal(project, {
       ...(taskId ? { taskId } : {}),
       payload: {
         service: service.target ?? "unknown",
         action: service.action,
         evidence: "CONTROLLED",
-        status: exitCode === 0 ? "SUCCEEDED" : exitCode === undefined ? "UNKNOWN" : "FAILED",
+        ...outcome,
         observedAt: new Date().toISOString(),
         adapter: "managed-command",
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(command ? { detail: `${command} — the command's exit code, not the service's state` } : {})
       }
     }).catch(() => undefined);
+    recorded.push({ ...service, status: outcome.status, ...(outcome.basis ? { basis: outcome.basis } : {}), ...(eventId ? { eventId } : {}) });
+  }
+  return recorded;
+}
+
+/**
+ * The leases of a run that ended: given back where every change on that
+ * target is known to have ended, kept PENDING where one is not. Never throws:
+ * a lease that could not be updated is left as it is (ORPHANED once this
+ * process is gone). Returns the resources still protected.
+ */
+export async function finishLeasedRun(project: string, runId: string, resources: readonly string[], services: readonly RecordedService[], exitCode: number | undefined): Promise<string[]> {
+  const ends = resources.map((resource): RunEnd => {
+    const mine = services.filter((service) => leaseResourcesOf([service]).some((entry) => entry.resource === resource));
+    const open = mine.filter((service) => service.status !== "SUCCEEDED" && service.status !== "FAILED");
+    if (!mine.length) return { resource, effect: "UNKNOWN", because: "what the command did to this target was not recorded" };
+    if (!open.length) return { resource, effect: mine.some((service) => service.status === "FAILED") ? "FAILED" : "SUCCEEDED" };
+    const requests = open.flatMap((service) => (service.eventId ? [service.eventId] : []));
+    // A request that could not be recorded cannot be settled by id: only `lease release` ends it.
+    return { resource, effect: "UNKNOWN", because: open[0].basis, ...(requests.length === open.length ? { requests } : {}) };
+  });
+  try {
+    return (await endLeaseRun(project, runId, ends, exitCode)).pending;
+  } catch (error) {
+    process.stderr.write(`dev-guard: the lease of ${resources.join(", ")} could not be updated and stays (${error instanceof Error ? error.message : String(error)}). See dev-guard lease list.\n`);
+    return [...resources];
   }
 }
 
@@ -247,7 +307,7 @@ export interface AgentOverview extends SessionsOverview {
   policy: { mode: string; uncontrolled: string[] };
   approvals: ReturnType<typeof approvalViews>;
   recentPolicy: Array<{ at: string; verdict: string; enforced: boolean; actions: string[]; command: string; path: string; taskId?: string; approvalId?: string }>;
-  external: Array<{ at: string; service: string; action: string; evidence: string; status: string; taskId?: string; adapter: string }>;
+  external: Array<{ at: string; service: string; action: string; evidence: string; status: string; /** What was written, when the status now differs from it. */ recordedStatus?: string; because?: string; eventId: string; taskId?: string; adapter: string }>;
   desktopCommander?: DesktopCommanderActivity & { guard?: { installed: boolean; file: string; stale?: boolean } };
   /**
    * Tasks running beside the current one. STALE: no activity for the active
@@ -256,7 +316,7 @@ export interface AgentOverview extends SessionsOverview {
    */
   parallelTasks: Array<{ taskId: string; task: string; worktree?: string; readOnly?: boolean; sharedTree?: boolean; lastSeenAt: string; status: string; stale: boolean }>;
   /** Deploy/database/infra targets held by a task (`dev-guard lease list`). */
-  leases: Array<{ resource: string; status: LeaseStatus; taskId?: string; command: string; since: string }>;
+  leases: Array<{ resource: string; status: LeaseStatus; taskId?: string; command: string; since: string; /** PENDING: what is not known, and the external records that would settle it. */ because?: string; requests?: string[] }>;
   capabilityNotes: typeof CAPABILITY_NOTES;
   thisShell: ReturnType<typeof shellAttribution> & { capability: ReturnType<typeof capabilityFor> };
 }
@@ -340,7 +400,7 @@ export async function buildAgentOverview(project: string, options: { includeDesk
     policy: { mode: inputs.policyMode, uncontrolled: uncontrolledPaths(inputs.policyMode) },
     approvals: approvalViews(agents?.approvals ?? [], now).reverse().slice(0, 20),
     recentPolicy: (agents?.policy ?? []).slice(-10).reverse().map((entry) => ({ at: entry.at, verdict: entry.verdict, enforced: entry.enforced, actions: entry.actions, command: entry.command, path: entry.path, ...(entry.taskId ? { taskId: entry.taskId } : {}), ...(entry.approvalId ? { approvalId: entry.approvalId } : {}) })),
-    external: (agents?.external ?? []).slice(-10).reverse().map((entry) => ({ at: entry.observedAt, service: entry.service, action: entry.action, evidence: entry.evidence, status: entry.status, adapter: entry.adapter, ...(entry.taskId ? { taskId: entry.taskId } : {}) })),
+    external: (agents?.external ?? []).slice(-10).reverse().map((entry) => ({ at: entry.observedAt, service: entry.service, action: entry.action, evidence: entry.evidence, ...shownState(entry), eventId: entry.eventId, adapter: entry.adapter, ...(entry.taskId ? { taskId: entry.taskId } : {}) })),
     ...(desktopCommander ? { desktopCommander } : {}),
     parallelTasks: (await listParallelTasks(project).catch(() => [])).map((lane) => {
       const session = overview.sessions.find((entry) => entry.taskId === lane.sessionId);
@@ -358,10 +418,16 @@ export async function buildAgentOverview(project: string, options: { includeDesk
         stale
       };
     }),
-    leases: (await listLeases(project).catch(() => [])).map((lease) => ({ resource: lease.resource, status: lease.status, ...(lease.taskId ? { taskId: lease.taskId } : {}), command: lease.command, since: lease.acquiredAt })),
+    leases: (await listLeases(project).catch(() => [])).map((lease) => ({ resource: lease.resource, status: lease.status, ...(lease.taskId ? { taskId: lease.taskId } : {}), command: lease.command, since: lease.acquiredAt, ...pendingOf(lease) })),
     capabilityNotes: CAPABILITY_NOTES,
     thisShell: { ...thisShellAgent, capability: capabilityFor(thisShellAgent, inputs) }
   };
+}
+
+function pendingOf(lease: ResourceLease): { because?: string; requests?: string[] } {
+  const pending = (lease.runs ?? []).filter((run) => run.state === "PENDING");
+  const requests = pending.flatMap((run) => run.requests ?? []);
+  return { ...(pending[0]?.because ? { because: pending[0].because } : {}), ...(requests.length ? { requests } : {}) };
 }
 
 async function projectOf(root: string, flag: string | undefined): Promise<string> {
@@ -401,7 +467,7 @@ export function formatAgentOverview(overview: AgentOverview): string {
   }
   if (overview.leases.length) {
     lines.push("Resource leases:");
-    for (const lease of overview.leases) lines.push(`  ${lease.status.padEnd(16)} ${lease.resource}${lease.taskId ? `  task ${lease.taskId}` : ""}  since ${lease.since}${lease.status === "ORPHANED" ? "\n    holder gone, effect unknown — check the target, then: dev-guard lease release " + lease.resource + " --effect succeeded|failed|unknown" : ""}`);
+    for (const lease of overview.leases) lines.push(`  ${lease.status.padEnd(16)} ${lease.resource}${lease.taskId ? `  task ${lease.taskId}` : ""}  since ${lease.since}${lease.status === "ORPHANED" ? "\n    holder gone, effect unknown — check the target, then: dev-guard lease release " + lease.resource + " --effect succeeded|failed|unknown" : lease.status === "PENDING" ? `\n    not known to have finished (${lease.because ?? "no reason recorded"}) — check the service, then ${lease.requests?.length ? `dev-guard external record --settles ${lease.requests[0]} …, or ` : ""}dev-guard lease release ${lease.resource} --effect succeeded|failed|unknown` : ""}`);
   }
   if (pending.length) {
     lines.push("Approvals waiting for you:");

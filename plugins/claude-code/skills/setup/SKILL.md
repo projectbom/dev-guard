@@ -8,7 +8,7 @@ description: Set up DevGuard in the current project, or check the DevGuard CLI. 
 The plugin is a thin launcher: it needs the `dev-guard` CLI (npm package `@dev-guard/cli`, Node.js 22+) and a project set up once. No account, API key or network service is involved.
 
 1. Check the CLI: run `dev-guard --version`.
-   - Not found, or older than 0.17.0-rc.0: tell the user to install it themselves with `npm install -g @dev-guard/cli@0.17.0-rc.0`. Do not install global packages on your own.
+   - Not found, or older than 0.17.0-rc.0: tell the user to install it themselves with `npm install -g @dev-guard/cli@0.17.1-rc.0`. Do not install global packages on your own.
 2. Explain what setup writes before running it, in the project root only:
    - `.devguard/` (local state, added to `.gitignore`), the Code Index and Project Knowledge;
    - a marked DevGuard section in `AGENTS.md` and `CLAUDE.md` (text outside the markers is kept);

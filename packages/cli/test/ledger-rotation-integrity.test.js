@@ -363,7 +363,7 @@ test("12b. a failed rename leaves the checkpoint waiting; the next attempt only 
   await assertSameAsReference(root, rec.all, "after the rename");
 });
 
-test("12c. not enough disk, or a checkpoint above its size cap: the rotation is BLOCKED and reported, nothing is dropped or renamed", async () => {
+test("12c. not enough disk: BLOCKED and reported, nothing dropped or renamed; a checkpoint of any size never stops the rotation", async () => {
   const { root, ledger } = await project();
   const b = builders(clock());
   const rec = recorder(root);
@@ -373,23 +373,23 @@ test("12c. not enough disk, or a checkpoint above its size cap: the rotation is 
   assert.equal(lowDisk.status, "BLOCKED");
   assert.equal(lowDisk.record.reason, "disk-space");
   await assert.rejects(stat(`${ledger}.1`), { code: "ENOENT" });
-  // Open work that cannot be compacted (huge task texts, written by another writer): never trimmed to fit.
+  assert.equal((await computeProjectState(root, { write: false })).ledger.rotation?.reason, "disk-space");
+  // A blocked rotation is not recomputed on every append (only after more growth).
+  await rec.append(b.started("after_block", "Recorded after the blocked rotation"));
+  assert.equal((await readLedgerRotationRecord(root)).at, lowDisk.record.at);
+  // Open work that cannot be compacted (huge task texts, written by another writer): never trimmed to fit, never a reason to stop.
   for (let index = 0; index < 5; index += 1) {
     const event = { schemaVersion: 1, eventId: `ev_huge_${index}`, ...b.started(`huge_${index}`, `Huge ${index} ${"y".repeat(1024 * 1024)}`) };
     await appendFile(ledger, `${JSON.stringify(event)}\n`);
     rec.all.push(event);
   }
-  const tooLarge = await rotateProjectLedger(root, { force: true });
-  assert.equal(tooLarge.status, "BLOCKED");
-  assert.equal(tooLarge.record.reason, "checkpoint-too-large");
-  assert.ok(tooLarge.record.checkpointBytes > 4 * 1024 * 1024);
-  await assert.rejects(stat(`${ledger}.1`), { code: "ENOENT" });
-  const { rotated } = await assertSameAsReference(root, rec.all, "blocked rotation");
-  assert.equal(openTasks(rotated).length, 15);
-  assert.equal((await computeProjectState(root, { write: false })).ledger.rotation?.reason, "checkpoint-too-large");
-  // A blocked rotation is not recomputed on every append (only after more growth).
-  await rec.append(b.started("after_block", "Recorded after the blocked rotation"));
-  assert.equal((await readLedgerRotationRecord(root)).at, tooLarge.record.at);
+  const large = await rotateProjectLedger(root, { force: true });
+  assert.equal(large.status, "OK");
+  assert.equal(large.record.oversized, true, "and says that it is large");
+  assert.ok(large.record.checkpointBytes > 4 * 1024 * 1024);
+  const { rotated } = await assertSameAsReference(root, rec.all, "large checkpoint");
+  assert.equal(openTasks(rotated).length, 16);
+  assert.equal((await computeProjectState(root, { write: false })).ledger.rotation, undefined);
 });
 
 test("planCheckpoint: required state is never traded for size; a pure call retires only deterministic history", () => {

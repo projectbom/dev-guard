@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PolicyMode, PolicyVerdict } from "./agent-governance.js";
 import { listLinkedWorktrees } from "./execution-worktree.js";
+import { returnsBeforeDone, type RunFacts } from "./external-state.js";
 
 /**
  * Execution policy for DevGuard's managed execution path (`dev-guard agent
@@ -138,6 +139,8 @@ export interface ClassifiedAction {
   target?: string;
   /** Why, in a few words. */
   because: string;
+  /** What the command's exit code can say about this action (external-state.ts). */
+  run?: RunFacts;
 }
 
 export interface Classification {
@@ -175,11 +178,16 @@ export async function classifyCommand(argv: readonly string[], context: Classify
   const out: Classification = { actions: [], resolved: [] };
   await classifyArgv([...argv], context, out, 0, context.cwd);
   // One entry per action+target.
-  const seen = new Set<string>();
+  const seen = new Map<string, ClassifiedAction>();
   out.actions = out.actions.filter((entry) => {
     const key = `${entry.action}|${entry.target ?? ""}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
+    const first = seen.get(key);
+    // Two steps on one target: the exit code says only what holds for both.
+    if (first) {
+      if (entry.run) first.run = { ...first.run, ...entry.run };
+      return false;
+    }
+    seen.set(key, entry);
     return true;
   });
   return out;
@@ -233,7 +241,8 @@ async function classifyArgv(argvIn: string[], context: ClassifyContext, out: Cla
   if (SHELLS.has(program)) {
     const inline = shellInlineScript(args);
     if (inline !== undefined) {
-      await classifyScript(inline, context, out, depth + 1, cwd, "shell -c", productionContext);
+      const flags = args.slice(0, args.indexOf(inline));
+      await classifyScript(inline, context, out, depth + 1, cwd, "shell -c", productionContext, { errexit: flags.some((arg) => /^-[a-z]*e/.test(arg)), pipefail: flags.includes("pipefail") });
       return;
     }
     const file = args.find((arg) => !arg.startsWith("-"));
@@ -318,7 +327,10 @@ async function classifyArgv(argvIn: string[], context: ClassifyContext, out: Cla
     await checkPaths(args.filter((arg) => !arg.startsWith("-")).slice(1), context, out, cwd, "sed -i");
     return;
   }
+  const known = out.actions.length;
   classifyServiceCli(program, args, out, productionContext);
+  const requestOnly = out.actions.length > known ? returnsBeforeDone(program, args) : undefined;
+  if (requestOnly) for (const entry of out.actions.slice(known)) entry.run = { ...entry.run, requestOnly };
   // A local script file run directly (./deploy.sh): read it when it is a shell script.
   if (argv[0].includes("/") && !isAbsoluteSystemBinary(argv[0])) {
     const file = resolve(cwd, argv[0]);
@@ -368,12 +380,13 @@ async function classifyScriptFile(file: string, context: ClassifyContext, out: C
 }
 
 /** Shell text: every simple command it contains is classified; anything computed at run time is UNVERIFIABLE. */
-export async function classifyScript(script: string, context: ClassifyContext, out: Classification, depth: number, cwd: string, label: string, production = false): Promise<void> {
+export async function classifyScript(script: string, context: ClassifyContext, out: Classification, depth: number, cwd: string, label: string, production = false, shell: { errexit?: boolean; pipefail?: boolean } = {}): Promise<void> {
   const parsed = parseShell(script);
+  const facts = stepFacts(parsed, shell);
   if (parsed.dynamic.length) out.actions.push({ action: "UNVERIFIABLE", because: `${label}: ${parsed.dynamic.slice(0, 3).join(", ")}` });
   let workingDir = cwd;
   let editsScripts = false;
-  for (const command of parsed.commands) {
+  for (const [index, command] of parsed.commands.entries()) {
     if (command.words.length === 0) continue;
     // Package scripts are read now; once an earlier command of this script
     // rewrites them, what a later `npm run …` executes is decided at run time.
@@ -387,9 +400,34 @@ export async function classifyScript(script: string, context: ClassifyContext, o
       if (target && !target.includes("$")) workingDir = resolve(workingDir, target.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
       continue;
     }
+    const known = out.actions.length;
     await classifyArgv(command.words, context, out, depth, workingDir, production, command.stdin);
+    for (const entry of out.actions.slice(known)) if (facts[index]) entry.run = { ...entry.run, ...facts[index] };
     for (const redirect of command.writes) await checkPaths([redirect], context, out, workingDir, "redirect");
   }
+}
+
+/** For each command of a script: what the script's own exit code cannot say about it. */
+function stepFacts(parsed: ParsedShell, shell: { errexit?: boolean; pipefail?: boolean }): Array<RunFacts | undefined> {
+  const { commands } = parsed;
+  const { links, branches } = joinsOf(parsed);
+  const quiet = (words: readonly string[]) => words.length === 0 || ["cd", "set", "export"].includes(words[0]) || words.every((word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
+  const failureUnproven = commands.filter((command) => !quiet(command.words)).length > 1;
+  let errexit = Boolean(shell.errexit);
+  let pipefail = Boolean(shell.pipefail);
+  return commands.map((command, index) => {
+    if (command.words[0] === "set") {
+      if (command.words.some((word) => /^-[a-z]*e/.test(word) || word === "errexit")) errexit = true;
+      if (command.words.includes("pipefail")) pipefail = true;
+    }
+    if (links[index].end === "&") return { requestOnly: "started in the background (&)", failureUnproven: true };
+    let proven = !branches && !links[index].substituted && links[index - 1]?.end !== "||";
+    for (let at = index; proven && at < commands.length - 1; at += 1) {
+      const { end } = links[at];
+      proven = end === "&&" || end === ")" || end === "(" || end === "{" || end === "}" || (end === "|" ? pipefail : (end === ";" || end === "\n") && errexit);
+    }
+    return proven && !failureUnproven ? undefined : { ...(proven ? {} : { successUnproven: true }), ...(failureUnproven ? { failureUnproven: true } : {}) };
+  });
 }
 
 /** `npm pkg set|delete`, `npm set-script`, or a write into a package.json. */
@@ -407,6 +445,20 @@ export interface ParsedShell {
   commands: Array<{ words: string[]; writes: string[]; stdin?: string }>;
   /** Constructs whose text is only known at run time. */
   dynamic: string[];
+}
+
+/** How the commands of a parsed script are joined (a side table: the parse result itself stays plain). */
+export interface ShellJoins {
+  /** Per command: the operator after it (`&&`, `||`, `;`, `|`, `&`, newline…). */
+  links: Array<{ end?: string; /** Closes a `( … )` / `{ … }` group. */ closes?: boolean; /** Inside `$(…)`, where the script's exit code does not show it. */ substituted?: boolean }>;
+  /** It branches, loops or negates: which commands ran is not known. */
+  branches: boolean;
+}
+
+const JOINS = new WeakMap<ParsedShell, ShellJoins>();
+
+export function joinsOf(parsed: ParsedShell): ShellJoins {
+  return JOINS.get(parsed) ?? { links: parsed.commands.map(() => ({})), branches: true };
 }
 
 /** Commands whose arguments may come from a command substitution without making the line run-time-dependent. */
@@ -446,6 +498,8 @@ export function parseShell(script: string, inherited?: Map<string, string>): Par
   let pendingRedirect = false;
   let pendingHereString = false;
   let nested: ParsedShell["commands"] = [];
+  let nestedLinks: ShellJoins["links"] = [];
+  const links: ShellJoins["links"] = [];
   let heredocs: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean }> = [];
   const awaitingBodies: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean; command: ParsedShell["commands"][number] | undefined }> = [];
   let lastStdin: string | undefined;
@@ -473,7 +527,8 @@ export function parseShell(script: string, inherited?: Map<string, string>): Par
     wordUnresolved = false;
     wordSubstituted = false;
   };
-  const endCommand = () => {
+  let branches = false;
+  const endCommand = (end?: string) => {
     pushWord();
     const head = words[0];
     const assignmentOnly = words.length > 0 && words.every((entry, index) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(entry) || (index === 0 && ["export", "local", "readonly", "declare"].includes(entry)));
@@ -488,11 +543,19 @@ export function parseShell(script: string, inherited?: Map<string, string>): Par
     let command: ParsedShell["commands"][number] | undefined;
     if (words.length || writes.length || lastStdin !== undefined) {
       command = { words, writes, ...(lastStdin !== undefined ? { stdin: lastStdin } : {}) };
+      links.push({ ...(end ? { end } : {}), ...(end === ")" || end === "}" ? { closes: true } : {}) });
+      if (BRANCH_KEYWORDS.has(words[0])) branches = true;
       commands.push(command);
+    } else if (end && links.at(-1)?.closes && /^[)}]$/.test(links.at(-1)!.end ?? "")) {
+      // `( … ) &`, `{ …; } | tail`: the operator after the group is what counts.
+      links.at(-1)!.end = end;
     }
+    // `ID=$(cmd)`: the assignment's exit code is cmd's; anywhere else it is lost.
+    links.push(...nestedLinks.map((entry, index) => (assignmentOnly && index === nestedLinks.length - 1 ? { ...entry, ...(end ? { end } : {}) } : { ...entry, substituted: true })));
     for (const doc of heredocs) awaitingBodies.push({ ...doc, command });
     commands.push(...nested);
     nested = [];
+    nestedLinks = [];
     heredocs = [];
     lastStdin = undefined;
     words = [];
@@ -536,6 +599,7 @@ export function parseShell(script: string, inherited?: Map<string, string>): Par
   const substitute = (inner: string, raw: string) => {
     const parsed = parseShell(inner, vars);
     nested.push(...parsed.commands);
+    nestedLinks.push(...joinsOf(parsed).links);
     for (const entry of parsed.dynamic) dynamic.add(entry);
     word += raw;
     inWord = true;
@@ -707,7 +771,7 @@ export function parseShell(script: string, inherited?: Map<string, string>): Par
     }
     const groupBrace = (char === "{" || char === "}") && !inWord && (index + 1 >= script.length || /\s|;/.test(next ?? ""));
     if (char === "\n" || char === ";" || char === "&" || char === "|" || char === "(" || char === ")" || groupBrace) {
-      endCommand();
+      endCommand((char === "&" || char === "|") && next === char ? char + char : char);
       if ((char === "&" && next === "&") || (char === "|" && (next === "|" || next === "&")) || (char === ";" && next === ";")) index += 1;
       if (char === "\n" && awaitingBodies.length) index = consumeHereDocBodies(index + 1) - 1;
       continue;
@@ -752,9 +816,12 @@ export function parseShell(script: string, inherited?: Map<string, string>): Par
     const head = command.words[0];
     if (head === "eval" || head === "source" || head === ".") dynamic.add(head);
   }
-  return { commands: commands.map((command) => ({ ...command, words: stripKeywords(command.words.filter((entry) => entry !== "then" && entry !== "do" && entry !== "else")) })), dynamic: [...dynamic] };
+  const parsed: ParsedShell = { commands: commands.map((command) => ({ ...command, words: stripKeywords(command.words.filter((entry) => entry !== "then" && entry !== "do" && entry !== "else")) })), dynamic: [...dynamic] };
+  JOINS.set(parsed, { links, branches });
+  return parsed;
 }
 
+const BRANCH_KEYWORDS = new Set(["if", "for", "while", "until", "case", "!"]);
 const SHELL_KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "!", "{", "}", "function"]);
 
 function stripKeywords(words: string[]): string[] {

@@ -72,8 +72,8 @@ test("Test A: BUILD/ci and TEST/ci do not collide — both are stored and report
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Fix build and test failures." });
-  await recordValidationEvidence({ root, kind: "BUILD", name: "ci", status: "PASS", command: "pnpm build" });
-  await recordValidationEvidence({ root, kind: "TEST", name: "ci", status: "FAIL", reason: "3 tests failed" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", name: "ci", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", name: "ci", status: "FAIL", reason: "3 tests failed" });
 
   const runtime = await readRuntimeState(root);
   assert.equal(Object.keys(runtime.qaResults).length, 2, "both entries must be stored under distinct keys");
@@ -91,8 +91,8 @@ test("Test B: BUILD/frontend and BUILD/backend are independent (same kind, diffe
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Fix the frontend and backend build." });
-  await recordValidationEvidence({ root, kind: "BUILD", name: "frontend", status: "FAIL", reason: "type error" });
-  await recordValidationEvidence({ root, kind: "BUILD", name: "backend", status: "PASS" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", name: "frontend", status: "FAIL", reason: "type error" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", name: "backend", status: "PASS" });
 
   await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -112,7 +112,7 @@ test("Test C: within the same identity, the latest-by-timestamp result wins", as
     startedAt: "2026-01-01T10:00:00.000Z",
     completedAt: "2026-01-01T10:00:00.000Z",
     durationMs: 1000
-  });
+  }, undefined, { workingDirectory: "." });
   await recordQAExecutionResult(root, {
     name: "frontend",
     kind: "BUILD",
@@ -121,7 +121,7 @@ test("Test C: within the same identity, the latest-by-timestamp result wins", as
     startedAt: "2026-01-01T10:05:00.000Z",
     completedAt: "2026-01-01T10:05:00.000Z",
     durationMs: 1000
-  });
+  }, undefined, { workingDirectory: "." });
   await processDoneEvent(root);
   const quality = await readQuality(root);
   assert.match(quality, /Build\s*\|\s*✅ PASS/);
@@ -140,7 +140,7 @@ test("Test D: out-of-order arrival — an older write cannot clobber a newer res
     startedAt: "2026-01-01T10:05:00.000Z",
     completedAt: "2026-01-01T10:05:00.000Z",
     durationMs: 1000
-  });
+  }, undefined, { workingDirectory: "." });
   // Written second, with the EARLIER timestamp — must not overwrite the PASS above.
   await recordQAExecutionResult(root, {
     name: "build",
@@ -150,7 +150,7 @@ test("Test D: out-of-order arrival — an older write cannot clobber a newer res
     startedAt: "2026-01-01T10:00:00.000Z",
     completedAt: "2026-01-01T10:00:00.000Z",
     durationMs: 1000
-  });
+  }, undefined, { workingDirectory: "." });
   await processDoneEvent(root);
   const quality = await readQuality(root);
   assert.match(quality, /Build\s*\|\s*✅ PASS/);
@@ -211,7 +211,7 @@ test("Test J: legacy qaResults keyed by bare name loads without crashing and nor
 test("Test E: same HEAD, source content changed -> stale (Case A)", async () => {
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   await writeFile(join(root, "README.md"), "# sample\nEdited without committing.\n");
   await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -224,7 +224,7 @@ test("Test F: validated dirty content, then committed UNCHANGED -> remains curre
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Validate app.js." });
   await writeFile(join(root, "app.js"), "console.log('validated content X');\n");
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
 
   // Commit EXACTLY what was validated — no further edits.
   await git(root, ["add", "-A"]);
@@ -239,7 +239,7 @@ test("Test G: change after commit still invalidates evidence", async () => {
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await writeFile(join(root, "app.js"), "console.log('X');\n");
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   await git(root, ["add", "-A"]);
   await git(root, ["commit", "-m", "commit X"]);
 
@@ -275,7 +275,7 @@ test("Test I (control): recording evidence itself (which writes .devguard/runtim
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Verify the build." });
-  const result = await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  const result = await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   assert.ok(result.codeStateHash, "the stored evidence must carry a codeStateHash in a git repo");
   await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -301,7 +301,7 @@ test("Test L: identical task text across two explicit (non-continuation) calls a
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Verify milestone" });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   await processDoneEvent(root);
   const quality1 = await readQuality(root);
   assert.match(quality1, /Build\s*\|\s*✅ PASS/);
@@ -365,7 +365,7 @@ test("Test O: stale evidence and never-recorded evidence are both NOT_RECORDED v
   const staleRoot = await makeRepo();
   await ensureDevguardWorkspace(staleRoot);
   await prepareTaskContext({ root: staleRoot, task: "Verify the build." });
-  await recordValidationEvidence({ root: staleRoot, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root: staleRoot, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   await writeFile(join(staleRoot, "README.md"), "# sample\nEdited after the build was verified.\n");
   await processDoneEvent(staleRoot);
   const staleHandoff = await readHandoff(staleRoot);
@@ -446,7 +446,7 @@ test("Compatibility: a non-git project does not crash and falls back to session-
   await writeFile(join(root, "package.json"), JSON.stringify({ name: "nogit", scripts: { build: "true" } }, null, 2));
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Verify the build." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   await processDoneEvent(root);
   const quality = await readQuality(root);
   assert.match(quality, /Build\s*\|\s*✅ PASS/);

@@ -205,7 +205,7 @@ test("leases: an agent shell releases only its own task's lease, proven by its w
   assert.equal(b.code, 0, b.stdout + b.stderr);
   const c = await cli(repo, ["agent", "start", "--parallel", "--read-only", "--task", "Review the banner fix."], { CODEX_THREAD_ID: "thread-c" });
   assert.equal(c.code, 0, c.stdout + c.stderr);
-  const release = (root, env, extra = []) => cli({ ...repo, root }, ["lease", "release", "deploy:vercel", "--effect", "unknown", ...extra], env);
+  const release = (root, env, extra = [], effect = "unknown") => cli({ ...repo, root }, ["lease", "release", "deploy:vercel", "--effect", effect, ...extra], env);
   const refusals = [
     ["another worktree's agent", await release(wt, { CODEX_THREAD_ID: "thread-b" }), /not open in this working tree/],
     ["another worktree's agent naming the holder", await release(wt, { CODEX_THREAD_ID: "thread-b" }, ["--task-id", taskA]), /not open in this working tree/],
@@ -222,7 +222,9 @@ test("leases: an agent shell releases only its own task's lease, proven by its w
   assert.equal((await readLease(repo.root, "deploy:vercel")).taskId, taskA, "still held after every refused attempt");
   assert.deepEqual((await leaseEvents(repo)).map((event) => event.payload.op), ["ACQUIRED"], "a refusal releases nothing");
   // Task A's own agent thread, in its own tree, may release it — audited as A's.
-  const asA = await release(repo.root, { CODEX_THREAD_ID: "thread-a" });
+  // It must say how its change ended: giving the protection up without knowing is the user's call.
+  assert.equal((await release(repo.root, { CODEX_THREAD_ID: "thread-a" })).json?.refused, "effect_unknown");
+  const asA = await release(repo.root, { CODEX_THREAD_ID: "thread-a" }, [], "failed");
   assert.equal(asA.json?.released, true, asA.stdout + asA.stderr);
   const released = (await leaseEvents(repo)).at(-1).payload;
   assert.equal(released.op, "RELEASED");

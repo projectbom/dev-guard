@@ -239,7 +239,7 @@ test("code-state isolation: main's checks never bind to or replace a worktree ta
   assert.equal(inMain.code, 1);
   assert.match(inMain.stderr, /UNBOUND — ran in the project's main working tree, but the open task works in linked worktree \.local\/web-a\/source/);
   // MCP from main: the same rule.
-  const viaMcp = await mcp(repo, repo.root, "record_validation_result", { kind: "TEST", status: "FAIL", name: "value", command: "node --test test/value.test.js", exitCode: 1 });
+  const viaMcp = await mcp(repo, repo.root, "record_validation_result", { workingDirectory: ".", kind: "TEST", status: "FAIL", name: "value", command: "node --test test/value.test.js", exitCode: 1 });
   assert.equal(viaMcp.json.recorded.taskBinding, "UNBOUND");
 
   const bound = (await validationsOf(repo, taskId)).filter((entry) => entry.binding !== "UNBOUND");
@@ -370,7 +370,7 @@ test("MCP in a linked worktree uses the same rules: same task identity, worktree
   const viaCli = await resolveExecutionContext(linked);
   assert.equal(runtime.currentTask.execution.key, viaCli.execution.key, "MCP and the shell adapter resolve one identity");
   await writeFile(join(linked, "src", "app.ts"), "export const value = 2;\n");
-  const recorded = await mcp(repo, linked, "record_validation_result", { kind: "TEST", status: "PASS", name: "value", command: "node --test test/value.test.js", exitCode: 0 });
+  const recorded = await mcp(repo, linked, "record_validation_result", { workingDirectory: linked, kind: "TEST", status: "PASS", name: "value", command: "node --test test/value.test.js", exitCode: 0 });
   assert.equal(recorded.json.recorded.taskBinding, "BOUND");
   assert.equal(recorded.json.recorded.worktree, viaCli.execution.key);
   const event = ofType(await events(repo), "VALIDATION_RECORDED").at(-1);

@@ -46,6 +46,7 @@ import { CODE_INDEX_LIMITS, codeIndexTier, enforceCodeIndexPolicy, resolveCodeIn
 import { rankShallowCandidates } from "./shallow-index.js";
 import { detectLegacyGlobalInstructions, legacyInstructionWarnings } from "./instruction-authority.js";
 import { isPersistentWriteError, noteWriteFailure, noteWriteSuccess } from "./write-health.js";
+import { resolveRunPlace, type RunPlace, type ValidationAttribution } from "./run-place.js";
 import { commandKey, matchReportedValidation, observeCommands, type ObservedCommand, type ValidationMatch, type Verification } from "./observed-commands.js";
 import {
   appendProjectEvents,
@@ -242,6 +243,8 @@ export interface QAExecutionResult {
   bindingScope?: "completed-task";
   /** Why a check recorded while a task was open is UNBOUND (another working tree, or another task). */
   bindingNote?: string;
+  /** Whose code the check ran on, and how that is known (run-place.ts). */
+  attribution?: ValidationAttribution;
   /** The linked worktree the check ran in (Git Observer key); absent = main working tree. */
   worktree?: string;
   /**
@@ -272,6 +275,8 @@ export interface RecordValidationEvidenceInput {
   /** The linked worktree the check ran in (see ValidationRecordContext). */
   execution?: ExecutionWorktree;
   taskId?: string;
+  workingDirectory?: string;
+  executionDeclared?: boolean;
 }
 
 export interface SetupStatus {
@@ -1119,7 +1124,7 @@ async function gatherTaskChangeState(root: string, runtime: RuntimeState, code: 
 }
 
 /** The ledger form of an execution worktree (no absolute path). */
-function executionRecord(execution: ExecutionWorktree, head?: { gitHead?: string }): ExecutionRecord {
+function executionRecord(execution: Pick<ExecutionWorktree, "key" | "path" | "head" | "branch" | "detached">, head?: { gitHead?: string }): ExecutionRecord {
   return {
     worktree: execution.key,
     path: execution.path,
@@ -1162,6 +1167,10 @@ async function isCompletedTaskFollowUp(root: string, runtime: RuntimeState, call
 export interface ValidationRecordContext {
   execution?: ExecutionWorktree;
   taskId?: string;
+  /** The directory the caller says the check ran in: any directory, an independent clone included. */
+  workingDirectory?: string;
+  /** The caller named `execution` itself (it was not inherited from the task). */
+  executionDeclared?: boolean;
 }
 
 /**
@@ -1205,8 +1214,28 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   // that task). Otherwise it checked other code — or another agent's task
   // replaced the caller's — and it stays UNBOUND: it never stands in for
   // the open task's result.
-  const execution = context.execution;
-  const otherTree = hasActiveTask && !sameExecution(current.currentTask?.execution, execution);
+  // DevGuard ran its own checks itself; any other report is placed by what the agent's transcript shows.
+  const observedRun = result.source === "self-check" || result.source === "devguard-run";
+  const observed = observedRun ? undefined : await observedForRecord(root, current, caller);
+  const place = observedRun ? undefined : await resolveRunPlace({
+    root,
+    command: result.command,
+    observed,
+    ...(context.execution ? { execution: context.execution } : {}),
+    ...(context.workingDirectory?.trim() ? { declaredDir: context.workingDirectory.trim() } : {}),
+    declared: Boolean(context.executionDeclared && context.execution),
+    ...lastRecordOf(current, result.command)
+  });
+  /** Not a tree of this project, or not known which: recorded, and counted for none. */
+  const outside = place && (place.attribution.tree === "INDEPENDENT" || place.attribution.tree === "UNKNOWN") ? place : undefined;
+  /**
+   * A PASS whose place was only assumed proves nothing about this tree: it is
+   * recorded and never counted, and never replaces a result that was. A
+   * reported failure still counts — taking it for real is the safe reading.
+   */
+  const assumedPass = Boolean(place && !outside && place.attribution.basis === "ASSUMED" && result.status === "PASS");
+  const execution = place ? place.execution : context.execution;
+  const otherTree = hasActiveTask && !outside && !sameExecution(current.currentTask?.execution, execution);
   const otherTask = hasActiveTask && context.taskId !== undefined && context.taskId !== current.sessionId;
   // An observed caller thread that is not the open task's observed owner
   // ran this check for other work (e.g. a second Codex thread in the same
@@ -1214,13 +1243,13 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   const callerOwner = caller ? toOwner(caller) : undefined;
   const taskOwner = current.currentTask?.owner;
   const foreignThread = hasActiveTask && !otherTask && Boolean(callerOwner && taskOwner && (callerOwner.provider !== taskOwner.provider || callerOwner.threadIdHash !== taskOwner.threadIdHash));
-  const crossBound = otherTree || otherTask || foreignThread;
-  const followUpOfCompletedTask = !hasActiveTask && !result.taskBinding && (context.taskId === undefined || context.taskId === current.sessionId) && (await isCompletedTaskFollowUp(root, current, caller, execution));
-  const { gitHead, codeStateHash } = await resolveCurrentCodeState(execution?.absPath ?? root);
+  const crossBound = Boolean(outside) || otherTree || otherTask || foreignThread;
+  const followUpOfCompletedTask = !outside && !assumedPass && !hasActiveTask && !result.taskBinding && (context.taskId === undefined || context.taskId === current.sessionId) && (await isCompletedTaskFollowUp(root, current, caller, execution));
+  const { gitHead, codeStateHash } = outside && !outside.independent ? { gitHead: "", codeStateHash: undefined } : await resolveCurrentCodeState(outside?.independent?.absPath ?? execution?.absPath ?? root);
   // Verified Project State: provenance from the agent's own transcript and
   // the files that support this check (see recordValidationFacts).
   await ensureProjectLedger(root, current).catch(() => undefined);
-  const facts = await recordValidationFacts(root, current, result, caller, codeStateHash, followUpOfCompletedTask, execution).catch(() => undefined);
+  const facts = await recordValidationFacts(root, current, result, caller, codeStateHash, followUpOfCompletedTask, observed, execution, outside).catch(() => undefined);
   const privacy = projectPrivacyOptions(root);
   const stamped: QAExecutionResult = {
     ...result,
@@ -1228,15 +1257,20 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
     ...(result.reason ? { reason: redactSensitive(result.reason, privacy) } : {}),
     ...(result.command ? { command: redactSensitive(result.command, privacy) } : {}),
     sessionId: result.sessionId ?? sessionId,
-    taskBinding: result.taskBinding ?? ((hasActiveTask && !crossBound) || followUpOfCompletedTask ? "BOUND" : "UNBOUND"),
-    ...(otherTree
+    ...(place ? { attribution: place.attribution } : {}),
+    taskBinding: outside || assumedPass ? "UNBOUND" : result.taskBinding ?? ((hasActiveTask && !crossBound) || followUpOfCompletedTask ? "BOUND" : "UNBOUND"),
+    ...(outside
+      ? { bindingNote: outside.independent ? `ran in the independent clone ${outside.independent.path}: it says nothing about this project's working trees` : `where it ran is not known — ${outside.attribution.note}` }
+      : otherTree
       ? { bindingNote: `ran in ${executionLabel(execution)}, but the open task works in ${executionLabel(current.currentTask?.execution)}` }
       : otherTask
         ? { bindingNote: `recorded for task ${context.taskId}, but the open task is ${current.sessionId}` }
         : foreignThread
           ? { bindingNote: `recorded by another agent thread than the one that owns the open task ${current.sessionId}` }
-          : {}),
-    ...(execution ? { worktree: execution.key } : {}),
+          : assumedPass
+            ? { bindingNote: "not confirmed: this check was not seen running, so which code it ran on is an assumption. Pass workingDirectory (the directory it ran in) and the exact command, and record it again" }
+            : {}),
+    ...(execution ? { worktree: execution.key } : outside?.independent ? { worktree: outside.independent.key } : {}),
     ...(followUpOfCompletedTask ? { bindingScope: "completed-task" as const } : {}),
     gitHead: result.gitHead ?? (gitHead || undefined),
     codeStateHash: result.codeStateHash ?? codeStateHash,
@@ -1253,7 +1287,7 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   // what's already stored for this identity.
   // A linked worktree's run is stored apart: it never replaces the main
   // tree's (or another worktree's) result for the same check.
-  const key = `${validationIdentityKey(resolveValidationKind(stamped), stamped.name)}${execution ? `@${execution.key}` : ""}`;
+  const key = `${validationIdentityKey(resolveValidationKind(stamped), stamped.name)}${assumedPass ? "@assumed" : execution ? `@${execution.key}` : outside ? `@${outside.independent?.key ?? "unattributed"}` : ""}`;
   const existing = current.qaResults?.[key];
   const shouldReplace = !existing || Date.parse(stamped.completedAt) >= Date.parse(existing.completedAt);
   const qaResults = boundQaResults(shouldReplace ? { ...(current.qaResults ?? {}), [key]: stamped } : current.qaResults ?? {}, stamped.sessionId);
@@ -1293,11 +1327,14 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
         scope: facts.scope,
         ...(bound(stamped.summary, STATE_LIMITS.summary) ? { summary: bound(stamped.summary, STATE_LIMITS.summary) } : {}),
         binding: stamped.taskBinding === "UNBOUND" ? "UNBOUND" : stamped.bindingScope === "completed-task" ? "COMPLETED_TASK" : "BOUND",
-        ...(execution ? { execution: executionRecord(execution, { gitHead }) } : {}),
+        ...(execution ? { execution: executionRecord(execution, { gitHead }) } : outside?.independent ? { execution: executionRecord(outside.independent, { gitHead }) } : {}),
+        ...(place ? { attribution: place.attribution } : {}),
         completedAt: stamped.completedAt
       }
     }]).catch(() => undefined);
-    await computeProjectState(root, execution
+    await computeProjectState(root, outside
+      ? { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), openTask: openTaskForProjection(root, onDisk) }
+      : execution
       ? { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [execution.key]: codeStateHash }, openTask: openTaskForProjection(root, onDisk) }
       : { codeStateHash, openTask: openTaskForProjection(root, onDisk) }).catch(() => undefined);
   }
@@ -1331,7 +1368,9 @@ async function recordValidationFacts(
   caller: ObservedThreadIdentity | undefined,
   codeStateHash: string | undefined,
   followUpOfCompletedTask: boolean,
-  execution?: ExecutionWorktree
+  observed: ObservedCommand[] | undefined,
+  execution?: ExecutionWorktree,
+  outside?: RunPlace
 ): Promise<{ match: ValidationMatch; scope: Awaited<ReturnType<typeof computeValidationScope>> }> {
   const baseline = runtime.currentTask ? undefined : (await readProjectState(root)).postCompletionBaseline;
   let match: ValidationMatch;
@@ -1341,22 +1380,36 @@ async function recordValidationFacts(
       ? { provenance: "OBSERVED", verification: "MATCHED", observed: { key: commandKey(result.command), exitCode: result.exitCode, at: result.completedAt } }
       : { provenance: "OBSERVED", verification: "MATCHED" };
   } else {
-    const since = runtime.currentTask?.createdAt ?? (await taskStartedAt(root, runtime.sessionId)) ?? new Date(Date.now() - 6 * 3_600_000).toISOString();
-    const observed = await observeCommands({
-      root,
-      sinceIso: since,
-      caller,
-      ownerThreadHash: runtime.currentTask?.owner?.threadIdHash ?? baseline?.ownerThreadHash,
-      ownerProvider: runtime.currentTask?.owner?.provider
-    }).catch(() => undefined);
     match = matchReportedValidation({ command: result.command, status: result.status, exitCode: result.exitCode }, observed);
   }
+  // Another repository's code, or nobody knows whose: never this project's files.
+  if (outside) return { match, scope: { mode: "WORKTREE", ...(outside.independent ? { ...(codeStateHash ? { codeStateHash } : {}), worktree: outside.independent.key, worktreePath: outside.independent.path } : {}) } };
   // A check run in a linked worktree is bound to that worktree's whole code
   // state: its files are not the project root's, so no file-level scope.
   if (execution) return { match, scope: { mode: "WORKTREE", ...(codeStateHash ? { codeStateHash } : {}), worktree: execution.key, worktreePath: execution.path } };
   const taskOwnedFiles = await taskOwnedFilesNow(root, runtime, followUpOfCompletedTask ? baseline : undefined);
   const scope = await computeValidationScope(root, { command: result.command, taskOwnedFiles, codeStateHash, gitAvailable: await gitAvailable(root) });
   return { match, scope };
+}
+
+/** What the reporting thread ran since the task began (undefined: no transcript to read). */
+async function observedForRecord(root: string, runtime: RuntimeState, caller: ObservedThreadIdentity | undefined): Promise<ObservedCommand[] | undefined> {
+  const baseline = runtime.currentTask ? undefined : (await readProjectState(root)).postCompletionBaseline;
+  const since = runtime.currentTask?.createdAt ?? (await taskStartedAt(root, runtime.sessionId)) ?? new Date(Date.now() - 6 * 3_600_000).toISOString();
+  return observeCommands({
+    root,
+    sinceIso: since,
+    caller,
+    ownerThreadHash: runtime.currentTask?.owner?.threadIdHash ?? baseline?.ownerThreadHash,
+    ownerProvider: runtime.currentTask?.owner?.provider
+  }).catch(() => undefined);
+}
+
+/** When this task last recorded the same command: runs up to then have their record. */
+function lastRecordOf(runtime: RuntimeState, command: string): { recordedUntil?: string } {
+  if (!command) return {};
+  const at = Object.values(runtime.qaResults ?? {}).filter((entry) => entry.sessionId === runtime.sessionId && entry.command === command).map((entry) => entry.completedAt).sort().at(-1);
+  return at ? { recordedUntil: at } : {};
 }
 
 /** The open task for the projection's "touched after the check" rule (undefined when no task is open). */
@@ -1608,7 +1661,7 @@ export async function recordTaskOutcome(input: RecordTaskOutcomeInput): Promise<
     provenance: "AGENT_REPORTED",
     payload: { status: input.status, ...(reason ? { reason } : {}), ...(blockedOn ? { blockedOn } : {}), ...(nextIntent ? { nextIntent } : {}), ...(supersedes.length ? { supersedes } : {}), ...(resolves.length ? { resolves } : {}) }
   }]);
-  const view = await refreshVerifiedState(input.root, runtime);
+  const view = await refreshVerifiedState(input.root, runtime, taskId);
   return { taskId, eventId: event.eventId, status: input.status, provenance: "AGENT_REPORTED", state: compactVerifiedState(view), ...(unknownReferences.length ? { unknownReferences } : {}) };
 }
 
@@ -1673,6 +1726,10 @@ export interface RecordUserDecisionInput {
   parks?: string[];
   /** True only when `decision` is the user's exact words. */
   verbatim?: boolean;
+  /** The task it was said in; absent = the calling thread's own task. */
+  taskId?: string;
+  /** Observed calling thread: a decision belongs to the task of the thread it was said in. */
+  caller?: ObservedThreadIdentity;
 }
 
 /** `blk_…` references that name no known blocker (other kinds of reference are checked where they apply). */
@@ -1692,8 +1749,18 @@ export async function recordUserDecision(input: RecordUserDecisionInput): Promis
   const scope = input.scope ?? "LINEAGE";
   if (!DECISION_SCOPES.includes(scope)) throw new Error(`scope must be one of: ${DECISION_SCOPES.join(", ")}`);
   const runtime = await readRuntimeState(input.root);
-  const taskId = runtime.sessionId;
+  const lane = input.taskId
+    ? input.taskId !== runtime.sessionId ? await readParallelTask(input.root, input.taskId) : undefined
+    : await parallelTaskForRecord(input.root, runtime, undefined, input.caller);
+  if (input.taskId && input.taskId !== runtime.sessionId && !lane) throw new Error(`No open DevGuard task ${input.taskId} to attach a decision to.`);
+  const taskId = lane?.sessionId ?? runtime.sessionId;
   if (!taskId) throw new Error("No DevGuard task to attach a decision to: call prepare_task_context first.");
+  // What the user said in one thread is never written down as another thread's task's decision.
+  const caller = input.caller ? toOwner(input.caller) : undefined;
+  const owner = lane || input.taskId ? undefined : runtime.currentTask?.owner;
+  if (scope !== "PROJECT" && caller && owner && (caller.provider !== owner.provider || caller.threadIdHash !== owner.threadIdHash)) {
+    throw new Error(`The open task ${taskId} belongs to another agent thread, so this decision was not recorded for it. Call prepare_task_context for this thread's own work first (or record it with scope PROJECT if it holds for the whole project).`);
+  }
   await ensureProjectLedger(input.root, runtime);
   const folded = foldEvents(await readProjectEvents(input.root));
   const decisionId = `dec_${newEventId().slice(3, 13)}`;
@@ -1707,7 +1774,7 @@ export async function recordUserDecision(input: RecordUserDecisionInput): Promis
     provenance: "USER_DECISION",
     payload: { decisionId, decision, scope, ...(supersedes.length ? { supersedes } : {}), ...(parks.length ? { parks } : {}), ...(input.verbatim ? { verbatim: true } : {}) }
   }]);
-  const view = await refreshVerifiedState(input.root, runtime);
+  const view = await refreshVerifiedState(input.root, runtime, taskId);
   return { taskId, eventId: event.eventId, decisionId, scope, provenance: "USER_DECISION", state: compactVerifiedState(view), ...(unknownReferences.length ? { unknownReferences } : {}) };
 }
 
@@ -1717,8 +1784,8 @@ export async function recordUserDecision(input: RecordUserDecisionInput): Promis
  * SAME view so all surfaces agree immediately. With a task open, its `done`
  * regenerates them.
  */
-async function refreshVerifiedState(root: string, runtime: RuntimeState): Promise<ProjectStateView | undefined> {
-  const view = await computeProjectState(root, { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), openTask: openTaskForProjection(root, runtime) }).catch(() => undefined);
+async function refreshVerifiedState(root: string, runtime: RuntimeState, focusTaskId?: string): Promise<ProjectStateView | undefined> {
+  const view = await computeProjectState(root, { ...(focusTaskId ? { focusTaskId } : {}), resolveCodeStateHash: () => computeWorkingTreeContentHash(root), openTask: openTaskForProjection(root, runtime) }).catch(() => undefined);
   if (!view || runtime.currentTask) return view;
   const report = await readJsonFile<QualityReport | null>(fromRoot(root, devguardPaths.qualityReportState), null);
   if (report) {
@@ -1768,7 +1835,7 @@ export async function recordValidationEvidence(input: RecordValidationEvidenceIn
     source: input.source ?? "external",
     exitCode: input.exitCode
   };
-  return recordQAExecutionResult(input.root, result, input.caller, { execution: input.execution, taskId: input.taskId });
+  return recordQAExecutionResult(input.root, result, input.caller, { execution: input.execution, taskId: input.taskId, workingDirectory: input.workingDirectory, executionDeclared: input.executionDeclared });
 }
 
 function resolveValidationKind(result: QAExecutionResult): ValidationEvidenceKind {
@@ -1809,7 +1876,9 @@ function normalizeQaResults(qaResults: Record<string, QAExecutionResult> | undef
   for (const [legacyKey, entry] of Object.entries(qaResults)) {
     if (!entry || typeof entry !== "object" || typeof entry.completedAt !== "string") continue;
     const name = typeof entry.name === "string" && entry.name ? entry.name : legacyKey;
-    const key = validationIdentityKey(resolveValidationKind(entry), name);
+    // A result from another tree is stored beside the project's own (`…@<tree>`): keep it apart.
+    const identity = validationIdentityKey(resolveValidationKind(entry), name);
+    const key = legacyKey.startsWith(`${identity}@`) ? legacyKey : identity;
     const existing = normalized[key];
     if (!existing || Date.parse(entry.completedAt) >= Date.parse(existing.completedAt)) {
       normalized[key] = { ...entry, name };
@@ -1888,7 +1957,7 @@ function partitionQaResultsByFreshness(
     // Legacy evidence recorded before taskBinding existed has no signal
     // either way; treated as UNBOUND (never assumed current) rather than
     // crashing or silently defaulting to BOUND.
-    const projected = lifecycle?.get(`${key}@${entry.completedAt}`);
+    const projected = lifecycle?.get(`${validationIdentityKey(resolveValidationKind(entry), entry.name)}@${entry.completedAt}`);
     if (entry.taskBinding === "UNBOUND" || !entry.taskBinding) {
       unbound[key] = entry;
     } else if (entry.verification === "MISMATCH") {
@@ -2573,8 +2642,8 @@ export async function processDoneEvent(root: string, options: { completionSource
     await recordTaskClosed(root, runtime.currentTask, runtime.sessionId, taskScopedChangedFiles ?? [], carriedOverChangedFiles ?? [], codeRoot).catch(() => undefined);
   }
   const verifiedState = await computeProjectState(root, taskExecution
-    ? { resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [taskExecution.key]: codeStateHash } }
-    : { codeStateHash }).catch(() => undefined);
+    ? { focusTaskId: runtime.sessionId, resolveCodeStateHash: () => computeWorkingTreeContentHash(root), worktreeCodeStates: { [taskExecution.key]: codeStateHash } }
+    : { focusTaskId: runtime.sessionId, codeStateHash }).catch(() => undefined);
   perfMark("done:verifiedState-computed");
   const { fresh: freshQaResults, stale: staleQaResults, unbound: unboundQaResults } = partitionQaResultsByFreshness(runtime.qaResults, currentGitState, validationLifecycleIndex(verifiedState));
   const diffStat = code.codeRoot ? await getGitDiffStat(code.codeRoot).catch(() => "git diff stat unavailable") : "git diff stat unavailable";
@@ -2682,7 +2751,7 @@ export async function processDoneEvent(root: string, options: { completionSource
   // misattributed to whatever task/goal ends up displayed. That specific
   // combination is exactly the reported failure mode (unrelated evidence
   // blended into a stale task's report), not "done was called twice".
-  const hasFreshUnboundEvidence = Object.values(unboundQaResults).some((entry) => isEvidenceFresh(entry, currentGitState));
+  const hasFreshUnboundEvidence = Object.values(unboundQaResults).some((entry) => entry.attribution?.basis !== "ASSUMED" && isEvidenceFresh(entry, currentGitState));
   const stateIntegrity: "CONSISTENT" | "TASK_CHANGE_MISMATCH" =
     resolvedGoal.codeStateMismatch && hasFreshUnboundEvidence ? "TASK_CHANGE_MISMATCH" : "CONSISTENT";
   const unboundEvidenceCount = Object.keys(unboundQaResults).length;

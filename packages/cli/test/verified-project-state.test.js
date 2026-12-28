@@ -178,16 +178,16 @@ test("record_validation_result: OBSERVED when the transcript shows the command a
   await prepareTaskContext({ root, task: "Fix src/own.ts and its test", caller: caller(sid) });
   await appendFile(join(root, "src/own.ts"), "export const more = 2;\n");
   await transcript.add("node --test test/own.test.js", 0);
-  const passed = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "own", command: "node --test test/own.test.js", exitCode: 0, source: "mcp-agent", caller: caller(sid) });
+  const passed = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "own", command: "node --test test/own.test.js", exitCode: 0, source: "mcp-agent", caller: caller(sid) });
   assert.equal(passed.provenance, "OBSERVED");
   assert.equal(passed.verification, "MATCHED");
 
   await transcript.add("node --test test/other.test.js", 1);
-  const lied = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "other", command: "node --test test/other.test.js", exitCode: 0, source: "mcp-agent", caller: caller(sid) });
+  const lied = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "other", command: "node --test test/other.test.js", exitCode: 0, source: "mcp-agent", caller: caller(sid) });
   assert.equal(lied.provenance, "AGENT_REPORTED");
   assert.equal(lied.verification, "MISMATCH");
 
-  const unseen = await recordValidationEvidence({ root, kind: "MANUAL_QA", status: "PASS", name: "browser", command: "opened the page", source: "mcp-agent", caller: caller(sid) });
+  const unseen = await recordValidationEvidence({ root, workingDirectory: ".", kind: "MANUAL_QA", status: "PASS", name: "browser", command: "opened the page", source: "mcp-agent", caller: caller(sid) });
   assert.equal(unseen.provenance, "AGENT_REPORTED");
   assert.equal(unseen.verification, "UNVERIFIED");
 
@@ -225,7 +225,7 @@ test("a check goes STALE when its own open task edits another file after it", as
   const root = await makeRepo({ carried: 20 });
   await prepareTaskContext({ root, task: "Fix src/own.ts" });
   await appendFile(join(root, "src/own.ts"), "export const a = 1;\n");
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "suite", command: "pnpm test", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "suite", command: "pnpm test", source: "cli" });
   let view = (await prepareTaskContext({ root, task: "Fix src/own.ts", continueCurrentTask: true })).verifiedState;
   assert.equal(view.validations.counts.current, 1);
   await writeFile(join(root, "src/extra.ts"), "export const extra = 1;\n");
@@ -243,9 +243,9 @@ test("STOPPED/BLOCKED outcomes, user decisions and supersession flow through eve
   const first = await recordUserDecision({ root, decision: "Do not deploy to production." });
   await appendFile(join(root, "src/own.ts"), "export const gate = true;\n");
   await transcript.add("node --test test/own.test.js", 0);
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "gate-unit", command: "node --test test/own.test.js", source: "mcp-agent", caller: caller(sid) });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "gate-unit", command: "node --test test/own.test.js", source: "mcp-agent", caller: caller(sid) });
   await transcript.add("node src/own.ts", 3);
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", status: "FAIL", name: "rollout", command: "node src/own.ts", exitCode: 3, source: "mcp-agent", caller: caller(sid) });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", status: "FAIL", name: "rollout", command: "node src/own.ts", exitCode: 3, source: "mcp-agent", caller: caller(sid) });
   const stopped = await recordTaskOutcome({ root, status: "STOPPED", reason: "Safety gate detected baseline drift and stopped before mutation.", blockedOn: "a fresh baseline snapshot", nextIntent: "Capture a fresh baseline, then re-run the gated rollout." });
   assert.equal(stopped.state.outcome.startsWith("STOPPED"), true);
   await processDoneEvent(root, { completionSource: "cli-done" });
@@ -283,7 +283,7 @@ test("STOPPED/BLOCKED outcomes, user decisions and supersession flow through eve
   assert.deepEqual(second.state.decisions, [`${second.decisionId}: Deployment is now approved for this task. [relayed by agent, lineage]`]);
   // Continuation succeeds → the old STOP is superseded and no longer the next action.
   await transcript2.add("node src/own.ts", 0);
-  const rerun = await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", status: "PASS", name: "rollout", command: "node src/own.ts", source: "mcp-agent", caller: caller(sid2) });
+  const rerun = await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", status: "PASS", name: "rollout", command: "node src/own.ts", source: "mcp-agent", caller: caller(sid2) });
   assert.equal(rerun.provenance, "OBSERVED");
   const passed = await recordTaskOutcome({ root, status: "PASS", reason: "Rollout completed after a fresh baseline." });
   assert.equal(passed.state.outcome, "PASS — Rollout completed after a fresh baseline.");

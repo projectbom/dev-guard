@@ -70,7 +70,7 @@ test("Test A: BUILD PASS recorded at HEAD A becomes stale after an uncommitted e
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
 
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
 
   // No commit at all — HEAD stays the same, only the working tree changes.
   await writeFile(join(root, "README.md"), "# sample\nEdited after the build was verified, without committing.\n");
@@ -87,7 +87,7 @@ test("Test B (control): BUILD PASS remains fresh when the working tree does not 
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Verify the build." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   await processDoneEvent(root);
   const quality = await readQuality(root);
   assert.match(quality, /Build\s*\|\s*✅ PASS/);
@@ -98,7 +98,7 @@ test("Test B (control): BUILD PASS remains fresh when the working tree does not 
 test("Test C: a staged (but uncommitted) change invalidates previously recorded evidence", async () => {
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
 
   await writeFile(join(root, "README.md"), "# sample\nStaged edit after the build was verified.\n");
   await git(root, ["add", "README.md"]);
@@ -115,7 +115,7 @@ test("Test D: a new untracked source file invalidates evidence, but ignored gene
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Verify the build." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
 
   // Generated/ignored noise must not move the fingerprint.
   await mkdir(join(root, ".turbo"), { recursive: true });
@@ -264,8 +264,8 @@ test("Test I: BUILD/frontend-build and BUILD/backend-build are independent valid
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Fix the frontend and backend build." });
-  await recordValidationEvidence({ root, kind: "BUILD", name: "frontend-build", status: "FAIL", reason: "type error" });
-  await recordValidationEvidence({ root, kind: "BUILD", name: "backend-build", status: "PASS" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", name: "frontend-build", status: "FAIL", reason: "type error" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", name: "backend-build", status: "PASS" });
 
   await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -289,7 +289,7 @@ test("Test J: within the same BUILD/frontend-build identity, the latest-by-times
     startedAt: "2026-01-01T10:00:00.000Z",
     completedAt: "2026-01-01T10:00:00.000Z",
     durationMs: 1000
-  });
+  }, undefined, { workingDirectory: "." });
   // Inserted second, but chronologically EARLIER (completedAt) — must not
   // clobber the later result recorded above.
   await recordQAExecutionResult(root, {
@@ -301,7 +301,7 @@ test("Test J: within the same BUILD/frontend-build identity, the latest-by-times
     completedAt: "2026-01-01T09:00:00.000Z",
     durationMs: 1000,
     reason: "flaky failure from an earlier attempt"
-  });
+  }, undefined, { workingDirectory: "." });
 
   await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -358,7 +358,7 @@ test("Compatibility: a non-git project does not crash and falls back to session-
   await writeFile(join(root, "package.json"), JSON.stringify({ name: "nogit", scripts: { build: "true" } }, null, 2));
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Verify the build." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
   await processDoneEvent(root);
   const quality = await readQuality(root);
   assert.match(quality, /Build\s*\|\s*✅ PASS/);

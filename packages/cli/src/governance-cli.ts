@@ -150,7 +150,8 @@ export function assertPolicyChangeAllowed(env: NodeJS.ProcessEnv): void {
 
 /**
  * `dev-guard lease list [--json]` | `dev-guard lease release <resource> --effect succeeded|failed|unknown [--note <text>]`.
- * A lease whose holder is gone (ORPHANED) is never released on time alone:
+ * A lease whose holder is gone (ORPHANED), or whose change is not known to have
+ * ended (PENDING), is never released on time alone:
  * a person checks the target and releases it here, saying what the effect
  * was; an agent shell may release only a lease its own task holds.
  */
@@ -163,7 +164,7 @@ export function assertPolicyChangeAllowed(env: NodeJS.ProcessEnv): void {
  * another tree's or lane's task, a closed task, a task with no recorded owner,
  * a shell with no observable thread — is not the agent's own.
  */
-async function agentOwnsLeaseTask(root: string, leaseTaskId: string | undefined): Promise<{ own: boolean; why: string }> {
+export async function agentOwnsLeaseTask(root: string, leaseTaskId: string | undefined): Promise<{ own: boolean; why: string }> {
   if (!leaseTaskId) return { own: false, why: "the lease names no task" };
   const context = await resolveExecutionContext(resolve(root)).catch(() => undefined);
   if (!context) return { own: false, why: "this shell is not inside the project" };
@@ -202,7 +203,8 @@ export async function runLease(root: string, args: string[]): Promise<void> {
       for (const lease of leases) {
         console.log(`${lease.resource}  ${lease.status}  since ${lease.acquiredAt}${lease.taskId ? `  task ${lease.taskId}` : ""}`);
         console.log(`  ${lease.command}  [${lease.path}, pid ${lease.holderPid}@${lease.host}]`);
-        if (lease.status === "ORPHANED") console.log(`  → check the target, then: dev-guard lease release ${lease.resource} --effect succeeded|failed|unknown`);
+        for (const run of lease.runs ?? []) if (run.state === "PENDING") console.log(`  ended, but not known to have finished: ${run.command}\n    ${run.because ?? ""}${run.requests?.length ? ` — settle with: dev-guard external record --settles ${run.requests.join(" / ")} …` : ""}`);
+        if (lease.status !== "HELD") console.log(`  → check the target, then: dev-guard lease release ${lease.resource} --effect succeeded|failed|unknown`);
       }
       return;
     }
@@ -231,10 +233,16 @@ export async function runLease(root: string, args: string[]): Promise<void> {
         process.exitCode = 3;
         return;
       }
+      // An agent may say how its own change ended after checking it; giving the protection up without knowing is the user's call.
+      if (markers.length && effectText === "UNKNOWN") {
+        process.stdout.write(`${JSON.stringify({ ok: false, refused: "effect_unknown", error: `Refused: ${resource} is protected because it is not known how the change ended. Check the target and release it with --effect succeeded or failed, or ask the user to release it in their own terminal.` })}\n`);
+        process.exitCode = 3;
+        return;
+      }
       if (leaseStatus(lease) === "HELD" && !ownTask && !rest.includes("--force")) {
         throw new Error(`${resource} is still HELD by a live process (pid ${lease.holderPid}). Wait for it, or pass --force after confirming that run is not changing the target.`);
       }
-      const released = await releaseLease(project, resource, { reason: "MANUAL", effect: effectText as "SUCCEEDED" | "FAILED" | "UNKNOWN", ...(value("--note") ? { note: value("--note")! } : {}), ...(ownTask && lease.taskId ? { taskId: lease.taskId } : {}) });
+      const released = await releaseLease(project, resource, { effect: effectText as "SUCCEEDED" | "FAILED" | "UNKNOWN", ...(value("--note") ? { note: value("--note")! } : {}), ...(ownTask && lease.taskId ? { taskId: lease.taskId } : {}) });
       process.stdout.write(`${JSON.stringify({ ok: true, released: Boolean(released), resource, effect: effectText })}\n`);
       return;
     }

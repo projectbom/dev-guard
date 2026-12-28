@@ -16,7 +16,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PLUGIN_VERSION = "0.17.0-rc.0";
+const PLUGIN_VERSION = "0.17.1-rc.0";
 const PLUGIN_PROTOCOL = 1;
 // The first CLI release with `mcp --workspace` and `hook plugin-stop`.
 const MIN_CLI_VERSION = "0.17.0-rc.0";

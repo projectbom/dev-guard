@@ -225,10 +225,10 @@ test("two Codex threads: the displaced thread's task is parked; its Stop hook cl
 
   // X's MCP check binds to X's lane; a check from an unrelated thread binds to nothing.
   const base = { kind: "TEST", status: "PASS", name: "unit", command: "pnpm test", startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), source: "mcp-agent" };
-  const recordedX = await recordQAExecutionResult(repo.root, base, codex("thread-x"));
+  const recordedX = await recordQAExecutionResult(repo.root, base, codex("thread-x"), { workingDirectory: "." });
   assert.equal(recordedX.sessionId, x.taskId);
   assert.equal(recordedX.taskBinding, "BOUND");
-  const stranger = await recordQAExecutionResult(repo.root, { ...base, name: "lint", kind: "LINT" }, codex("thread-z"));
+  const stranger = await recordQAExecutionResult(repo.root, { ...base, name: "lint", kind: "LINT" }, codex("thread-z"), { workingDirectory: "." });
   assert.equal(stranger.taskBinding, "UNBOUND");
   assert.match(stranger.bindingNote, /another agent thread/);
 

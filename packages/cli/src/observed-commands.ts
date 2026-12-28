@@ -21,6 +21,8 @@ import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { returnsBeforeDone } from "./external-state.js";
+import { joinsOf, parseShell } from "./policy.js";
 import { hashThreadId, type ObservedThreadIdentity } from "./thread-ownership.js";
 
 export interface ObservedCommand {
@@ -50,6 +52,12 @@ export interface ObservedCommand {
   cwd?: string;
   /** Other directories the command itself names (`cd X`, `pushd X`, `git -C X`), resolved against `cwd` (bounded). */
   dirs?: string[];
+  /**
+   * Where each step ran, for a command that changes directory itself
+   * (normalized step → absolute directory, null = only known at run time).
+   * Absent: every step ran in `cwd`.
+   */
+  stepDirs?: Record<string, string | null>;
 }
 
 export type Verification = "MATCHED" | "MISMATCH" | "UNVERIFIED" | "AMBIGUOUS";
@@ -59,7 +67,7 @@ export interface ValidationMatch {
   provenance: CommandProvenance;
   verification: Verification;
   /** Why it is UNVERIFIED/MISMATCH — a short code, see matchReportedValidation. */
-  note?: "no-command" | "transcript-unavailable" | "not-observed" | "exit-inconclusive" | "status-disagrees" | "exit-code-disagrees" | "unknown-reported" | "fail-judged-from-output" | "later-run-inconclusive" | "runs-conflict";
+  note?: "no-command" | "transcript-unavailable" | "not-observed" | "exit-inconclusive" | "status-disagrees" | "exit-code-disagrees" | "unknown-reported" | "fail-judged-from-output" | "later-run-inconclusive" | "runs-conflict" | "request-only";
   observed?: { key: string; exitCode?: number; at: string };
 }
 
@@ -248,6 +256,8 @@ export function matchReportedValidation(
       : { provenance: "AGENT_REPORTED", verification: "MISMATCH", note: "exit-code-disagrees", observed: latest.ref };
   }
   if (reported.status === "UNKNOWN") return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "unknown-reported", observed: latest.ref };
+  // Exit 0 of a request that is not waited for (`--async`) is its acceptance, not its result.
+  if (reported.status === "PASS" && exitCode === 0 && wanted.steps.some(isRequestOnly)) return { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "request-only", observed: latest.ref };
   if ((reported.status === "PASS") === (exitCode === 0)) return { provenance: "OBSERVED", verification: "MATCHED", observed: latest.ref };
   if (reported.status === "FAIL") {
     return earlierFailureAgrees
@@ -255,6 +265,103 @@ export function matchReportedValidation(
       : { provenance: "AGENT_REPORTED", verification: "UNVERIFIED", note: "fail-judged-from-output", observed: latest.ref };
   }
   return { provenance: "AGENT_REPORTED", verification: "MISMATCH", note: "status-disagrees", observed: latest.ref };
+}
+
+export interface ObservedRun {
+  at: string;
+  /** The directory it ran in, when the transcript says. */
+  dir?: string;
+  /** It changed directory in a way the text does not tell. */
+  unresolved?: boolean;
+}
+
+/** Every observed run of a reported command (the matching rule of matchReportedValidation), newest first, with where it ran. */
+export function observedRunsOf(command: string, observed: readonly ObservedCommand[]): ObservedRun[] {
+  const wanted = splitCommand(command);
+  if (!wanted.core) return [];
+  const step = wanted.steps.at(-1) ?? wanted.core;
+  const runs: ObservedRun[] = [];
+  for (const candidate of [...observed].sort((a, b) => b.at.localeCompare(a.at))) {
+    const seen = candidateShape(candidate);
+    if (seen.core !== wanted.core && !(wanted.steps.length === 1 && seen.steps.includes(wanted.core))) continue;
+    const dir = candidate.stepDirs ? candidate.stepDirs[step.slice(0, MAX_COMMAND_CHARS)] ?? candidate.stepDirs["*"] : candidate.cwd;
+    runs.push({ at: candidate.at, ...(dir ? { dir } : {}), ...(candidate.stepDirs && !dir ? { unresolved: true } : {}) });
+  }
+  return runs;
+}
+
+const CHANGES_DIR = /(?:^|[\s;&|(])(?:cd|pushd|popd)(?:\s|$)|\s(?:-C|--dir|--prefix|--cwd|--directory)[\s=]/;
+const DIR_FLAGS: Record<string, readonly string[]> = {
+  pnpm: ["-C", "--dir"], npm: ["--prefix", "-C"], yarn: ["--cwd"], bun: ["--cwd"], git: ["-C"], make: ["-C", "--directory"], cargo: ["-C"], go: ["-C"], uv: ["--directory", "--project"], poetry: ["-C", "--directory"], turbo: ["--cwd"], vercel: ["--cwd"]
+};
+
+/**
+ * Where each step of a shell text runs, starting in `cwd`: literal `cd`,
+ * `pushd` and the directory flags of common tools are followed. `changes`
+ * is false when the text never leaves `cwd`. `last` = the last real step's.
+ */
+export function stepDirectories(text: string, cwd: string | undefined): { changes: boolean; dirs: Record<string, string | null>; last?: string } {
+  if (!CHANGES_DIR.test(text)) return { changes: false, dirs: {}, ...(cwd ? { last: cwd } : {}) };
+  const parsed = parseShell(text);
+  const { links, branches } = joinsOf(parsed);
+  const dirs: Record<string, string | null> = {};
+  const at = (from: string | undefined, raw: string | undefined): string | undefined => {
+    if (!raw || raw === "-" || /[$`*]/.test(raw)) return undefined;
+    const path = raw === "~" ? homedir() : raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : raw;
+    return isAbsolute(path) ? resolve(path) : from ? resolve(from, path) : undefined;
+  };
+  let here = cwd;
+  let moved = false;
+  let last: string | undefined;
+  for (const [index, { words }] of parsed.commands.entries()) {
+    const [head, ...args] = words;
+    if (head === "cd" || head === "pushd") {
+      const target = args.find((arg) => !arg.startsWith("-") || arg === "-");
+      // `cd x || …`, or one inside an `if`: whether it happened is not known.
+      here = branches || links[index]?.end === "||" ? undefined : at(here, target ?? (head === "cd" ? "~" : undefined));
+      moved = true;
+    } else if (head === "popd") {
+      here = undefined;
+    } else if (head) {
+      const start = words.findIndex((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) && word !== "env");
+      const program = words[start]?.slice(words[start].lastIndexOf("/") + 1) ?? "";
+      let dir = here;
+      const rest = words.slice(start + 1);
+      for (const flag of DIR_FLAGS[program] ?? []) {
+        const position = rest.indexOf(flag);
+        const inline = rest.find((word) => flag.startsWith("--") && word.startsWith(`${flag}=`));
+        if (position !== -1) dir = at(here, rest[position + 1]);
+        else if (inline) dir = at(here, inline.slice(flag.length + 1));
+      }
+      if (program !== "set" && program !== "export" && program !== "echo") {
+        last = dir;
+        const step = normalizeStep(words.join(" ")).slice(0, MAX_COMMAND_CHARS);
+        // The same step in two places of one script: not told apart.
+        dirs[step] = step in dirs && dirs[step] !== (dir ?? null) ? null : dir ?? null;
+      }
+    }
+    // A subshell's `cd` ends with it; where that leaves the rest is not followed.
+    if (links[index]?.closes && moved) here = undefined;
+  }
+  return { changes: true, dirs, ...(last ? { last } : {}) };
+}
+
+/** Step directories worth keeping on an observed command (only for one that changes directory). */
+function stepDirFields(text: string, cwd: string | undefined): Pick<ObservedCommand, "stepDirs"> {
+  const { changes, dirs, last } = stepDirectories(text, cwd);
+  if (!changes) return {};
+  const kept = Object.entries(dirs).slice(-MAX_STEPS);
+  // "*": a step whose text the two parsers spell differently, when all ran in one place.
+  const same = last !== undefined && kept.every(([, dir]) => dir === last);
+  return { stepDirs: { ...Object.fromEntries(kept), ...(same ? { "*": last } : {}) } };
+}
+
+const SERVICE_PROGRAMS = /^(?:gcloud|vercel|vc|railway|kubectl|oc|helm|aws|az|fly|flyctl|netlify|eas)$/;
+
+function isRequestOnly(step: string): boolean {
+  const [head, ...args] = step.split(" ");
+  const program = head.slice(head.lastIndexOf("/") + 1);
+  return SERVICE_PROGRAMS.test(program) && returnsBeforeDone(program, args) !== undefined;
 }
 
 /** A candidate's steps: recorded ones when present (its `command` text is cut at MAX_COMMAND_CHARS). */
@@ -440,7 +547,8 @@ export function codexCommandFromItem(item: Record<string, unknown>, at: string, 
     thread,
     ...(split.filtered ? { filtered: true } : {}),
     ...stepFields(split),
-    ...placeFields(text, cwd)
+    ...placeFields(text, cwd),
+    ...stepDirFields(text, cwd)
   };
 }
 
@@ -523,7 +631,8 @@ export function claudeCommandFromResult(command: string, result: Record<string, 
     thread,
     ...(split.filtered ? { filtered: true } : {}),
     ...stepFields(split),
-    ...placeFields(command, cwd)
+    ...placeFields(command, cwd),
+    ...stepDirFields(command, cwd)
   };
 }
 

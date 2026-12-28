@@ -116,22 +116,22 @@ test("C: a validation recorded after `done` binds to the completed task without 
   await writeFile(join(root, "c.js"), "export const c = 1;\n");
   await processDoneEvent(root, { completionSource: "cli-done" });
 
-  const late = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "late-check", source: "mcp-agent", caller: THREAD });
+  const late = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "late-check", source: "mcp-agent", caller: THREAD });
   assert.equal(late.taskBinding, "BOUND");
   assert.equal(late.bindingScope, "completed-task");
-  const unobservable = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "late-check-no-identity", source: "mcp-agent" });
+  const unobservable = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "late-check-no-identity", source: "mcp-agent" });
   assert.equal(unobservable.taskBinding, "BOUND", "caller not observable: the lineage + time window decide");
 
-  const foreign = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "other-thread", source: "mcp-agent", caller: OTHER_THREAD });
+  const foreign = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "other-thread", source: "mcp-agent", caller: OTHER_THREAD });
   assert.equal(foreign.taskBinding, "UNBOUND", "another thread is not the closed task's follow-up");
 
   // A late fix to the task's own file is still its follow-up...
   await writeFile(join(root, "c.js"), "export const c = 2;\n");
-  const ownFix = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "own-fix", source: "mcp-agent", caller: THREAD });
+  const ownFix = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "own-fix", source: "mcp-agent", caller: THREAD });
   assert.equal(ownFix.taskBinding, "BOUND");
   // ...but different work started without prepare_task_context is not.
   await writeFile(join(root, "unrelated.js"), "export const u = 1;\n");
-  const unrelated = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "unrelated", source: "mcp-agent", caller: THREAD });
+  const unrelated = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "unrelated", source: "mcp-agent", caller: THREAD });
   assert.equal(unrelated.taskBinding, "UNBOUND", "work outside the closed task's files is not its follow-up");
 
   // A new task starts a new lineage: the completed task's window no longer applies.
@@ -139,7 +139,7 @@ test("C: a validation recorded after `done` binds to the completed task without 
   await processDoneEvent(root, { completionSource: "cli-done" });
   const { resetRuntimeState } = await import("../dist/runtime-state.js");
   await resetRuntimeState(root);
-  const afterReset = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "after-reset", source: "mcp-agent", caller: THREAD });
+  const afterReset = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "after-reset", source: "mcp-agent", caller: THREAD });
   assert.equal(afterReset.taskBinding, "UNBOUND", "a full reset drops the lineage; nothing to follow up");
   assert.equal((await eventsOf(root, "TASK_CONTINUED")).length, 0, "no re-prepare was needed");
 });

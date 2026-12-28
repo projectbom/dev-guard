@@ -69,8 +69,11 @@ test("replay: r07, r09 and two QA gates are closed; r10 is parked, not resolved"
   assert.deepEqual(state(gateB), { closure: "SUPERSEDED", inForce: false });
   assert.equal(view.parkedBlockers[0].taskId, r10);
   assert.equal(lifecycleOf(view, r10), "PARKED");
-  // The hold stays active although it was recorded TASK/LINEAGE by another task.
-  assert.ok(view.activeDecisions[0].holds.includes(blockerIdFor(r10)));
+  // The hold stays in force for what it holds; the current task is other work,
+  // so it is counted there, not handed to it as its own decision (0.17.1).
+  assert.ok(view.decisions.heldElsewhere >= 1);
+  assert.ok(!view.activeDecisions.some((decision) => decision.holds?.includes(blockerIdFor(r10))));
+  assert.ok(projectFoldedState(folded, { fingerprints: {}, focusTaskId: r10 }).activeDecisions.some((decision) => decision.holds?.includes(blockerIdFor(r10))), "the held work itself gets it");
   // Nothing closed is shown as blocking any more, and the outcome still reads PASS.
   assert.equal(view.outcome.status, "PASS");
   assert.equal(view.blockerCounts.inForce, 0);
@@ -165,8 +168,12 @@ test("C/D: a parked blocker is no current action; a new decision releases the ho
   const parked = project(base);
   assert.equal(lifecycleOf(parked, "A"), "PARKED");
   assert.equal(parked.activeBlockers.length, 0);
-  // TASK-scoped, another task started, and the hold still carries.
-  assert.deepEqual(parked.activeDecisions.map((entry) => entry.decisionId), ["dec_hold"]);
+  // TASK-scoped, another task started, and the hold still parks A. Unrelated
+  // work is told only that something is on hold; work that names r10 gets it.
+  assert.deepEqual(parked.activeDecisions, []);
+  assert.equal(parked.decisions.heldElsewhere, 1);
+  const resumed = project([...base, started("D", 8, "Resume r10 cloud run")]);
+  assert.deepEqual(resumed.activeDecisions.map((entry) => entry.decisionId), ["dec_hold"]);
   assert.equal(dashboardVerifiedState(parked).blockedOn, undefined);
   assert.equal(dashboardVerifiedState(parked).parked, 1);
   assert.equal(buildDashboardOverview({ initialized: true, watchRunning: true, sessionFileCount: 0 }, undefined, undefined, dashboardVerifiedState(parked)).action.id === "RESOLVE_BLOCKER", false);
@@ -568,7 +575,7 @@ test("K: prepare, current.json, Handoff, Quality Report and dashboard show one s
   await prepareTaskContext({ root, task: "Finish approval follow-up", caller: caller(sid) });
   await appendFile(join(root, "src/own.ts"), "export const gate = true;\n");
   await log.add("node --test test/own.test.js", 0);
-  const recorded = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "gate-unit", command: "node --test test/own.test.js", source: "mcp-agent", caller: caller(sid) });
+  const recorded = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "gate-unit", command: "node --test test/own.test.js", source: "mcp-agent", caller: caller(sid) });
   assert.equal(recorded.provenance, "OBSERVED");
   const hold = await recordUserDecision({ root, decision: "Do not deploy to production.", verbatim: true });
   const unknown = await recordTaskOutcome({ root, status: "PASS", reason: "Approved and shipped.", resolves: [firstId, "blk_doesnotexist"] });
@@ -676,7 +683,7 @@ test("computeProjectState resolves workspace packages from the repository withou
   await prepareTaskContext({ root, task: "Check package a", caller: caller(sid) });
   await log.add("pnpm --filter a exec vitest run", 0);
   await writeFile(join(root, "apps/a/index.js"), "export const a = 1;\n");
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "pkg", command: "pnpm --filter a exec vitest run", source: "mcp-agent", caller: caller(sid) });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "pkg", command: "pnpm --filter a exec vitest run", source: "mcp-agent", caller: caller(sid) });
   const view = await computeProjectState(root);
   assert.equal(view.validations.counts.verified, 1);
   const ledger = await readFile(join(root, ".devguard/events/task-events.jsonl"), "utf8");

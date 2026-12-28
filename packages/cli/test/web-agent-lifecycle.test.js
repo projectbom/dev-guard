@@ -388,7 +388,7 @@ test("11+12. Git observations never become tasks or validations, even when they 
   // A commit in the linked worktree observed while a validation is being recorded.
   await new Promise((resolveDelay) => setTimeout(resolveDelay, 1100));
   await repo.git(repo.linked, "commit", "-q", "--allow-empty", "-m", "web commit");
-  await Promise.all([observer.poll(), recordValidationEvidence({ root: repo.root, kind: "TEST", status: "PASS", name: "mcp-reported", command: "pnpm test", source: "mcp-agent" })]);
+  await Promise.all([observer.poll(), recordValidationEvidence({ root: repo.root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "mcp-reported", command: "pnpm test", source: "mcp-agent" })]);
   const all = await events(repo);
   state = foldEvents(all);
   assert.equal(state.tasks.length, 1);

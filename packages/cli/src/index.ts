@@ -475,6 +475,7 @@ All commands:
   dev-guard record-validation --kind <BUILD|TYPECHECK|TEST|LINT|MANUAL_QA|RUNTIME_SMOKE|CUSTOM>
                                --status <PASS|FAIL|UNKNOWN> [--name <name>] [--command <cmd>]
                                [--exit-code <n>] [--summary <text>] [--reason <text>]
+                               [--working-directory <where it ran, when not the project root>]
   dev-guard record-outcome --status <PASS|FAIL|STOPPED|BLOCKED|UNKNOWN> [--reason <text>]
                            [--blocked-on <text>] [--next-intent <text>] [--supersedes <id,...>] [--resolves <blk_id,...>]
   dev-guard record-decision --decision "<the user's decision>" [--scope <TASK|LINEAGE|PROJECT>]
@@ -493,7 +494,7 @@ All commands:
   dev-guard policy show [--json] | dev-guard policy check -- <command>
   dev-guard approval list [--all] [--json] | show <id> | grant <id> [--ttl <min>] [--uses <n>] | deny <id> [--reason <text>]
   dev-guard lease list [--json] | release <resource> --effect succeeded|failed|unknown [--note <text>]
-                                      deploy/database/infra targets held by a task (an ORPHANED lease is released by a person)
+                                      deploy/database/infra targets held by a task (PENDING/ORPHANED: not known to have finished — released by a person or the holding task)
                                       grant/deny only at your own terminal, never from an agent shell
   dev-guard install-hooks --agent claude-policy
   dev-guard install-hooks --agent codex-policy [--uninstall]   (Codex Bash PreToolUse hook; trust it with /hooks in Codex)
@@ -503,8 +504,9 @@ All commands:
   dev-guard remote token create --label <name> [--scope agent|read] [--ttl-days <n>] | list | revoke <id>
   dev-guard remote stdio [--project <dir>] [--scope agent|read] [--label <name>]   (for a relay: OpenAI tunnel-client's MCP command)
   dev-guard remote status [--json]
-  dev-guard external record --service <s> --action <a> --status <SUCCEEDED|FAILED|UNKNOWN> [--target <t>] [--ref <id>] [--detail <text>]
+  dev-guard external record --service <s> --action <a> --status <REQUESTED|SUCCEEDED|FAILED|UNKNOWN> [--settles <eventId>] [--target <t>] [--ref <id>] [--detail <text>]
   dev-guard external observe --adapter fixture --file <path> | dev-guard external adapters
+  dev-guard external reconcile [--apply]   (old exit-code-only SUCCEEDED records: list, or append corrections; nothing is rewritten)
 
 Commands:
   watch                   Start here: prepares the project when needed (first run), then monitors the AI coding session

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { shellAttribution } from "./agent-sessions.js";
-import { gateCommand, recordManagedRunEnd, recordManagedRunStart } from "./agent-gateway.js";
+import { finishLeasedRun, gateCommand, recordManagedRunEnd, recordManagedRunStart, requestOnlyOf, serviceActionsOf, type ServiceAction } from "./agent-gateway.js";
 import { HEARTBEAT_MIN_INTERVAL_MS, loadPolicy, readFolded, recordActivity } from "./governance.js";
 import { emptyFolded } from "./project-state.js";
 import { devguardPaths } from "./paths.js";
@@ -12,7 +12,6 @@ import { fromRoot } from "./fs.js";
 import { resolveExecutionContext, type ExecutionContext } from "./execution-worktree.js";
 import { readRuntimeState, recordQAExecutionResult, resolveCurrentTaskState, type ValidationEvidenceKind } from "./runtime-state.js";
 import { redactText } from "./agent-governance.js";
-import { releaseLeasesOfHolder } from "./resource-leases.js";
 
 /**
  * Desktop Commander shell guard (opt-in, `install-hooks --agent desktop-commander`).
@@ -344,7 +343,7 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
   let gate: Awaited<ReturnType<typeof gateCommand>>;
   const previousExit = process.exitCode;
   try {
-    // The guarded zsh runs the command: its end gives a lease back (EXIT trap → `hook dc-shell end`).
+    // The guarded zsh runs the command: its end settles the leases (EXIT trap → `hook dc-shell end`).
     gate = await gateCommand({ project, ...(execution ? { execution } : {}), cwd, tree, argv, display: redactText(script), ...(taskId ? { taskId } : {}), path: "dc-shell", taskResolved: true, holderPid: process.ppid });
   } finally {
     capture.restore();
@@ -353,9 +352,9 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
   if (!gate.proceed) {
     return { exitCode: DC_GUARD_STOP, stdout: capture.text().trim() };
   }
-  const leaseHolder = gate.leases?.length ? process.ppid : undefined;
-  const leaseToken = () => ({ exitCode: 0, stdout: `track:${Buffer.from(JSON.stringify({ project, leaseHolder, startedAt: Date.now() })).toString("base64url")}` });
-  if (!taskId) return leaseHolder ? leaseToken() : { exitCode: 0 };
+  const lease: LeasedRun | undefined = gate.leaseRunId && gate.leases?.length ? { runId: gate.leaseRunId, resources: gate.leases, services: serviceActionsOf(gate.evaluation), command: gate.command } : undefined;
+  const leaseToken = () => ({ exitCode: 0, stdout: `track:${Buffer.from(JSON.stringify({ project, ...(taskId ? { taskId } : {}), lease, startedAt: Date.now() })).toString("base64url")}` });
+  if (!taskId) return lease ? leaseToken() : { exitCode: 0 };
   const transport = shellAttribution(env).transport;
   // Rate-limited like `agent heartbeat`, from the ledger tail already read (no full fold).
   if (!remote?.lastActivityAt || Date.now() - Date.parse(remote.lastActivityAt) >= HEARTBEAT_MIN_INTERVAL_MS) {
@@ -363,10 +362,11 @@ export async function dcShellStart(env: NodeJS.ProcessEnv = process.env, cwdInpu
     await recordActivity(project, taskId, { kind: "heartbeat", transport }, { folded: emptyFolded() }).catch(() => undefined);
   }
   const kind = dcCheckKind(script);
-  if (!kind) return leaseHolder ? leaseToken() : { exitCode: 0 };
+  if (!kind) return lease ? leaseToken() : { exitCode: 0 };
   const runId = await recordManagedRunStart(project, taskId, "check", gate.command);
-  if (!runId) return leaseHolder ? leaseToken() : { exitCode: 0 };
-  const token = Buffer.from(JSON.stringify({ project, taskId, runId, kind, startedAt: Date.now(), ...(execution ? { worktree: execution.absPath } : {}), ...(leaseHolder ? { leaseHolder } : {}) })).toString("base64url");
+  if (!runId) return lease ? leaseToken() : { exitCode: 0 };
+  const requestOnly = requestOnlyOf(gate.evaluation);
+  const token = Buffer.from(JSON.stringify({ project, taskId, runId, kind, ...(requestOnly ? { requestOnly } : {}), startedAt: Date.now(), ...(execution ? { worktree: execution.absPath } : {}), ...(lease ? { lease } : {}) })).toString("base64url");
   return { exitCode: 0, stdout: `track:${token}` };
 }
 
@@ -403,20 +403,32 @@ async function ambiguousTarget(start: string, byProject: Map<string, { context: 
   return { exitCode: 0 };
 }
 
+/** What the end of a guarded shell needs to settle the leases its start took. */
+interface LeasedRun {
+  runId: string;
+  resources: string[];
+  services: ServiceAction[];
+  command: string;
+}
+
 /** `dev-guard hook dc-shell end` — from the zsh EXIT trap of a tracked check. */
 export async function dcShellEnd(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const token = env.DEV_GUARD_DC_RUN;
   const exitText = env.DEV_GUARD_DC_EXIT;
   const script = env.DEV_GUARD_DC_COMMAND ?? "";
   if (!token) return;
-  let run: { project: string; taskId?: string; runId?: string; kind?: ValidationEvidenceKind; startedAt: number; worktree?: string; leaseHolder?: number };
+  let run: { project: string; taskId?: string; runId?: string; kind?: ValidationEvidenceKind; startedAt: number; worktree?: string; lease?: LeasedRun; requestOnly?: string };
   try {
     run = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
   } catch {
     return;
   }
   const exitCode = exitText !== undefined && /^\d+$/.test(exitText) ? Number(exitText) : undefined;
-  if (run.leaseHolder) await releaseLeasesOfHolder(run.project, run.leaseHolder, { reason: "RUN_ENDED", ...(exitCode !== undefined ? { exitCode } : {}) }).catch(() => undefined);
+  if (run.lease) {
+    const services = await recordManagedRunEnd(run.project, run.taskId, undefined, exitCode, run.lease.services, run.lease.command, { onlyOpen: true });
+    const kept = await finishLeasedRun(run.project, run.lease.runId, run.lease.resources, services, exitCode);
+    if (kept.length) process.stderr.write(`dev-guard dc-shell: ${kept.join(", ")} stays protected until it is known how this change ended (dev-guard lease list).\n`);
+  }
   if (!run.taskId || !run.runId || !run.kind) return;
   await recordManagedRunEnd(run.project, run.taskId, run.runId, exitCode);
   const completedAt = new Date();
@@ -427,13 +439,14 @@ export async function dcShellEnd(env: NodeJS.ProcessEnv = process.env): Promise<
     {
       name: command.length > 80 ? `${command.slice(0, 79)}…` : command,
       kind: run.kind,
-      status: exitCode === 0 ? "PASS" : exitCode !== undefined ? "FAIL" : "UNKNOWN",
+      status: exitCode === 0 ? (run.requestOnly ? "UNKNOWN" : "PASS") : exitCode !== undefined ? "FAIL" : "UNKNOWN",
       command,
       startedAt: new Date(run.startedAt).toISOString(),
       completedAt: completedAt.toISOString(),
       durationMs: completedAt.getTime() - run.startedAt,
       source: "devguard-run",
       ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(exitCode === 0 && run.requestOnly ? { reason: `request accepted, result not observed (${run.requestOnly})` } : {}),
       summary: exitCode !== undefined ? `exit ${exitCode} observed by the Desktop Commander shell guard` : "exit status not seen"
     },
     undefined,

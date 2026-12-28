@@ -58,7 +58,7 @@ const toolInputSchema = {
     .string()
     .optional()
     .describe(
-      "Where you will edit files and run checks for this task, when that is NOT the project root: a linked Git worktree of this project (e.g. `.local/<task>/source`, or a worktree outside the project folder). Absolute or project-relative. This task's changed files, code state and checks are then that worktree's, and later DevGuard calls of this task use it without repeating it. Omit when you work in the project root."
+      "Where you will edit files and run checks for this task, when that is NOT the project root: a linked Git worktree of this project (e.g. `.local/<task>/source`, or a worktree outside the project folder). Absolute or project-relative. This task's changed files, code state and checks are then that worktree's, and later DevGuard calls of this task use it without repeating it (only a PASS DevGuard did not see running needs it again). Omit when you work in the project root."
     )
 };
 
@@ -75,6 +75,7 @@ const recordValidationInputSchema = {
   exitCode: z.number().int().optional().describe("The process exit code you actually observed, if any. Do not guess or infer one — omit it if you didn't see it."),
   summary: z.string().optional().describe("One-line factual result, e.g. 'clicks 404 rows, ads/impression-click 145 rows'. No secrets or raw credentials/URLs."),
   reason: z.string().optional().describe("Root cause for FAIL/UNKNOWN, only if actually known/observed — do not guess."),
+  workingDirectory: z.string().optional().describe("Where the check ran, when that is not where this task works: a linked worktree or an independent clone. Absolute or project-relative. A clone's check is recorded as the clone's, never as this project's."),
   projectRoot: z.string().optional().describe("Optional project root. Defaults to the MCP server working directory.")
 };
 
@@ -223,10 +224,10 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
     {
       title: "Record DevGuard validation evidence",
       description:
-        "Call this after you actually run a build, typecheck, test, lint, manual QA step, or runtime smoke check (e.g. a real API call, DB check, or browser check) outside of DevGuard. It records the real PASS/FAIL/UNKNOWN result so the next Quality Report and Handoff reflect actual evidence instead of showing 'not recorded'. Only call this for checks you actually ran — never to report work you did not verify. Call prepare_task_context before recording validation for a new task: results are bound to the currently active DevGuard task (see the returned `taskBinding` field). A check run right after `dev-guard done` in the same thread binds to the task just closed — no need to call prepare_task_context again for it. Otherwise, if there is no active task, the evidence is recorded as UNBOUND and will not be used as current-task PASS/FAIL verification, even once a task is later declared — call prepare_task_context first, then record again. Pass the exact command you ran: DevGuard matches it against the command and exit code in your own transcript — a match is recorded as OBSERVED, anything else as AGENT_REPORTED, and a result the transcript contradicts as MISMATCH.",
+        "Call this after you actually run a build, typecheck, test, lint, manual QA step, or runtime smoke check (e.g. a real API call, DB check, or browser check) outside of DevGuard. It records the real PASS/FAIL/UNKNOWN result so the next Quality Report and Handoff reflect actual evidence instead of showing 'not recorded'. Only call this for checks you actually ran — never to report work you did not verify. Call prepare_task_context before recording validation for a new task: results are bound to the currently active DevGuard task (see the returned `taskBinding` field). A check run right after `dev-guard done` in the same thread binds to the task just closed — no need to call prepare_task_context again for it. Otherwise, if there is no active task, the evidence is recorded as UNBOUND and will not be used as current-task PASS/FAIL verification, even once a task is later declared — call prepare_task_context first, then record again. If the check ran in another directory than the task works in (a linked worktree or an independent clone), pass workingDirectory: a check only ever counts for the tree it ran in, one whose tree is not known is recorded as undetermined, and a PASS whose place was only assumed (`basis: ASSUMED`) is not counted: act on `bindingNote`. Pass the exact command you ran: DevGuard matches it against the command and exit code in your own transcript — a match is recorded as OBSERVED, anything else as AGENT_REPORTED, and a result the transcript contradicts as MISMATCH.",
       inputSchema: recordValidationInputSchema
     },
-    async ({ kind, status, name, command, exitCode, summary, reason, projectRoot }, extra) => {
+    async ({ kind, status, name, command, exitCode, summary, reason, projectRoot, workingDirectory }, extra) => {
       try {
         const resolved = await resolveMcpProject(await serverRootOf(extra, projectRoot), projectRoot);
         const project = resolved.root;
@@ -235,6 +236,8 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
         const result = await recordValidationEvidence({
           root: project,
           ...(execution ? { execution } : {}),
+          executionDeclared: Boolean(resolved.execution),
+          ...(workingDirectory?.trim() ? { workingDirectory } : {}),
           kind,
           status,
           name,
@@ -299,7 +302,7 @@ export function buildDevGuardMcpServer(root: string, version: string, options: D
     async ({ decision, scope, supersedes, parks, verbatim, projectRoot }, extra) => {
       try {
         const project = await resolveMcpProjectRoot(await serverRootOf(extra, projectRoot), projectRoot);
-        const recorded = await recordUserDecision({ root: project, decision, scope, supersedes, parks, verbatim });
+        const recorded = await recordUserDecision({ root: project, decision, scope, supersedes, parks, verbatim, caller: callerOf(extra) });
         return { content: [{ type: "text", text: JSON.stringify(recorded) }] };
       } catch (error) {
         return { isError: true, content: [{ type: "text", text: JSON.stringify(mcpErrorPayload(error), null, 2) }] };
@@ -367,7 +370,7 @@ export async function mcpExecution(
     });
     const [contextRoot, projectReal] = await Promise.all([realpath(context.projectRoot).catch(() => context.projectRoot), realpath(project).catch(() => project)]);
     if (contextRoot !== projectReal) {
-      throw new Error(`workingDirectory ${named} is not a working tree of this project's repository (it belongs to ${contextRoot}). Nothing was recorded. An independent clone (its own .git) is a separate repository: isolate work with \`git worktree add\` from this project instead.`);
+      throw new Error(`workingDirectory ${named} is not a working tree of this project's repository (it belongs to ${contextRoot}). Nothing was recorded. An independent clone (its own .git) is a separate repository: isolate work with \`git worktree add\` from this project instead. A check run in the clone can be recorded as the clone's own: pass that directory as workingDirectory to record_validation_result.`);
     }
     return context.execution;
   }

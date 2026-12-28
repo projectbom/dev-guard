@@ -278,7 +278,7 @@ test("Scenario D (validation): prepare_task_context's validation summary reflect
   const root = await makeGenericFixtureRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "A task with a passing build already recorded." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", name: "build", command: "true", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", name: "build", command: "true", source: "cli" });
 
   const result = await prepareTaskContext({ root, task: "A task with a passing build already recorded.", continueCurrentTask: true });
   assert.ok(result.validation, "result must carry a validation summary");

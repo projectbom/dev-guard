@@ -167,7 +167,7 @@ test("P0 parent→child handoff: the previous thread's late Stop cannot finalize
   assert.ok(!JSON.stringify(ignored).includes(THREAD_A), "raw provider thread ids are never stored");
 
   // Thread B's validation after the foreign Stop is still bound to Task B.
-  const evidence = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "beta-test", source: "mcp-agent" });
+  const evidence = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "beta-test", source: "mcp-agent" });
   assert.equal(evidence.taskBinding, "BOUND");
   assert.equal(evidence.sessionId, before.sessionId);
 
@@ -392,7 +392,7 @@ test("MCP: prepare_task_context delivers ONE payload (no structuredContent dupli
     assert.equal(typeof payload.resumeCostTokens, "number", "resume cost is reported separately from thread pressure");
     assert.equal((await readRuntimeState(root)).currentTask.owner.provider, "claude");
 
-    const recorded = await client.callTool({ name: "record_validation_result", arguments: { kind: "TEST", status: "PASS", name: "unit" } });
+    const recorded = await client.callTool({ name: "record_validation_result", arguments: { workingDirectory: ".", kind: "TEST", status: "PASS", name: "unit" } });
     const body = JSON.parse(recorded.content[0].text);
     assert.equal(body.recorded.taskBinding, "BOUND");
     assert.deepEqual(Object.keys(body.thread).sort(), ["reason", "status"]);

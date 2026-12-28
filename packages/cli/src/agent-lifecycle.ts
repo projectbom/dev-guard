@@ -3,7 +3,6 @@ import { access, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { devguardPaths } from "./paths.js";
-import { releaseLeasesOfHolder } from "./resource-leases.js";
 import { projectPrivacyOptions, redactSensitive } from "./privacy.js";
 import { agentGitActivity, readGitObserverAssessment } from "./git-activity-status.js";
 import type { UntaskedWorktreeWork } from "./git-attribution.js";
@@ -29,7 +28,8 @@ import { listParallelTasks, readParallelTask, writeParallelTask, type ParallelTa
 import { ExecutionContextError, executionLabel, locateExecutionWorktree, resolveExecutionContext, sameExecution, type ExecutionContext, type ExecutionWorktree } from "./execution-worktree.js";
 import type { AgentAttribution } from "./agent-governance.js";
 import { shellAttribution } from "./agent-sessions.js";
-import { gateCommand, runAgentHeartbeat, runAgentStatus, serviceActionsOf, recordManagedRunEnd, recordManagedRunStart } from "./agent-gateway.js";
+import { listLeases } from "./resource-leases.js";
+import { finishLeasedRun, gateCommand, runAgentHeartbeat, runAgentStatus, serviceActionsOf, requestOnlyOf, recordManagedRunEnd, recordManagedRunStart, type GateResult, type RecordedService, type ServiceAction } from "./agent-gateway.js";
 
 /**
  * One task lifecycle for every agent, whatever reaches DevGuard:
@@ -596,9 +596,11 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
   const startedAt = new Date();
   const outcome = await runChild(argv, cwd);
   const completedAt = new Date();
-  await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode);
-  if (gate.leases?.length) await releaseLeasesOfHolder(project, process.pid, { reason: "RUN_ENDED", ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}) });
-  const status = outcome.exitCode === 0 ? "PASS" : outcome.exitCode !== undefined ? "FAIL" : "UNKNOWN";
+  const services = await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode, gate.leaseRunId ? leasedServices(gate, outcome) : [], gate.command, { onlyOpen: true });
+  await endLeases(project, gate, services, outcome.exitCode);
+  // A job that was only submitted has checked nothing yet.
+  const requestOnly = outcome.exitCode === 0 ? requestOnlyOf(gate.evaluation) : undefined;
+  const status = requestOnly ? "UNKNOWN" : outcome.exitCode === 0 ? "PASS" : outcome.exitCode !== undefined ? "FAIL" : "UNKNOWN";
   const recorded = await recordQAExecutionResult(
     project,
     {
@@ -611,7 +613,7 @@ async function runAgentRun(root: string, args: string[]): Promise<void> {
       durationMs: completedAt.getTime() - startedAt.getTime(),
       source: "devguard-run",
       ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
-      ...(outcome.reason ? { reason: outcome.reason } : {}),
+      ...(requestOnly ? { reason: `request accepted, result not observed (${requestOnly})` } : outcome.reason ? { reason: outcome.reason } : {}),
       summary: outcome.exitCode !== undefined ? `exit ${outcome.exitCode} in ${Math.round((completedAt.getTime() - startedAt.getTime()) / 100) / 10}s (run by DevGuard)` : outcome.reason
     },
     caller,
@@ -653,16 +655,33 @@ async function runAgentExec(root: string, args: string[]): Promise<void> {
   if (!gate.proceed) return;
   const runId = await recordManagedRunStart(project, gate.taskId, "action", gate.command);
   const outcome = await runChild(argv, cwd);
-  await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode, serviceActionsOf(gate.evaluation), gate.command);
-  if (gate.leases?.length) await releaseLeasesOfHolder(project, process.pid, { reason: "RUN_ENDED", ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}) });
+  const services = await recordManagedRunEnd(project, gate.taskId, runId, outcome.exitCode, leasedServices(gate, outcome), gate.command);
+  const requestOnly = outcome.exitCode === 0 ? requestOnlyOf(gate.evaluation) : undefined;
+  if (requestOnly) process.stderr.write(`dev-guard agent exec: the service accepted the request; whether it finished is not known (${requestOnly}). Recorded as REQUESTED.\n`);
+  await endLeases(project, gate, services, outcome.exitCode);
   process.stderr.write(`dev-guard agent exec: ${outcome.exitCode !== undefined ? `exit ${outcome.exitCode}` : outcome.reason} — recorded${gate.taskId ? ` for task ${gate.taskId}` : " (no open task)"}${gate.approvalUsed ? `, approval ${gate.approvalUsed} used` : ""}\n`);
   process.exitCode = outcome.exitCode ?? 1;
 }
 
-function runChild(argv: string[], cwd: string): Promise<{ exitCode?: number; reason?: string }> {
+type RunOutcome = Awaited<ReturnType<typeof runChild>>;
+
+function leasedServices(gate: GateResult, outcome: RunOutcome): ServiceAction[] {
+  const services = serviceActionsOf(gate.evaluation);
+  return outcome.notStarted ? services.map((service) => ({ ...service, run: { ...service.run, notStarted: true } })) : services;
+}
+
+/** Gives the run's leases back, or says what stays protected and how that ends. */
+async function endLeases(project: string, gate: GateResult, services: RecordedService[], exitCode: number | undefined): Promise<void> {
+  const open = services.filter((service) => service.status !== "SUCCEEDED" && service.status !== "FAILED");
+  const kept = gate.leaseRunId && gate.leases ? await finishLeasedRun(project, gate.leaseRunId, gate.leases, services, exitCode) : [];
+  if (kept.length) process.stderr.write(`dev-guard: ${kept.join(", ")} stays protected: no other task may change it until it is known how this change ended.\n`);
+  if (open.length) process.stderr.write(`dev-guard: check the service, then record how it ended: ${open.filter((service) => service.eventId).map((service) => `dev-guard external record --settles ${service.eventId} --service ${shellQuote(service.target ?? "unknown")} --action ${service.action} --status SUCCEEDED|FAILED`).join("; ")}\n`);
+}
+
+function runChild(argv: string[], cwd: string): Promise<{ exitCode?: number; reason?: string; notStarted?: boolean }> {
   return new Promise((resolvePromise) => {
     let settled = false;
-    const finish = (value: { exitCode?: number; reason?: string }) => {
+    const finish = (value: { exitCode?: number; reason?: string; notStarted?: boolean }) => {
       if (settled) return;
       settled = true;
       process.off("SIGINT", forward);
@@ -674,7 +693,7 @@ function runChild(argv: string[], cwd: string): Promise<{ exitCode?: number; rea
     const forward = (signal: NodeJS.Signals) => child.kill(signal);
     process.on("SIGINT", forward);
     process.on("SIGTERM", forward);
-    child.on("error", (error) => finish({ reason: `could not start: ${error.message}` }));
+    child.on("error", (error) => finish({ reason: `could not start: ${error.message}`, ...(child.pid === undefined ? { notStarted: true } : {}) }));
     child.on("exit", (code, signal) => finish(code !== null ? { exitCode: code } : { reason: `terminated by ${signal ?? "unknown signal"} before it finished` }));
   });
 }
@@ -787,12 +806,19 @@ async function runAgentFinish(root: string, args: string[]): Promise<void> {
     ...(openTree && !openTree.ok ? { worktreeStatus: openTree.reason, codeState: `UNKNOWN — ${openTree.detail}` } : {}),
     outcome: { status, provenance: "AGENT_REPORTED" },
     validations,
+    ...(await unsettledLeases(project, taskId!)),
     ...(validations.length === 0 ? { validationNote: "No check was recorded for this task: its validation is NOT_RECORDED, and the outcome is the agent's word only." } : {}),
     changedFiles: (done.taskScopedChangedFiles ?? done.changedFiles).length,
     qualityVerdict: done.qualityVerdict,
     handoff: devguardPaths.projectHandoff,
     ...(thread?.userNotice ? { thread } : {})
   });
+}
+
+/** What a finished task leaves protected: it can no longer settle that itself, so the user is told. */
+async function unsettledLeases(project: string, taskId: string): Promise<{ unsettledChanges?: { resources: string[]; note: string } }> {
+  const resources = (await listLeases(project).catch(() => [])).filter((lease) => lease.taskId === taskId).map((lease) => `${lease.resource} (${lease.status})`);
+  return resources.length ? { unsettledChanges: { resources, note: "It is not known whether these changes finished, so no other task may change them. Tell the user: check each target, then run in their own terminal: dev-guard lease release <resource> --effect succeeded|failed|unknown" } } : {};
 }
 
 /**
@@ -832,6 +858,7 @@ async function finishParallelLane(
     ...(closed.codeState === "UNKNOWN" ? { codeState: `UNKNOWN — ${closed.note}` } : {}),
     outcome: { status: outcomeInput.status, provenance: "AGENT_REPORTED" },
     validations,
+    ...(await unsettledLeases(project, taskId!)),
     ...(validations.length === 0 ? { validationNote: "No check was recorded for this task: its validation is NOT_RECORDED, and the outcome is the agent's word only." } : {}),
     changedFiles: closed.changedFiles.length,
     ...(closed.observedChanges ? { observedChangesDuringReadOnlyTask: closed.observedChanges } : {}),

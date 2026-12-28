@@ -13,6 +13,7 @@
  * This module reads the registrations (never writes them), resolves the
  * project each one records into, and reports what is wrong with the fix.
  */
+import { agentHomes, pluginServes, readAgentPluginState, type AgentPluginState } from "./agent-plugin-state.js";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -38,7 +39,7 @@ export interface McpRegistration {
 
 export interface McpFinding {
   level: McpFindingLevel;
-  code: "CROSS_PROJECT" | "USER_LEVEL_PINNED" | "TARGET_MISSING" | "TARGET_NOT_DEVGUARD" | "SHADOWED" | "NOT_REGISTERED" | "DEV_CHECKOUT" | "BOUND_HERE";
+  code: "CROSS_PROJECT" | "USER_LEVEL_PINNED" | "TARGET_MISSING" | "TARGET_NOT_DEVGUARD" | "SHADOWED" | "NOT_REGISTERED" | "DEV_CHECKOUT" | "BOUND_HERE" | "PLUGIN";
   client?: McpClient;
   source?: string;
   message: string;
@@ -238,6 +239,12 @@ export async function diagnoseMcpBinding(root: string, options: McpBindingOption
       if (sameName && entry.target !== "WORKSPACE" && entry.target !== sameName.target) {
         findings.push({ level: "WARN", code: "SHADOWED", client, source: entry.source, message: `${client} has a user-level "${entry.name}" (→ ${entry.target}) and a project-level one (→ ${sameName.target}) with the same name: which one runs is decided by the client.`, fix: "Give the user-level entry another name or remove it." });
       }
+    }
+    // The agent's DevGuard plugin brings its own MCP server, for the workspace the agent works in.
+    const plugin = await readAgentPluginState(projectRoot, client === "codex" ? "codex" : "claude", options.home ? agentHomes({}, options.home) : agentHomes()).catch((): AgentPluginState | undefined => undefined);
+    if (plugin && pluginServes(plugin)) {
+      findings.push({ level: "OK", code: "PLUGIN", client, message: `${client}: the DevGuard plugin (${plugin.installed.map((install) => `${install.id}${install.version ? ` ${install.version}` : ""}`).join(", ")}) provides the MCP server here.` });
+      continue;
     }
     if (project.length === 0 && user.every((entry) => entry.target !== "WORKSPACE")) {
       findings.push({ level: "WARN", code: "NOT_REGISTERED", client, message: `${client}: no DevGuard MCP entry starts in this project, so agents here get no prepare_task_context (or another project's).`, fix: "Run `dev-guard setup` in this project." });

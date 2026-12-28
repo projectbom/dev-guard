@@ -114,7 +114,7 @@ test("5G regression (A/B): SOON at Task A's boundary and NEW_THREAD at Task B's 
 
     await put(root, "src/app.ts", "export function startApp(): string {\n  return 'ready';\n}\n");
     await writeRollout(THREAD, root, 158000); // 61%
-    const recordedA = await call(client, "record_validation_result", { kind: "TEST", status: "PASS", name: "app" });
+    const recordedA = await call(client, "record_validation_result", { workingDirectory: ".", kind: "TEST", status: "PASS", name: "app" });
     assert.equal(recordedA.thread.status, "SOON");
     assert.match(recordedA.thread.reason, /61%/);
     assert.match(recordedA.thread.userNotice, /Start the next large task or separate step in a fresh thread/);
@@ -130,7 +130,7 @@ test("5G regression (A/B): SOON at Task A's boundary and NEW_THREAD at Task B's 
     await call(client, "prepare_task_context", { task: "Task B: add a stopApp function next to startApp." });
     await put(root, "src/app.ts", "export function startApp(): string {\n  return 'ready';\n}\nexport function stopApp(): void {}\n");
     await writeRollout(THREAD, root, 201500); // 78%
-    const recordedB = await call(client, "record_validation_result", { kind: "TEST", status: "PASS", name: "app-b" });
+    const recordedB = await call(client, "record_validation_result", { workingDirectory: ".", kind: "TEST", status: "PASS", name: "app-b" });
     assert.equal(recordedB.thread.status, "NEW_THREAD");
     assert.match(recordedB.thread.userNotice, /Switch to a fresh thread before continuing/);
   });
@@ -143,7 +143,7 @@ test("C. LOW: no thread notice anywhere (no noise)", async () => {
   await withMcp(root, async (client) => {
     await call(client, "prepare_task_context", { task: "Small change to startApp." });
     await put(root, "src/app.ts", "export function startApp(): string {\n  return 'small';\n}\n");
-    const recorded = await call(client, "record_validation_result", { kind: "TEST", status: "PASS" });
+    const recorded = await call(client, "record_validation_result", { workingDirectory: ".", kind: "TEST", status: "PASS" });
     assert.equal(recorded.thread.status, "LOW");
     assert.equal(recorded.thread.userNotice, undefined);
   });
@@ -158,11 +158,11 @@ test("D. stale / foreign signals are never surfaced as a user notice", async () 
   await withMcp(root, async (client) => {
     await call(client, "prepare_task_context", { task: "Owner thread task on startApp." });
     // Another thread records evidence: its OWN fresh state applies, not the owner's.
-    const fromOther = await call(client, "record_validation_result", { kind: "TEST", status: "PASS" }, OTHER_THREAD);
+    const fromOther = await call(client, "record_validation_result", { workingDirectory: ".", kind: "TEST", status: "PASS" }, OTHER_THREAD);
     assert.equal(fromOther.thread.status, "LOW");
     assert.equal(fromOther.thread.userNotice, undefined);
     // Caller identity unknown: the owner's state may be reported, but never as a user notice.
-    const anonymous = await call(client, "record_validation_result", { kind: "TEST", status: "PASS", name: "anon" }, null);
+    const anonymous = await call(client, "record_validation_result", { workingDirectory: ".", kind: "TEST", status: "PASS", name: "anon" }, null);
     assert.equal(anonymous.thread.status, "NEW_THREAD");
     assert.equal(anonymous.thread.userNotice, undefined);
     // Freshness: the thread recovers (new observation) -> the next response reflects it.
@@ -176,7 +176,7 @@ test("P0 notice follows the project locale", async () => {
   await writeRollout(THREAD, root, 160000);
   await withMcp(root, async (client) => {
     await call(client, "prepare_task_context", { task: "startApp 반환값 변경" });
-    const recorded = await call(client, "record_validation_result", { kind: "TEST", status: "PASS" });
+    const recorded = await call(client, "record_validation_result", { workingDirectory: ".", kind: "TEST", status: "PASS" });
     assert.equal(recorded.thread.userNotice, "현재 스레드의 컨텍스트 사용량이 높아지고 있습니다. 다음 큰 작업이나 별도 단계는 새 스레드에서 시작하는 것을 권장합니다.");
   });
 });

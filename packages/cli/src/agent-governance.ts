@@ -136,7 +136,18 @@ export interface ExternalActivityPayload {
   action: string;
   target?: string;
   evidence: ExternalEvidence;
-  status: "SUCCEEDED" | "FAILED" | "UNKNOWN";
+  /** REQUESTED: the service accepted the request; whether the change finished is not known (external-state.ts). */
+  status: "SUCCEEDED" | "FAILED" | "UNKNOWN" | "REQUESTED";
+  /** Whether the service took the request. */
+  request?: "ACCEPTED" | "UNKNOWN";
+  /** Who, if anyone, said the change itself finished. Absent on records from before 0.17.1. */
+  completion?: "REPORTED_BY_COMMAND" | "NOT_OBSERVED";
+  /** Why this status, in a few words. */
+  basis?: string;
+  /** This record tells how an earlier request (its eventId) ended. */
+  settles?: string;
+  /** This record corrects an earlier one (its eventId), which stays as written. */
+  corrects?: string;
   /** When the service state was true (a moment — never "current"). */
   observedAt: string;
   adapter: string;
@@ -177,6 +188,16 @@ export interface FoldedExternal extends ExternalActivityPayload {
   eventId: string;
   taskId?: string;
   recordedAt: string;
+  /** A later record of how this request ended. */
+  settled?: ExternalNote & { evidence: ExternalEvidence };
+  /** A later correction of this record. */
+  correction?: ExternalNote & { basis: string };
+}
+
+export interface ExternalNote {
+  eventId: string;
+  status: ExternalActivityPayload["status"];
+  at: string;
 }
 
 export interface FoldedAgentState {
@@ -274,6 +295,16 @@ export function applyAgentEvent(current: FoldedAgentState | undefined, event: Go
       break;
     }
     case "EXTERNAL_ACTIVITY": {
+      const payload = event.payload as ExternalActivityPayload;
+      const note = { eventId: event.eventId, status: payload.status, at: payload.observedAt ?? event.timestamp };
+      if (payload.corrects) {
+        const target = state.external.find((entry) => entry.eventId === payload.corrects);
+        if (target) target.correction = { ...note, basis: payload.basis ?? "" };
+        break;
+      }
+      const settled = payload.settles ? state.external.find((entry) => entry.eventId === payload.settles) : undefined;
+      // What a service said is not undone by a later report of an agent.
+      if (settled && !(settled.settled?.evidence === "API_OBSERVED" && payload.evidence !== "API_OBSERVED")) settled.settled = { ...note, evidence: payload.evidence };
       state.external.push({ ...(event.payload as ExternalActivityPayload), eventId: event.eventId, ...(event.taskId ? { taskId: event.taskId } : {}), recordedAt: event.timestamp });
       if (state.external.length > AGENT_FOLD_KEEP.external) state.external = state.external.slice(-AGENT_FOLD_KEEP.external);
       break;

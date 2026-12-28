@@ -189,7 +189,7 @@ test("K/L/M: index, knowledge and task state are re-read every call — nothing 
   assert.ok(knowledge.pages.some((page) => page.route === "/referrals"));
 
   // M: task and validation state are never served from an earlier call.
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", command: "pnpm test" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", command: "pnpm test" });
   const fresh = await prepareTaskContext({ root, task: "Second task on the same code", continueCurrentTask: true });
   assert.equal(fresh.validation.freshCount, 1, "evidence for the unchanged tree is fresh");
   await put(root, deep, "export function computeLoyaltyMultiplier(points: number) { return points * 3; }\n");

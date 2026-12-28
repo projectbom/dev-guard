@@ -58,7 +58,7 @@ The plugin acts only in a project that is set up for DevGuard (`.devguard/config
 - The DevGuard CLI, version 0.17.0-rc.0 or newer:
 
   ```bash
-  npm install -g @dev-guard/cli@0.17.0-rc.0
+  npm install -g @dev-guard/cli@0.17.1-rc.0
   ```
 
   The plugin never installs or updates the CLI for you. Without it, the plugin's MCP server offers one tool, `dev_guard_setup_status`, that returns the install command, and the Stop hook prints the same note in projects that are set up for DevGuard.
@@ -228,7 +228,7 @@ The launcher adds one Node.js start to MCP startup, about 35 ms. The plugin Stop
 
 | Symptom | Check / fix |
 |---|---|
-| The agent has only `dev_guard_setup_status` | The CLI is missing or too old. Install it with `npm install -g @dev-guard/cli@0.17.0-rc.0`, then restart the session. If `dev-guard` is installed but GUI apps do not see your shell's `PATH`, set `DEV_GUARD_CLI` to the absolute path of `.../@dev-guard/cli/dist/index.js` in the agent's environment. |
+| The agent has only `dev_guard_setup_status` | The CLI is missing or too old. Install it with `npm install -g @dev-guard/cli@0.17.1-rc.0`, then restart the session. If `dev-guard` is installed but GUI apps do not see your shell's `PATH`, set `DEV_GUARD_CLI` to the absolute path of `.../@dev-guard/cli/dist/index.js` in the agent's environment. |
 | "DevGuard is not set up in …" | Run `dev-guard setup --plugin claude` (or `codex`) in the project root. |
 | Codex: "could not observe this Codex thread's workspace" | The thread has no rollout yet (an ephemeral thread), or the server cannot see your `CODEX_HOME`. The agent can retry with an absolute `projectRoot`. |
 | Codex turns are not finalized | Trust the DevGuard Stop hook in `/hooks`. `dev-guard doctor --plugin` shows whether a plugin Stop has run in this project. |

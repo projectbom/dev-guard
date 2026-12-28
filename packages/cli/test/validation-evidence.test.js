@@ -64,7 +64,7 @@ test("build FAIL evidence is reported distinctly from not-recorded", async () =>
   // Evidence must be recorded while a task is active — see Task Binding
   // Contract — or it is UNBOUND and excluded from current-task QA facts.
   await prepareTaskContext({ root, task: "Fix the build." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "FAIL", reason: "type error in route.ts" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "FAIL", reason: "type error in route.ts" });
   await processDoneEvent(root);
   const quality = await readFile(join(root, ".devguard/reports/quality-report.md"), "utf8");
   assert.match(quality, /Build\s*\|\s*❌ FAIL/);
@@ -84,7 +84,7 @@ test("recorded PASS evidence is not shown as not-recorded", async () => {
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Fix the build." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS" });
   await processDoneEvent(root);
   const quality = await readFile(join(root, ".devguard/reports/quality-report.md"), "utf8");
   assert.match(quality, /Build\s*\|\s*✅ PASS/);

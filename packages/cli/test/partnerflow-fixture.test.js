@@ -92,46 +92,46 @@ before(async () => {
   });
 
   // Step 2: the agent reports real validation evidence it actually observed.
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", command: "pnpm build" });
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", summary: "6 packages" });
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", summary: "23 targeted tests" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", command: "pnpm build" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", summary: "6 packages" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", summary: "23 targeted tests" });
   await recordValidationEvidence({
-    root,
+    root, workingDirectory: ".",
     kind: "RUNTIME_SMOKE",
     name: "product-api",
     status: "PASS",
     summary: "actual Coupang Product API call succeeded"
   });
   await recordValidationEvidence({
-    root,
+    root, workingDirectory: ".",
     kind: "RUNTIME_SMOKE",
     name: "render",
     status: "PASS",
     summary: "/unit/render 200 with a real product"
   });
   await recordValidationEvidence({
-    root,
+    root, workingDirectory: ".",
     kind: "RUNTIME_SMOKE",
     name: "impression",
     status: "PASS",
     summary: "1 real impression row persisted"
   });
   await recordValidationEvidence({
-    root,
+    root, workingDirectory: ".",
     kind: "RUNTIME_SMOKE",
     name: "click",
     status: "PASS",
     summary: "1 real click row + 302 redirect to Coupang"
   });
   await recordValidationEvidence({
-    root,
+    root, workingDirectory: ".",
     kind: "RUNTIME_SMOKE",
     name: "report-sync",
     status: "PASS",
     summary: "clicks 404 rows, ads/impression-click 145 rows"
   });
   await recordValidationEvidence({
-    root,
+    root, workingDirectory: ".",
     kind: "RUNTIME_SMOKE",
     name: "attribution",
     status: "UNKNOWN",
