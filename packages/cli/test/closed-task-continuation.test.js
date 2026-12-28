@@ -301,7 +301,7 @@ test("9. MCP: continueCurrentTask after the task closed starts a new linked task
   assert.notEqual(next, closed);
   assert.equal((await taskOf(repo, next)).continues, closed);
   await writeFile(join(repo.root, "src", "app.ts"), "export const value = 2;\n");
-  const recorded = await mcp(repo, repo.root, "record_validation_result", { kind: "TEST", name: "value", status: "PASS", command: "node --test test/value.test.js", exitCode: 0 });
+  const recorded = await mcp(repo, repo.root, "record_validation_result", { workingDirectory: ".", kind: "TEST", name: "value", status: "PASS", command: "node --test test/value.test.js", exitCode: 0 });
   assert.equal(recorded.json.recorded.sessionId, next);
   assert.equal(recorded.json.recorded.taskBinding, "BOUND");
   await assertClosedIntact(repo, closed, { outcomes: ["STOPPED"] });

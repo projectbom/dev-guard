@@ -199,7 +199,7 @@ test("handoff and quality report share one validation source; next task is never
   const root = await makeMonorepo();
   await prepareTaskContext({ root, task: "Add worker startup readiness check." });
   await put(root, "apps/worker/src/main.ts", "export async function bootstrapWorker(): Promise<void> { await readiness(); }\nasync function readiness() {}\n");
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "worker-readiness", status: "FAIL", reason: "readiness endpoint returned 503" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "worker-readiness", status: "FAIL", reason: "readiness endpoint returned 503" });
   await processDoneEvent(root);
   const handoff = await readFile(join(root, ".devguard/reports/project-handoff.md"), "utf8");
   const quality = await readFile(join(root, ".devguard/reports/quality-report.md"), "utf8");
@@ -230,7 +230,7 @@ test("MCP payload is the complete small resume core: next action, scope, open va
   const root = await makeMonorepo();
   await prepareTaskContext({ root, task: "Task A: worker readiness." });
   await put(root, "apps/worker/src/main.ts", "export const changed = true;\n");
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "worker-readiness", status: "UNKNOWN", reason: "endpoint not reachable" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "worker-readiness", status: "UNKNOWN", reason: "endpoint not reachable" });
   await processDoneEvent(root);
 
   const result = await prepareTaskContext({ root, task: STANDBY_TASK, persistTask: false });

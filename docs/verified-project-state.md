@@ -47,6 +47,8 @@ DevGuard keeps two files: the live `task-events.jsonl` and one rotated generatio
 
 Readers apply the last checkpoint, then every event after the line it covers. That includes an event another process wrote during the rotation. If step 2 fails (for example ENOSPC), nothing is renamed and the attempt is retried later. If step 3 fails, the checkpoint waits in the live file and the next attempt only renames. If step 4 fails, reads stay correct (the checkpoint in `.1` governs); the record says `seed: FAILED`.
 
+**Archive size.** The archive is audit history and is never deleted by DevGuard. `dev-guard ledger`, `doctor --governance`, the reports and the agent's `state.storageWarning` tell the user once it holds 64 MiB, or 16 MiB were added in the last 7 days. Current state does not read it, so its files can be moved to other storage by hand.
+
 **Why the seed.** A process of an older build (a `dev-guard mcp` server started before the upgrade keeps its code in memory) reads only the live file's last checkpoint plus the live events, and rotates by renaming at 2 MiB of raw size. Without a checkpoint in the live file, such a rotation would fold one generation from empty and delete the `.1` that held everything else. With the seed it reads the full state, and its rotation is only as lossy as the old one always was; the next rotation by this build refolds `.1` and recovers all of it. A seed costs one more checkpoint write per rotation and about 4 ms per read on a PartnerFlow-sized ledger.
 
 **What a checkpoint must keep.** A checkpoint keeps the following with no count limit:

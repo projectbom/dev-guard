@@ -221,7 +221,7 @@ test("Telemetry: prepare/continue/replace/validate/done emit a typed, ordered ev
   await prepareTaskContext({ root, task: "Task A: secret-looking prompt text ABC123." });
   await prepareTaskContext({ root, task: "Task A: secret-looking prompt text ABC123.", continueCurrentTask: true });
   await prepareTaskContext({ root, task: "Task B: a completely different task." });
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
   await writeFile(join(root, "a.js"), "export const a = 1;\n");
   await processDoneEvent(root);
 

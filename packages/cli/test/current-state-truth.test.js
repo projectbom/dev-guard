@@ -575,7 +575,7 @@ test("K: prepare, current.json, Handoff, Quality Report and dashboard show one s
   await prepareTaskContext({ root, task: "Finish approval follow-up", caller: caller(sid) });
   await appendFile(join(root, "src/own.ts"), "export const gate = true;\n");
   await log.add("node --test test/own.test.js", 0);
-  const recorded = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "gate-unit", command: "node --test test/own.test.js", source: "mcp-agent", caller: caller(sid) });
+  const recorded = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "gate-unit", command: "node --test test/own.test.js", source: "mcp-agent", caller: caller(sid) });
   assert.equal(recorded.provenance, "OBSERVED");
   const hold = await recordUserDecision({ root, decision: "Do not deploy to production.", verbatim: true });
   const unknown = await recordTaskOutcome({ root, status: "PASS", reason: "Approved and shipped.", resolves: [firstId, "blk_doesnotexist"] });
@@ -683,7 +683,7 @@ test("computeProjectState resolves workspace packages from the repository withou
   await prepareTaskContext({ root, task: "Check package a", caller: caller(sid) });
   await log.add("pnpm --filter a exec vitest run", 0);
   await writeFile(join(root, "apps/a/index.js"), "export const a = 1;\n");
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "pkg", command: "pnpm --filter a exec vitest run", source: "mcp-agent", caller: caller(sid) });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "pkg", command: "pnpm --filter a exec vitest run", source: "mcp-agent", caller: caller(sid) });
   const view = await computeProjectState(root);
   assert.equal(view.validations.counts.verified, 1);
   const ledger = await readFile(join(root, ".devguard/events/task-events.jsonl"), "utf8");

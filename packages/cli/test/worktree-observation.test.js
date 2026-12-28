@@ -196,7 +196,9 @@ test("MCP workingDirectory: a linked worktree (inside or outside the project fol
   assert.match(startedEvent.payload.execution.path, /^<outside>\/rel$/);
 
   // The agent's next call names no tree (Codex always calls from the project root).
-  const recorded = await mcp(repo, "record_validation_result", { kind: "TEST", status: "PASS", name: "release", command: "pnpm test" });
+  const assumed = await mcp(repo, "record_validation_result", { kind: "TEST", status: "PASS", name: "release", command: "pnpm test" });
+  assert.deepEqual([assumed.json.recorded.worktree, assumed.json.recorded.attribution.basis, assumed.json.recorded.taskBinding], [startedEvent.payload.execution.worktree, "ASSUMED", "UNBOUND"], "the task's tree, but a PASS nobody saw running is not counted");
+  const recorded = await mcp(repo, "record_validation_result", { workingDirectory: outside, kind: "TEST", status: "PASS", name: "release", command: "pnpm test" });
   assert.equal(recorded.isError, false, JSON.stringify(recorded.json));
   assert.equal(recorded.json.recorded.taskBinding, "BOUND", "the task's own tree, not 'another tree'");
   assert.equal(recorded.json.recorded.worktree, startedEvent.payload.execution.worktree);

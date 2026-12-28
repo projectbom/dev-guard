@@ -100,7 +100,7 @@ test("B/C: a post-done edit of the task's file is its follow-up; unrelated work 
 
   await mkdir(join(root, "src/billing"), { recursive: true });
   await writeFile(join(root, "src/billing/z.js"), "export const z = 1;\n");
-  const late = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "z-check", source: "mcp-agent", caller: THREAD_A });
+  const late = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "z-check", source: "mcp-agent", caller: THREAD_A });
   assert.equal(late.taskBinding, "UNBOUND", "evidence for unrelated work is not Task A's");
   const untasked = await processDoneEvent(root, { completionSource: "hook-codex-stop", sourceThreadId: THREAD_A.threadId });
   assert.deepEqual(untasked.taskScopedChangedFiles, ["src/billing/z.js"], "only the delta — never the 1,000-file tree");
@@ -112,14 +112,14 @@ test("B/C: a post-done edit of the task's file is its follow-up; unrelated work 
   const baseline = (await readProjectState(root)).postCompletionBaseline;
   assert.ok(!baseline.taskFiles.includes("src/billing/z.js"), "untasked work never joins the task's own files");
   assert.equal(baseline.followUpOpen, false);
-  const after = await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "after-untasked", source: "mcp-agent", caller: THREAD_A });
+  const after = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "after-untasked", source: "mcp-agent", caller: THREAD_A });
   assert.equal(after.taskBinding, "UNBOUND", "the follow-up window closes once untasked work was finalized");
 });
 
 test("C': lost lineage — an unreadable runtime is never replaced by defaults, and a late Stop with no session reuses the completed lineage", async () => {
   const root = await makeDirtyRepo();
   await taskA(root);
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "a-check", source: "mcp-agent", caller: THREAD_A });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "a-check", source: "mcp-agent", caller: THREAD_A });
   const before = await readRuntimeState(root);
   assert.ok(before.sessionId && before.qaResults["TEST::a-check"]);
 

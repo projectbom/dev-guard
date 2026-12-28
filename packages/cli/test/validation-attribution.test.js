@@ -17,6 +17,7 @@ import { resolveExecutionContext } from "../dist/execution-worktree.js";
 import { computeWorkingTreeContentHash } from "../dist/git.js";
 import { observedRunsOf, resetObservedCommandCache, stepDirectories } from "../dist/observed-commands.js";
 import { appendProjectEvents, computeProjectState, foldEvents, readProjectEvents } from "../dist/project-state.js";
+import { reconcileQualityReport } from "../dist/quality-reconcile.js";
 import { ensureDevguardWorkspace, readRuntimeState, recordValidationEvidence } from "../dist/runtime-state.js";
 import { fixtureEnv } from "./support/fixture-env.js";
 
@@ -92,8 +93,8 @@ test("a check that ran in an independent clone is the clone's: its fingerprint, 
 test("what cannot be attributed is undetermined; naming the directory settles it", async () => {
   const { root, clone, start, ran, record, last } = await fixture();
   await start("change src/app.ts");
-  // Before the thread touches a clone: nothing seen running, the task's own tree is assumed and said so.
-  assert.deepEqual(seen(await record("npm run unseen")), ["MAIN", "ASSUMED", "BOUND"]);
+  // Before the thread touches a clone: nothing seen running, the task's own tree is assumed: said so, and no PASS rests on it.
+  assert.deepEqual(seen(await record("npm run unseen")), ["MAIN", "ASSUMED", "UNBOUND"]);
 
   await ran("npm test", clone);
   await ran("npm test", root);
@@ -122,7 +123,7 @@ test("linked worktrees: a worktree task's checks stay its own; one that ran in t
   await start("change the side worktree", { execution });
   await ran("npm test", side);
   assert.deepEqual(seen(await record("npm test", { execution })), ["LINKED", "OBSERVED", "BOUND"]);
-  assert.deepEqual(seen(await record("npm run unseen", { execution })), ["LINKED", "ASSUMED", "BOUND"]);
+  assert.deepEqual(seen(await record("npm run unseen", { execution })), ["LINKED", "ASSUMED", "UNBOUND"]);
   await ran("npm run main", root);
   const main = await record("npm run main", { execution });
   assert.deepEqual(seen(main), ["MAIN", "OBSERVED", "UNBOUND"]);
@@ -171,4 +172,34 @@ test("MCP: record_validation_result takes the clone as workingDirectory; prepare
   } finally {
     await client.close();
   }
+});
+
+test("an ASSUMED pass is no evidence: it neither clears a failure, nor replaces a confirmed pass, nor makes a report pass; an assumed failure counts", async () => {
+  const { root, start, ran, record } = await fixture();
+  await start("change src/app.ts");
+  await writeFile(join(root, "src/app.ts"), "export const a = 3;\n");
+  const view = async () => (await computeProjectState(root, { write: false })).validations;
+  const report = async () => reconcileQualityReport({ verdict: "PASS", why: [], checklist: [], codeChanged: true, qaResults: {}, taskId: (await readRuntimeState(root)).sessionId }, await computeProjectState(root, { write: false }));
+
+  const alone = await record("npm run check");
+  assert.match(alone.bindingNote, /not confirmed.*workingDirectory/);
+  assert.deepEqual([(await view()).counts.current, (await view()).counts.verified, (await report()).verdict], [0, 0, "NEEDS_REVIEW"]);
+
+  await ran("npm test", root, 1);
+  await record("npm test", { status: "FAIL" });
+  // The transcript is not readable for this one: only the agent's word, no place.
+  await record("npm test", { caller: undefined });
+  assert.deepEqual((await view()).current.map((entry) => entry.status), ["FAIL"], "the failure stands");
+  assert.equal((await report()).verdict, "BLOCKED");
+
+  await ran("npm test", root);
+  assert.deepEqual(seen(await record("npm test")), ["MAIN", "OBSERVED", "BOUND"]);
+  await record("npm test", { caller: undefined });
+  assert.deepEqual((await view()).current.map((entry) => [entry.status, entry.provenance]), [["PASS", "OBSERVED"]], "the confirmed pass stands");
+  assert.equal((await report()).verdict, "PASS");
+  assert.deepEqual(Object.values((await readRuntimeState(root)).qaResults).filter((entry) => entry.name === "npm test").map((entry) => entry.taskBinding).sort(), ["BOUND", "UNBOUND"]);
+
+  assert.deepEqual(seen(await record("npm run other", { status: "FAIL" })), ["MAIN", "ASSUMED", "BOUND"]);
+  assert.equal((await report()).verdict, "BLOCKED");
+  assert.deepEqual(seen(await record("npm run check", { workingDirectory: "." })), ["MAIN", "DECLARED", "BOUND"], "naming the directory confirms it");
 });

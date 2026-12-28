@@ -1,10 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { resolveExecutionContext } from "./execution-worktree.js";
-import { readFolded, recordExternal } from "./governance.js";
+import { agentShellMarkers, readFolded, recordExternal } from "./governance.js";
 import { readRuntimeState, resolveCurrentTaskState } from "./runtime-state.js";
 import { boundText, redactText, type ExternalActivityPayload, type ExternalEvidence, type FoldedExternal } from "./agent-governance.js";
 import { rejudgeOldRecord } from "./external-state.js";
+import { agentOwnsLeaseTask } from "./governance-cli.js";
+import { leasesWaitingFor, settleLeaseRequest } from "./resource-leases.js";
 import { devguardPaths } from "./paths.js";
 import { fromRoot } from "./fs.js";
 
@@ -84,13 +86,14 @@ export function adapterCatalog(): ExternalAdapterInfo[] {
 }
 
 /** Runs an adapter and records each new observation once (same service/action/ref/observedAt is not recorded twice). */
-export async function observeWith(root: string, adapterId: string, options: Record<string, string>, taskId?: string): Promise<{ recorded: number; skipped: number }> {
+export async function observeWith(root: string, adapterId: string, options: Record<string, string>, taskId?: string): Promise<{ recorded: number; skipped: number; settled?: Settlement[] }> {
   const adapter = ADAPTERS[adapterId];
   if (!adapter) throw new Error(`Unknown adapter ${adapterId}. Available: ${Object.keys(ADAPTERS).join(", ")}${PLANNED.length ? `; planned (not built): ${PLANNED.map((entry) => entry.id).join(", ")}` : ""}`);
   const observations = await adapter.observe({ root, options });
   const known = new Set((await readFolded(root)).agents?.external.map((entry) => `${entry.adapter}|${entry.service}|${entry.action}|${entry.ref ?? ""}|${entry.observedAt}`) ?? []);
   let recorded = 0;
   let skipped = 0;
+  const settled: Settlement[] = [];
   for (const observation of observations) {
     const key = `${adapterId}|${observation.service}|${observation.action}|${observation.ref ?? ""}|${observation.observedAt}`;
     if (known.has(key)) {
@@ -100,8 +103,42 @@ export async function observeWith(root: string, adapterId: string, options: Reco
     known.add(key);
     await recordExternal(root, { ...(taskId ? { taskId } : {}), payload: { ...observation, ...(observation.detail ? { detail: redactText(observation.detail) } : {}), evidence: adapter.info.evidence, adapter: adapterId } });
     recorded += 1;
+    if (observation.settles) settled.push({ request: observation.settles, status: observation.status });
   }
-  return { recorded, skipped };
+  return { recorded, skipped, ...(settled.length ? { settled } : {}) };
+}
+
+interface Settlement {
+  request: string;
+  status: ExternalActivityPayload["status"];
+}
+
+/**
+ * Leases waiting for this request end only when it is said to have SUCCEEDED
+ * or FAILED, by a person or by the agent task that holds them — the rule of
+ * `lease release`. Anyone else's word is recorded and the protection stays.
+ */
+async function settleLeases(root: string, project: string, entries: readonly Settlement[], taskId: string | undefined): Promise<{ released?: string[]; stillProtected?: string[]; protectedBecause?: string }> {
+  const released: string[] = [];
+  const kept: string[] = [];
+  let because: string | undefined;
+  for (const { request, status } of entries) {
+    const waiting = await leasesWaitingFor(project, request);
+    if (!waiting.length) continue;
+    const agent = agentShellMarkers(process.env).length > 0;
+    const refusals = agent ? (await Promise.all(waiting.map((lease) => agentOwnsLeaseTask(root, lease.taskId)))).filter((entry) => !entry.own) : [];
+    const refusal = status !== "SUCCEEDED" && status !== "FAILED" ? "how it ended is still not known" : refusals[0] ? `${refusals[0].why}; the holding task or the user must settle it` : undefined;
+    if (refusal || (status !== "SUCCEEDED" && status !== "FAILED")) {
+      kept.push(...waiting.map((lease) => lease.resource));
+      because = refusal;
+      continue;
+    }
+    const result = await settleLeaseRequest(project, request, status, taskId);
+    released.push(...result.released);
+    kept.push(...result.stillHeld);
+    if (result.stillHeld.length) because ??= "another change on it is not settled";
+  }
+  return { ...(released.length ? { released } : {}), ...(kept.length ? { stillProtected: kept, ...(because ? { protectedBecause: because } : {}) } : {}) };
 }
 
 export interface ExternalCorrection {
@@ -182,7 +219,7 @@ export async function runExternal(root: string, args: string[]): Promise<void> {
         throw new Error("Usage: dev-guard external record --service <name> --action <what> --status <REQUESTED|SUCCEEDED|FAILED|UNKNOWN> [--settles <eventId of the request>] [--target <t>] [--ref <id>] [--detail <text>] [--task-id <id>]");
       }
       const settles = value("--settles")?.trim();
-      if (settles && !(await readFolded(project)).agents?.external.some((entry) => entry.eventId === settles)) throw new Error(`No external record ${settles} in this project's state. See the eventId values in: dev-guard agent status --json`);
+      if (settles && !(await leasesWaitingFor(project, settles)).length && !(await readFolded(project)).agents?.external.some((entry) => entry.eventId === settles)) throw new Error(`No external record ${settles} in this project's state. See the eventId values in: dev-guard agent status --json`);
       const target = value("--target");
       const ref = value("--ref");
       const detail = value("--detail");
@@ -201,7 +238,8 @@ export async function runExternal(root: string, args: string[]): Promise<void> {
           ...(detail ? { detail: redactText(detail) } : {})
         }
       });
-      process.stdout.write(`${JSON.stringify({ ok: true, eventId, evidence: "AGENT_REPORTED", note: "Recorded as the agent's report about a moment: not verified against the service, never shown as current." })}\n`);
+      const lease = settles ? await settleLeases(root, project, [{ request: settles, status: status as ExternalActivityPayload["status"] }], taskId) : {};
+      process.stdout.write(`${JSON.stringify({ ok: true, eventId, evidence: "AGENT_REPORTED", ...lease, note: "Recorded as the agent's report about a moment: not verified against the service, never shown as current." })}\n`);
       return;
     }
     if (sub === "reconcile") {
@@ -213,8 +251,8 @@ export async function runExternal(root: string, args: string[]): Promise<void> {
       const adapter = value("--adapter");
       if (!adapter) throw new Error("Usage: dev-guard external observe --adapter <id> [adapter options]");
       const file = value("--file");
-      const result = await observeWith(project, adapter, { ...(file ? { file } : {}) }, taskId);
-      process.stdout.write(`${JSON.stringify({ ok: true, adapter, ...result })}\n`);
+      const { settled, ...result } = await observeWith(project, adapter, { ...(file ? { file } : {}) }, taskId);
+      process.stdout.write(`${JSON.stringify({ ok: true, adapter, ...result, ...(await settleLeases(root, project, settled ?? [], taskId)) })}\n`);
       return;
     }
     throw new Error("Usage: dev-guard external adapters | record … | observe --adapter <id> … | reconcile [--apply]");

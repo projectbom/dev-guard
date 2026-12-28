@@ -1228,6 +1228,12 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   });
   /** Not a tree of this project, or not known which: recorded, and counted for none. */
   const outside = place && (place.attribution.tree === "INDEPENDENT" || place.attribution.tree === "UNKNOWN") ? place : undefined;
+  /**
+   * A PASS whose place was only assumed proves nothing about this tree: it is
+   * recorded and never counted, and never replaces a result that was. A
+   * reported failure still counts — taking it for real is the safe reading.
+   */
+  const assumedPass = Boolean(place && !outside && place.attribution.basis === "ASSUMED" && result.status === "PASS");
   const execution = place ? place.execution : context.execution;
   const otherTree = hasActiveTask && !outside && !sameExecution(current.currentTask?.execution, execution);
   const otherTask = hasActiveTask && context.taskId !== undefined && context.taskId !== current.sessionId;
@@ -1238,7 +1244,7 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   const taskOwner = current.currentTask?.owner;
   const foreignThread = hasActiveTask && !otherTask && Boolean(callerOwner && taskOwner && (callerOwner.provider !== taskOwner.provider || callerOwner.threadIdHash !== taskOwner.threadIdHash));
   const crossBound = Boolean(outside) || otherTree || otherTask || foreignThread;
-  const followUpOfCompletedTask = !outside && !hasActiveTask && !result.taskBinding && (context.taskId === undefined || context.taskId === current.sessionId) && (await isCompletedTaskFollowUp(root, current, caller, execution));
+  const followUpOfCompletedTask = !outside && !assumedPass && !hasActiveTask && !result.taskBinding && (context.taskId === undefined || context.taskId === current.sessionId) && (await isCompletedTaskFollowUp(root, current, caller, execution));
   const { gitHead, codeStateHash } = outside && !outside.independent ? { gitHead: "", codeStateHash: undefined } : await resolveCurrentCodeState(outside?.independent?.absPath ?? execution?.absPath ?? root);
   // Verified Project State: provenance from the agent's own transcript and
   // the files that support this check (see recordValidationFacts).
@@ -1252,7 +1258,7 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
     ...(result.command ? { command: redactSensitive(result.command, privacy) } : {}),
     sessionId: result.sessionId ?? sessionId,
     ...(place ? { attribution: place.attribution } : {}),
-    taskBinding: outside ? "UNBOUND" : result.taskBinding ?? ((hasActiveTask && !crossBound) || followUpOfCompletedTask ? "BOUND" : "UNBOUND"),
+    taskBinding: outside || assumedPass ? "UNBOUND" : result.taskBinding ?? ((hasActiveTask && !crossBound) || followUpOfCompletedTask ? "BOUND" : "UNBOUND"),
     ...(outside
       ? { bindingNote: outside.independent ? `ran in the independent clone ${outside.independent.path}: it says nothing about this project's working trees` : `where it ran is not known — ${outside.attribution.note}` }
       : otherTree
@@ -1261,7 +1267,9 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
         ? { bindingNote: `recorded for task ${context.taskId}, but the open task is ${current.sessionId}` }
         : foreignThread
           ? { bindingNote: `recorded by another agent thread than the one that owns the open task ${current.sessionId}` }
-          : {}),
+          : assumedPass
+            ? { bindingNote: "not confirmed: this check was not seen running, so which code it ran on is an assumption. Pass workingDirectory (the directory it ran in) and the exact command, and record it again" }
+            : {}),
     ...(execution ? { worktree: execution.key } : outside?.independent ? { worktree: outside.independent.key } : {}),
     ...(followUpOfCompletedTask ? { bindingScope: "completed-task" as const } : {}),
     gitHead: result.gitHead ?? (gitHead || undefined),
@@ -1279,7 +1287,7 @@ export async function recordQAExecutionResult(root: string, result: QAExecutionR
   // what's already stored for this identity.
   // A linked worktree's run is stored apart: it never replaces the main
   // tree's (or another worktree's) result for the same check.
-  const key = `${validationIdentityKey(resolveValidationKind(stamped), stamped.name)}${execution ? `@${execution.key}` : outside ? `@${outside.independent?.key ?? "unattributed"}` : ""}`;
+  const key = `${validationIdentityKey(resolveValidationKind(stamped), stamped.name)}${assumedPass ? "@assumed" : execution ? `@${execution.key}` : outside ? `@${outside.independent?.key ?? "unattributed"}` : ""}`;
   const existing = current.qaResults?.[key];
   const shouldReplace = !existing || Date.parse(stamped.completedAt) >= Date.parse(existing.completedAt);
   const qaResults = boundQaResults(shouldReplace ? { ...(current.qaResults ?? {}), [key]: stamped } : current.qaResults ?? {}, stamped.sessionId);
@@ -2743,7 +2751,7 @@ export async function processDoneEvent(root: string, options: { completionSource
   // misattributed to whatever task/goal ends up displayed. That specific
   // combination is exactly the reported failure mode (unrelated evidence
   // blended into a stale task's report), not "done was called twice".
-  const hasFreshUnboundEvidence = Object.values(unboundQaResults).some((entry) => isEvidenceFresh(entry, currentGitState));
+  const hasFreshUnboundEvidence = Object.values(unboundQaResults).some((entry) => entry.attribution?.basis !== "ASSUMED" && isEvidenceFresh(entry, currentGitState));
   const stateIntegrity: "CONSISTENT" | "TASK_CHANGE_MISMATCH" =
     resolvedGoal.codeStateMismatch && hasFreshUnboundEvidence ? "TASK_CHANGE_MISMATCH" : "CONSISTENT";
   const unboundEvidenceCount = Object.keys(unboundQaResults).length;

@@ -46,7 +46,7 @@ import { perfMark } from "./perf-debug.js";
 import { commandKey, normalizeCommand, type Verification } from "./observed-commands.js";
 import { listLinkedWorktrees, worktreeCodeStateHash } from "./execution-worktree.js";
 import { computeWorkingTreeContentHash } from "./git.js";
-import { archiveGeneration, type ArchivedGeneration } from "./ledger-archive.js";
+import { archiveGeneration, ledgerArchiveWarning, type ArchivedGeneration, type LedgerArchiveWarning } from "./ledger-archive.js";
 import { devguardPaths } from "./paths.js";
 import { projectPrivacyOptions, redactDeep } from "./privacy.js";
 import {
@@ -355,18 +355,24 @@ export type ProjectEvent =
   | EventEnvelope<"RESOURCE_LEASE", ResourceLeasePayload>;
 
 export interface ResourceLeasePayload {
-  op: "ACQUIRED" | "RELEASED";
+  /** PENDING: the command ended, its change is not known to have: the lease stays. */
+  op: "ACQUIRED" | "PENDING" | "RELEASED";
   resource: string;
   actions: string[];
   command: string;
   path: string;
   holderPid: number;
-  reason?: "RUN_ENDED" | "MANUAL";
+  reason?: "RUN_ENDED" | "SETTLED" | "MANUAL";
+  /** SETTLED: the external record's request (event id) that ended. */
+  settledBy?: string;
+  /** Other runs of the same task still protect the resource. */
+  runsLeft?: number;
+  runsReleased?: number;
   exitCode?: number;
   effect?: "SUCCEEDED" | "FAILED" | "UNKNOWN";
   note?: string;
   releasedByTask?: string;
-  statusAtRelease?: "HELD" | "ORPHANED";
+  statusAtRelease?: "HELD" | "PENDING" | "ORPHANED";
 }
 
 export type ProjectEventType = ProjectEvent["type"];
@@ -1031,6 +1037,8 @@ export interface ProjectStateView {
     lastEventId?: string;
     /** Settled history carried only as counts (already included in the totals below). */
     retired?: RetiredHistory;
+    /** The archive of replaced generations grew past what is worth mentioning (ledger-archive.ts). Nothing is deleted. */
+    archive?: LedgerArchiveWarning;
     /** The last ledger rotation that did not complete (blocked or failed): current state is intact, the live file keeps growing. */
     rotation?: LedgerRotationIssue;
   };
@@ -2609,6 +2617,8 @@ export async function computeProjectState(root: string, options: ComputeProjectS
   if (rotation && rotation.status !== "OK") {
     view.ledger.rotation = { status: rotation.status, reason: rotation.reason ?? "unknown", at: rotation.at, liveBytes: rotation.liveBytes, ...(rotation.checkpointBytes !== undefined ? { checkpointBytes: rotation.checkpointBytes } : {}), ...(rotation.code ? { code: rotation.code } : {}) };
   }
+  const archive = await ledgerArchiveWarning(fromRoot(root, devguardPaths.projectEvents)).catch(() => undefined);
+  if (archive) view.ledger.archive = archive;
   if (options.write !== false) await writeProjectStateCache(root, view).catch(() => undefined);
   return view;
 }

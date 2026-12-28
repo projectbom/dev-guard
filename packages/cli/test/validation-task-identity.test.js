@@ -52,7 +52,7 @@ test("DG-02 Scenario A: evidence recorded for Task A appears in Task A's own fre
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Task A: generic task." });
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "unit", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "unit", source: "cli" });
 
   const result = await prepareTaskContext({ root, task: "Task A: generic task.", continueCurrentTask: true });
   assert.equal(result.validation.freshCount, 1);
@@ -64,7 +64,7 @@ test("DG-02 Scenario B: evidence recorded for Task A does NOT appear in Task B's
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Task A: generic task." });
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "unit", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "unit", source: "cli" });
 
   const resultB = await prepareTaskContext({ root, task: "Task B: a different, unrelated task." });
   assert.equal(resultB.validation.freshCount, 0, "Task A's evidence must not read as fresh for Task B");
@@ -76,7 +76,7 @@ test("DG-02 Scenario C (core regression): Task A -> Task B with IDENTICAL code/g
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Task A: generic task." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", name: "build", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", name: "build", source: "cli" });
 
   // No file changes, no commits — git HEAD and working-tree content are
   // byte-identical to when the evidence above was recorded. This is
@@ -91,7 +91,7 @@ test("DG-02 Scenario D: a real code change still makes evidence stale within the
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   await prepareTaskContext({ root, task: "Task A: generic task." });
-  await recordValidationEvidence({ root, kind: "BUILD", status: "PASS", name: "build", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "BUILD", status: "PASS", name: "build", source: "cli" });
 
   await writeFile(join(root, "src.js"), "export function add(a, b) { return a + b; } // changed\n");
 
@@ -105,7 +105,7 @@ test("DG-02 Scenario E: evidence recorded with no active task is unbound and nev
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
   // No prepare_task_context call first — no active task.
-  await recordValidationEvidence({ root, kind: "LINT", status: "PASS", name: "lint", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "LINT", status: "PASS", name: "lint", source: "cli" });
 
   const result = await prepareTaskContext({ root, task: "Task A: started after the unbound evidence." });
   assert.equal(result.validation.freshCount, 0);
@@ -153,7 +153,7 @@ test("DG-02 Scenario G: task/session identity persists correctly across separate
   const runtimeAfterA = await readRuntimeJson(root);
   assert.ok(runtimeAfterA.sessionId, "sessionId must be persisted to disk, not just held in memory");
 
-  await recordValidationEvidence({ root, kind: "TEST", status: "PASS", name: "unit", source: "cli" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", status: "PASS", name: "unit", source: "cli" });
 
   // A fresh call (new process would read the exact same file) continuing
   // the same task must still see the evidence as fresh.

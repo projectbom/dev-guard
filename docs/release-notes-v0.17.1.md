@@ -2,7 +2,7 @@
 
 `@dev-guard/cli` 0.17.1-rc.0 / `@dev-guard/core` 0.12.0-rc.0 (unchanged). Plugins 0.17.1-rc.0 (launcher logic unchanged; they still accept a CLI from 0.17.0-rc.0 on).
 
-Six defects found in an audit of a large project in daily use (177 worktrees, a 20 MB task ledger, two AI agents). There are no new features beyond what the fixes need, and no new dependencies.
+Six defects found in an audit of a large project in daily use (177 worktrees, a 20 MB task ledger, two AI agents), and three gaps found while reviewing the fixes (leases, assumed checks, archive size). There are no new features beyond what the fixes need, and no new dependencies.
 
 ## Fixes
 
@@ -21,6 +21,7 @@ Rotation was refused whenever the state checkpoint passed 4 MiB, so a large ledg
 
 - Size alone never blocks a rotation. Past 4 MiB, detail that nothing current depends on leaves the checkpoint and stays in the totals. Open tasks, decisions, failures still in force and valid checks stay.
 - Before a rotation replaces the previous `.1`, that file is compressed into `.devguard/events/archive/`, read back and compared by hash. If that fails, nothing is rotated.
+- The user is told when the archive passes 64 MiB, or grows by 16 MiB in 7 days: in `dev-guard ledger`, `doctor --governance`, the Quality Report and Handoff, and to the agent in `prepare_task_context` (`state.storageWarning`). DevGuard never deletes or moves the archive. Moving its files to other storage yourself is safe: current state does not depend on them.
 - A ledger that 0.17.0 blocked rotates on the next write. A process killed at any step leaves a readable ledger, and the next rotation completes.
 
 ### 3. A request that was accepted is not a finished job
@@ -32,12 +33,20 @@ Rotation was refused whenever the state checkpoint passed 4 MiB, so a large ledg
 - `dev-guard external record … --settles <eventId>` records the real end of a request.
 - `dev-guard external reconcile [--apply]` lists earlier records that claim too much. `--apply` appends a correction with its reason; the original record is never changed.
 
+**The target stays protected until the change is settled.** The lease on a deployment, database, infrastructure or registry target used to end with the command, so another task could change the same target while an accepted request was still running.
+
+- A run whose change is not known to have ended leaves its lease `PENDING`: a request it did not wait for, a command that was killed or timed out, or an exit code that proves nothing. Under guard/strict, another task's change of that target is refused (`resource_busy`); observe reports it.
+- It ends when the holding task or the user records the outcome (`external record --settles <id> … --status SUCCEEDED|FAILED`), or with `dev-guard lease release`. Time, a later run, or another agent's report never ends it. An agent cannot release a lease with `--effect unknown`; only the user can, in their own terminal.
+- Every run of the holding task is kept separately, so a retry does not drop the protection of an earlier request. A lease file that cannot be read still protects its target.
+- `agent finish` lists what a task leaves unsettled.
+
 ### 4. A check run in an independent clone belongs to that clone
 
 0.17.0 credited such a check to the main working tree.
 
 - DevGuard looks up where the command ran in the agent's own transcript, identifies the repository from Git, and records that tree's code fingerprint.
 - A clone's check is `UNBOUND`: it never becomes evidence for the main tree. When the place cannot be determined, the result is undetermined and has no fingerprint.
+- A reported `PASS` whose place was only assumed (`ASSUMED`: not seen running, no directory given) is recorded but `UNBOUND`. It is never evidence, never makes a report pass, and never replaces a failure or a confirmed pass. A reported failure still counts. To have such a pass counted, the agent records it with the exact command, or with `workingDirectory`.
 - `record_validation_result` accepts a clone as `workingDirectory`; the CLI has `--working-directory`.
 - Earlier results whose command names a known clone are now `UNCERTAIN` instead of current.
 
@@ -84,7 +93,8 @@ Apple M1 Pro, Node.js 22.10, on a copy of the audited project's ledger. The obse
 - Commits made and removed together with their worktree before the observer's next turn cannot be seen. The 4 unobserved commits above appear to be such cases.
 - The live ledger settles near 3.5 MB on the audited project, not at the 2 MiB trigger: its valid checks and decisions need that room.
 - The archive grows and is never deleted automatically. An older build that rotates the ledger still deletes its `.1` without archiving it.
-- With no transcript and no sign of another tree, a check is credited to the task's tree and marked `ASSUMED`.
-- A lease taken for an asynchronous command ends when the command exits, not when the service finishes; the release note says so.
+- DevGuard does not ask the service whether a change finished. A `PENDING` lease waits for the holding task or the user, and an agent's report of the end is recorded as `AGENT_REPORTED`. Commands that only submit a change (`kubectl apply`, `helm` without `--wait`, `--async`) therefore need that extra step before another task may change the same target.
+- 0.17.0-rc.0 shows a `PENDING` lease as `ORPHANED` and also refuses other tasks. A new run of the holding task under 0.17.0-rc.0 replaces the lease and drops the earlier protection.
+- Agents whose transcript DevGuard cannot read have to pass `workingDirectory` for a `PASS` to count. Checks recorded before 0.17.1 carry no place and are judged as before.
 - Codex compares the trusted hash with the hook when it runs. The doctor can only say that a trust is recorded.
 - Desktop Commander's shell guard is updated only from your own terminal: `dev-guard install-hooks --agent desktop-commander`.

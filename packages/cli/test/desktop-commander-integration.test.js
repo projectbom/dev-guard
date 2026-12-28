@@ -7,6 +7,7 @@
 // developer's ~/.zshenv and Desktop Commander history are never read or written.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import { listLeases } from "../dist/resource-leases.js";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -185,6 +186,12 @@ test("shell guard (observe): nothing is stopped; with a remote task open, activi
   const afterPlain = await readProjectEvents(repo.root);
   assert.deepEqual(afterPlain.slice(before).map((event) => event.type), ["POLICY_DECISION", "RESOURCE_LEASE", "RESOURCE_LEASE"], "observe records the risky command and its target's lease, nothing else");
   assert.deepEqual(afterPlain.slice(before).filter((event) => event.type === "RESOURCE_LEASE").map((event) => `${event.payload.op}:${event.payload.resource}:${event.payload.reason ?? ""}`), ["ACQUIRED:deploy:vercel:", "RELEASED:deploy:vercel:RUN_ENDED"], "the shell's EXIT trap gives the deploy lease back");
+
+  // A deploy it does not wait for: the shell's end does not end the change.
+  await dcShell(repo, `cd ${repo.root} && vercel deploy --prod --no-wait`);
+  assert.deepEqual((await listLeases(repo.root)).map((lease) => [lease.resource, lease.status, lease.runs[0].requests.length]), [["deploy:vercel", "PENDING", 1]]);
+  assert.equal((await cli(repo, ["lease", "release", "deploy:vercel", "--effect", "succeeded"])).code, 0);
+  assert.deepEqual(await listLeases(repo.root), []);
 
   // ChatGPT starts a task through Desktop Commander (as the managed instructions say).
   const started = lastJson((await dcShell(repo, `cd ${repo.root} && ${process.execPath} ${CLI} agent start --task "fix the unit tests" --agent-provider openai`)).stdout);

@@ -1,4 +1,7 @@
 import { existsSync } from "node:fs";
+import { describeArchiveWarning, ledgerArchiveWarning } from "./ledger-archive.js";
+import { fromRoot } from "./fs.js";
+import { devguardPaths } from "./paths.js";
 import { agentHomes, pluginServes, readAgentPluginState, type AgentPluginState } from "./agent-plugin-state.js";
 import { collectComponentVersions, formatComponentVersions, type ComponentVersionReport } from "./component-versions.js";
 import { buildAgentOverview, claudePolicyHookInstalled, codexPolicyHookInstalled } from "./agent-gateway.js";
@@ -60,8 +63,12 @@ export async function collectGovernanceDiagnostics(root: string, env: NodeJS.Pro
   const hasStop = (dir: string) => entries.some((entry) => entry.kind === "stop-hook" && entry.file.includes(dir));
   const [claudeConfigured, codexConfigured] = [hasStop(".claude"), hasStop(".codex")];
   const next: string[] = [];
+  const archive = await ledgerArchiveWarning(fromRoot(root, devguardPaths.projectEvents)).catch(() => undefined);
   if (!versions.consistent) next.push("Some DevGuard parts run another version (see Versions above; each line says how to update it).");
   if (!overview.watchRunning) next.push("Start `dev-guard watch` so file changes (also from remote agents) are detected.");
+  if (archive) next.push(describeArchiveWarning(archive));
+  const unsettled = overview.leases.filter((lease) => lease.status !== "HELD");
+  if (unsettled.length) next.push(`${unsettled.map((lease) => `${lease.resource} (${lease.status})`).join(", ")}: it is not known whether the change finished, so other tasks are kept off. Check the target, then: dev-guard lease release <resource> --effect succeeded|failed|unknown`);
   if (pendingApprovals) next.push(`${pendingApprovals} approval request(s) wait for you: \`dev-guard approval list\` (answer from your own terminal).`);
   if (overview.policy.mode === "observe") next.push("Policy is observe: nothing is stopped. To hold risky commands run through `dev-guard agent exec`, set `dev-guard config set policy.mode guard` (from your own terminal).");
   const dcHistory = existsSync(desktopCommanderHistoryPath(env));

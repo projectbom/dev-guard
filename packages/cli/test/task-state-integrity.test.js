@@ -71,7 +71,7 @@ async function readHandoff(root) {
 test("Test A: validation recorded with no active task is stored as UNBOUND, never bound to a previous task", async () => {
   const root = await makeRepo();
   await ensureDevguardWorkspace(root);
-  const result = await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
+  const result = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
   assert.equal(result.taskBinding, "UNBOUND");
 
   const runtime = await readRuntimeState(root);
@@ -90,7 +90,7 @@ test("Test B: evidence recorded after a task's done cycle (no re-declaration) is
   // New evidence recorded here, with no re-declared task, is real work but
   // must never be attributed to Task A (or any task) as PASS.
   await writeFile(join(root, "unrelated.js"), "export const x = 1;\n");
-  const evidence = await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
+  const evidence = await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "tsc --noEmit" });
   assert.equal(evidence.taskBinding, "UNBOUND");
 
   const quality = await readQuality(root);
@@ -119,8 +119,8 @@ test("Test E: a stale carried-over task next to real unbound evidence fails clos
   // goal was recorded against.
   await mkdir(join(root, "apps/admin/app"), { recursive: true });
   await writeFile(join(root, "apps/admin/app/layout.tsx"), "export default function Layout(){ return null; }\n");
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS", command: "curl http://localhost:3000/admin" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS", command: "curl http://localhost:3000/admin" });
 
   await processDoneEvent(root);
   const quality = await readQuality(root);
@@ -162,9 +162,9 @@ test("Test H: real record_validation_result -> processDoneEvent -> generated qua
   await prepareTaskContext({ root, task: "Admin App Shell / Layout improvement." });
   await mkdir(join(root, "apps/admin/app"), { recursive: true });
   await writeFile(join(root, "apps/admin/app/layout.tsx"), "export default function Layout(){ return null; }\n");
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
-  await recordValidationEvidence({ root, kind: "TEST", name: "targeted", status: "PASS", command: "pnpm --filter admin test" });
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS", command: "curl http://localhost:3000/admin" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", name: "targeted", status: "PASS", command: "pnpm --filter admin test" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS", command: "curl http://localhost:3000/admin" });
   // BUILD and MANUAL_QA are intentionally never recorded.
   await processDoneEvent(root);
 
@@ -266,9 +266,9 @@ test("PartnerFlow broken lifecycle: DB task/history + unbound Admin evidence nev
   // validation evidence recorded for that work.
   await mkdir(join(root, "apps/admin/app"), { recursive: true });
   await writeFile(join(root, "apps/admin/app/layout.tsx"), "export default function Layout(){ return null; }\n");
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
-  await recordValidationEvidence({ root, kind: "TEST", name: "4-layout-variants", status: "PASS", summary: "4 layout variant tests passed" });
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", name: "4-layout-variants", status: "PASS", summary: "4 layout variant tests passed" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS" });
   await processDoneEvent(root);
 
   const quality = await readQuality(root);
@@ -291,9 +291,9 @@ test("PartnerFlow correct lifecycle: prepare_task_context + Admin changes + Admi
     root,
     task: "Admin App Shell / Layout improvement. Constraints: no DevGuard CLI, no commit, no push."
   });
-  await recordValidationEvidence({ root, kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
-  await recordValidationEvidence({ root, kind: "TEST", name: "4-layout-variants", status: "PASS", summary: "4 layout variant tests passed" });
-  await recordValidationEvidence({ root, kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TYPECHECK", status: "PASS", command: "pnpm --filter admin typecheck" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "TEST", name: "4-layout-variants", status: "PASS", summary: "4 layout variant tests passed" });
+  await recordValidationEvidence({ root, workingDirectory: ".", kind: "RUNTIME_SMOKE", name: "admin-layout-browser-qa", status: "PASS" });
   await processDoneEvent(root);
 
   const quality = await readQuality(root);

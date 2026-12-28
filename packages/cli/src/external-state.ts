@@ -65,10 +65,19 @@ export interface RunFacts {
   successUnproven?: boolean;
   /** A non-zero exit may come from another step. */
   failureUnproven?: boolean;
+  /** The command could not be started: nothing reached the service. */
+  notStarted?: boolean;
+}
+
+/** Exit codes of a command that was cut off (`timeout`, or 128 + a signal): what it had already sent may still be running. */
+function interrupted(exitCode: number): boolean {
+  return exitCode === 124 || (exitCode > 128 && exitCode <= 128 + 31);
 }
 
 export function outcomeOfRun(exitCode: number | undefined, facts: RunFacts): Pick<ExternalActivityPayload, "status" | "request" | "completion" | "basis"> {
+  if (facts.notStarted) return { status: "FAILED", request: "UNKNOWN", completion: "NOT_OBSERVED", basis: "the command could not be started" };
   if (exitCode === undefined) return { status: "UNKNOWN", request: "UNKNOWN", completion: "NOT_OBSERVED", basis: "the command's exit was not seen" };
+  if (interrupted(exitCode)) return { status: "UNKNOWN", request: "UNKNOWN", completion: "NOT_OBSERVED", basis: `the command was cut off (exit ${exitCode}); what it had sent may still be running` };
   if (exitCode !== 0) {
     return facts.failureUnproven
       ? { status: "UNKNOWN", request: "UNKNOWN", completion: "NOT_OBSERVED", basis: `exit ${exitCode} of a command with several steps: which one failed is not known` }

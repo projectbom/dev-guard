@@ -494,7 +494,7 @@ All commands:
   dev-guard policy show [--json] | dev-guard policy check -- <command>
   dev-guard approval list [--all] [--json] | show <id> | grant <id> [--ttl <min>] [--uses <n>] | deny <id> [--reason <text>]
   dev-guard lease list [--json] | release <resource> --effect succeeded|failed|unknown [--note <text>]
-                                      deploy/database/infra targets held by a task (an ORPHANED lease is released by a person)
+                                      deploy/database/infra targets held by a task (PENDING/ORPHANED: not known to have finished — released by a person or the holding task)
                                       grant/deny only at your own terminal, never from an agent shell
   dev-guard install-hooks --agent claude-policy
   dev-guard install-hooks --agent codex-policy [--uninstall]   (Codex Bash PreToolUse hook; trust it with /hooks in Codex)

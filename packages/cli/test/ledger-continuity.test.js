@@ -5,14 +5,16 @@
 // generation it replaces is archived byte for byte instead of deleted.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, readdir, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { archiveGeneration, readLedgerArchive } from "../dist/ledger-archive.js";
+import { archiveGeneration, ledgerArchiveWarning, LEDGER_ARCHIVE_WARN, readLedgerArchive, summarizeLedgerArchive } from "../dist/ledger-archive.js";
+import { compactVerifiedState, verifiedStateMarkdown } from "../dist/verified-state-view.js";
+import { runLedger } from "../dist/ledger-repair.js";
 import { appendProjectEvents, checkpointEvent, computeProjectState, currentFileStateFor, foldEvents, planCheckpoint, planRotationCheckpoint, projectFoldedState, readLedgerRotationRecord, readProjectEvents, rotateProjectLedger } from "../dist/project-state.js";
 import { scanDevguardPrivacy } from "../dist/privacy-scan.js";
 import { fixtureEnv } from "./support/fixture-env.js";
@@ -192,4 +194,42 @@ test("privacy scan reads archived generations too", async () => {
   const scan = await scanDevguardPrivacy(root);
   assert.ok(scan.files.some((file) => file.path.startsWith(".devguard/events/archive/")), JSON.stringify(scan.files));
   assert.equal((await readdir(join(root, ".devguard/events/archive"))).length, 1);
+});
+
+test("the archive's size and growth are reported to the user; nothing is ever deleted", async () => {
+  const { root, ledger } = await project();
+  await appendProjectEvents(root, [{ type: "TASK_OUTCOME_RECORDED", provenance: "AGENT_REPORTED", taskId: "t", payload: { status: "PASS" } }]);
+  assert.equal(await ledgerArchiveWarning(ledger), undefined, "no archive yet");
+  await archiveGeneration(ledger, Buffer.from("one\n"), "2026-01-01T00:00:00Z");
+  assert.equal(await ledgerArchiveWarning(ledger), undefined);
+  assert.equal((await computeProjectState(root, { write: false })).ledger.archive, undefined);
+
+  // A sparse file stands in for many generations.
+  const dir = join(ledger, "..", "archive");
+  const big = join(dir, `task-events.20260101T000000Z.${"a".repeat(64)}.jsonl.gz`);
+  await writeFile(big, "");
+  await truncate(big, LEDGER_ARCHIVE_WARN.recentBytes);
+  assert.deepEqual((await ledgerArchiveWarning(ledger)).reasons, ["GROWTH"]);
+  const old = new Date(Date.now() - 30 * 86_400_000);
+  await utimes(big, old, old);
+  assert.equal(await ledgerArchiveWarning(ledger), undefined, "old and not large");
+  await truncate(big, LEDGER_ARCHIVE_WARN.totalBytes);
+  await utimes(big, old, old);
+  assert.deepEqual((await ledgerArchiveWarning(ledger)).reasons, ["SIZE"]);
+
+  const before = await readdir(dir);
+  const view = await computeProjectState(root, { write: false });
+  assert.match(compactVerifiedState(view).storageWarning, /Tell the user: Ledger archive size: .*2 file\(s\), 64\.0 MiB.*never deletes/);
+  assert.match(verifiedStateMarkdown(view, "ko-KR").join("\n"), /원장 보관본 용량 경고: .*64\.0 MiB/);
+  const printed = [];
+  const log = console.log;
+  console.log = (line) => printed.push(line);
+  try {
+    await runLedger(root, []);
+  } finally {
+    console.log = log;
+  }
+  assert.ok(printed.some((line) => /WARNING:.*64\.0 MiB/.test(line)));
+  assert.deepEqual(await readdir(dir), before);
+  assert.equal((await summarizeLedgerArchive(ledger)).generations, 2);
 });

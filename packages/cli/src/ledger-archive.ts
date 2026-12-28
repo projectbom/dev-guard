@@ -93,15 +93,49 @@ export interface LedgerArchiveSummary {
   dir: string;
   generations: number;
   compressedBytes: number;
+  /** Compressed bytes archived in the last 7 days. */
+  recentBytes: number;
   newest?: string;
 }
 
-export async function summarizeLedgerArchive(ledgerPath: string): Promise<LedgerArchiveSummary> {
+export async function summarizeLedgerArchive(ledgerPath: string, now = Date.now()): Promise<LedgerArchiveSummary> {
   const dir = ledgerArchiveDir(ledgerPath);
   const names = (await readdir(dir).catch(() => [] as string[])).filter((name) => NAME.test(name)).sort();
   let compressedBytes = 0;
-  for (const name of names) compressedBytes += (await stat(join(dir, name)).catch(() => undefined))?.size ?? 0;
-  return { dir, generations: names.length, compressedBytes, ...(names.length ? { newest: names[names.length - 1] } : {}) };
+  let recentBytes = 0;
+  for (const name of names) {
+    const info = await stat(join(dir, name)).catch(() => undefined);
+    compressedBytes += info?.size ?? 0;
+    if (info && now - info.mtimeMs < ARCHIVE_GROWTH_WINDOW_MS) recentBytes += info.size;
+  }
+  return { dir, generations: names.length, compressedBytes, recentBytes, ...(names.length ? { newest: names[names.length - 1] } : {}) };
+}
+
+/** Past either, the user is told. DevGuard itself never deletes or moves an archived generation. */
+export const LEDGER_ARCHIVE_WARN = { totalBytes: 64 * 1024 * 1024, recentBytes: 16 * 1024 * 1024 } as const;
+const ARCHIVE_GROWTH_WINDOW_MS = 7 * 86_400_000;
+
+export interface LedgerArchiveWarning {
+  reasons: Array<"SIZE" | "GROWTH">;
+  generations: number;
+  compressedBytes: number;
+  recentBytes: number;
+}
+
+/** Whether the archive is large, or grows fast, and how much of it there is; undefined while there is nothing to say. */
+export async function ledgerArchiveWarning(ledgerPath: string, limits: { totalBytes: number; recentBytes: number } = LEDGER_ARCHIVE_WARN): Promise<LedgerArchiveWarning | undefined> {
+  const { generations, compressedBytes, recentBytes } = await summarizeLedgerArchive(ledgerPath);
+  const reasons: LedgerArchiveWarning["reasons"] = [...(compressedBytes >= limits.totalBytes ? ["SIZE" as const] : []), ...(recentBytes >= limits.recentBytes ? ["GROWTH" as const] : [])];
+  return reasons.length ? { reasons, generations, compressedBytes, recentBytes } : undefined;
+}
+
+const mib = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+
+export function describeArchiveWarning(warning: LedgerArchiveWarning, korean = false): string {
+  const { generations, compressedBytes, recentBytes } = warning;
+  return korean
+    ? `원장 보관본 용량 경고: .devguard/events/archive에 ${generations}개, ${mib(compressedBytes)} (최근 7일 ${mib(recentBytes)} 증가). DevGuard는 이 감사 기록을 삭제하지 않습니다. 공간이 필요하면 직접 다른 저장소로 옮기세요. 현재 상태에는 영향이 없습니다.`
+    : `Ledger archive size: .devguard/events/archive holds ${generations} file(s), ${mib(compressedBytes)} (${mib(recentBytes)} added in the last 7 days). DevGuard never deletes this audit history. If you need the space, move the files to other storage yourself; current state does not depend on them.`;
 }
 
 /** Archived generations, oldest first, decompressed (privacy scan, recovery). A damaged one is reported, never skipped silently. */

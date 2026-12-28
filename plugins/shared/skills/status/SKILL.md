@@ -10,7 +10,7 @@ Run these in the project root and summarise the result for the user. They only r
 - `dev-guard status` — watch state, quality verdict and next action.
 - `dev-guard doctor --plugin` — is this project served by the plugin, is the plugin installed for {{CLIENT_LABEL}} / {{OTHER_LABEL}}, are DevGuard's project entries duplicating it, has the plugin's Stop hook run here.
 - `dev-guard agent status` — open agent sessions, policy and approvals.
-- `dev-guard lease list` — deploy/database/infra resources held by a task. An ORPHANED lease is released by a person at their own terminal, never by you.
+- `dev-guard lease list` — deploy/database/infra resources held by a task. A PENDING or ORPHANED lease means the change is not known to have finished: check the service first; only your own task's lease may be settled by you, any other by the user at their own terminal.
 - `dev-guard dashboard` — opens the local dashboard in the browser (a local server; nothing leaves the machine). Start it only when the user asks.
 - `dev-guard handoff` — writes the handoff for the next session (it writes `.devguard/` reports).
 

@@ -8,6 +8,7 @@
 import type { DevGuardLocale } from "./locale.js";
 import type { BlockerLifecycle, ProjectStateView, ProjectedBlocker, ProjectedDecision, ProjectedValidation, TaskOutcomeStatus } from "./project-state.js";
 import { selectDecisions } from "./project-state.js";
+import { describeArchiveWarning } from "./ledger-archive.js";
 
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
@@ -59,6 +60,8 @@ export interface CompactVerifiedState {
     superseded?: number;
   };
   nextIntent: string | null;
+  /** The ledger archive is large or growing fast: tell the user. */
+  storageWarning?: string;
   note: string;
 }
 
@@ -97,6 +100,7 @@ export function compactVerifiedState(view: ProjectStateView | undefined): Compac
       ...(view.validations.counts.superseded ? { superseded: view.validations.counts.superseded } : {})
     },
     nextIntent: view.nextIntent ? clip(view.nextIntent.text, 300) : null,
+    ...(view.ledger.archive ? { storageWarning: `Tell the user: ${describeArchiveWarning(view.ledger.archive)}` } : {}),
     note: "`verified` = command and exit code observed; `reported` = the agent's word; `pointInTime` = a live system at that moment. A defect may still be behind a stop. `blockers` are in force: pass blk_ ids this task settles to `resolves`, a replaced dec_ id to `supersedes`. Parked = on hold, not resolved."
   };
 }
@@ -199,6 +203,7 @@ export function verifiedStateMarkdown(view: ProjectStateView | undefined, locale
     lines.push(`- ${copy.gitActivity}: ${git.counts.commits} ${copy.commits}, ${git.counts.branchSwitches} ${copy.switches}, ${git.worktrees.total} ${copy.worktrees} (${git.observationMode}${git.latestActivityAt ? `, ${copy.latest} ${git.latestActivityAt}` : ""}) — ${copy.gitNote}`);
   }
   if (outcome && (outcome.status === "STOPPED" || outcome.status === "BLOCKED")) lines.push(`- ${copy.stopNote}`);
+  if (view.ledger.archive) lines.push(`- ⚠️ ${describeArchiveWarning(view.ledger.archive, locale === "ko-KR")}`);
   lines.push(`- ${copy.source} \`${view.ledger.lastEventId ?? "empty"}\`.`, "");
   return lines;
 }

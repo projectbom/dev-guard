@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat, unlink } from "node:fs/promises";
 import { PROJECT_CHECKPOINT_MAX_BYTES, PROJECT_EVENTS_RETENTION, ROTATED_SUFFIX, acquireRotateLock } from "./artifact-retention.js";
 import { appendTextFile, fromRoot } from "./fs.js";
-import { summarizeLedgerArchive } from "./ledger-archive.js";
+import { describeArchiveWarning, ledgerArchiveWarning, summarizeLedgerArchive } from "./ledger-archive.js";
 import { devguardPaths } from "./paths.js";
 import {
   checkpointEvent,
@@ -257,7 +257,8 @@ export async function runLedger(root: string, args: string[]): Promise<void> {
     const record = await readLedgerRotationRecord(root);
     const plan = await planLedgerRepair(root, { texts });
     const archive = await summarizeLedgerArchive(path);
-    const status = { live: live?.size ?? 0, rotated: rotated?.size ?? 0, rotateBytes: PROJECT_EVENTS_RETENTION.rotateBytes, lastRotation: record ?? null, repairNeeded: plan.needed, repairReason: plan.reason, openTasks: plan.before.openTasks.length, archive };
+    const warning = await ledgerArchiveWarning(path);
+    const status = { live: live?.size ?? 0, rotated: rotated?.size ?? 0, rotateBytes: PROJECT_EVENTS_RETENTION.rotateBytes, lastRotation: record ?? null, repairNeeded: plan.needed, repairReason: plan.reason, openTasks: plan.before.openTasks.length, archive, archiveWarning: warning ?? null };
     if (json) {
       console.log(JSON.stringify(status, null, 2));
       return;
@@ -266,6 +267,7 @@ export async function runLedger(root: string, args: string[]): Promise<void> {
     console.log(`  Live file:       ${status.live} bytes (rotates past ${status.rotateBytes})`);
     console.log(`  Rotated (.1):    ${status.rotated} bytes — the previous generation; archived at the next rotation, after its state is checkpointed`);
     console.log(`  Archive:         ${archive.generations} older generation(s), ${archive.compressedBytes} bytes compressed (${archive.dir}); DevGuard never deletes them`);
+    if (warning) console.log(`  WARNING:         ${describeArchiveWarning(warning)}`);
     printRecord(record);
     console.log(`  Open tasks:      ${status.openTasks}`);
     console.log(`  Repair:          ${plan.needed ? `available — ${plan.reason} (dev-guard ledger repair)` : plan.reason}`);
