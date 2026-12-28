@@ -68,9 +68,9 @@ Apple M1 Pro, Node.js 22.10, on a copy of the audited project's ledger. The obse
 | Ledger rotation | blocked (checkpoint 5.36 MB) | done (checkpoint 3.50 MB) |
 | Live ledger after rotation | 10.48 MB, growing | 3.50 MB |
 | Replaced generation | — (0.17.0 deletes it when it rotates) | archived, 9.33 → 1.79 MB, byte-identical |
-| Rotation attempt | 1.05 s | about 1.8 s, once per rotation |
+| Rotation attempt (5 runs) | 0.89–0.93 s, then blocked | 1.51–1.63 s, completed |
 | Reading the whole ledger | about 335 ms | 164 ms |
-| Peak memory of the rotating process | 298 MB | 422 MB |
+| Peak memory of the rotating process (5 runs) | 269–278 MB | 244–321 MB |
 | Decisions delivered to the last 30 tasks | 150, all holds of other work | 150: 79 same line, 67 project, 4 linked work |
 
 ## Compatibility and rollback
